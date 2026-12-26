@@ -171,6 +171,11 @@ typedef struct HvCpu {
     _Atomic int halted;      /* HvHaltReason; published across CPU and UI threads */
     int off;                 /* PSCI: powered off (a secondary not started yet, or CPU_OFF) until CPU_ON */
     int parked_off;          /* off, and its thread is waiting (so CPU_ON may reset it) */
+    /* The CPUs are one array (host/vm.c), so this end of one HvCpu sits right before the next one's registers, which
+       its thread writes at every block exit. With under 1 KB between them, a CPU working on its own last fields
+       (icount, pc_state, halted at every dispatcher entry) slowed its neighbour: 6 CPUs through the dispatcher took
+       up to 2x as long on an M1 Max (256, 512 and 768 bytes were not enough; likely the hardware prefetcher). */
+    uint8_t tail_pad[1024];
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)
