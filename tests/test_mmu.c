@@ -474,6 +474,64 @@ int main(void) {
         hv_knob[HV_K_WALKLOG] = 1;
     }
 
+    /* HV_REVAL: a TLBI of everything keeps what the page tables still say and nothing else: live entries, entries put
+       aside for another address space, and cached branch targets of the running and of the other one. */
+    {
+        hv_cpu_reset(&cpu, &m);
+        pt_next = 6 * 65536;
+        uint64_t ta = alloc_table(), tb = alloc_table(), tk = alloc_table();
+        const uint64_t A = ta | 7ull << 48, B = tb | 8ull << 48, V = 0x100000000ull, KV = 0xffffff8000000000ull;
+        cpu.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37;
+        cpu.sctlr_el1 |= 1;
+        cpu.mair_el1 = 0x00ff;
+        cpu.ttbr1_el1 = tk;
+        int knob = hv_knob[HV_K_REVAL];
+        hv_knob[HV_K_REVAL] = 1;
+        for (int away = 0; away < 2; away++) { /* 1: the other address space runs when the TLBI comes */
+            uint64_t *u[5], *k[2], pa, PG = PT_PA + 0xc0000;
+            cpu.ttbr0_el1 = A;
+            hv_tlb_flush(&cpu);
+            for (int i = 0; i < 5; i++) u[i] = map(ta, 14, 48, V + ((uint64_t)i << 14), 3, (PG + ((uint64_t)i << 14)) | PAGE | AF | AP(1), 0);
+            for (int i = 0; i < 2; i++) k[i] = map(tk, 14, 39, KV + ((uint64_t)i << 14), 3, (PG + ((uint64_t)i << 14)) | PAGE | AF, 0);
+            for (int i = 0; i < 5; i++) hv_mmu_access(&cpu, V + ((uint64_t)i << 14), HV_ACC_WRITE, 0, &pa);
+            for (int i = 0; i < 2; i++) hv_mmu_access(&cpu, KV + ((uint64_t)i << 14), HV_ACC_WRITE, 1, &pa);
+            static HvBlock rb[7];
+            for (int i = 0; i < 7; i++) {
+                uint64_t off = (uint64_t)(i < 5 ? i : i - 5) << 14 | 0x40;
+                rb[i] = (HvBlock){.va = (i < 5 ? V : KV) + off, .pa = PG + off, .ram = &m.ram[m.nram - 1], .flags = i < 5 ? 0 : HV_BLOCK_EL1, .code = (uint32_t *)(uintptr_t)0x1234};
+                hv_ijc_fill(&cpu, &rb[i]);
+            }
+            if (away) cpu.ttbr0_el1 = B, hv_tlb_switch_user(&cpu, A, B), hv_ijc_switch(&cpu);
+            *u[1] = 0;                                                  /* unmapped */
+            *u[2] = (PG + (9ull << 14)) | PAGE | AF | AP(1);            /* another page */
+            *u[3] = (PG + (3ull << 14)) | PAGE | AF | AP(3);            /* read-only */
+            *u[4] = (PG + (4ull << 14)) | PAGE | AF | AP(1) | UXN;      /* no execution */
+            *k[1] = 0;
+            hv_tlb_flush_all(&cpu);
+            if (away) cpu.ttbr0_el1 = A, hv_tlb_switch_user(&cpu, B, A), hv_ijc_switch(&cpu);
+            static const int want_r[7] = {1, 0, 0, 1, 1, 1, 0}, want_w[7] = {1, 0, 0, 0, 1, 1, 0}, want_x[7] = {1, 0, 0, 1, 0, 1, 0};
+            for (int i = 0; i < 7; i++) {
+                uint64_t pva = rb[i].va & ~0x3fffull, tag = rb[i].va ^ cpu.ijc_salt[i >= 5];
+                HvTlbEntry e = hv_tlb_get(&cpu, hv_tlb_code((uint32_t)(pva >> 14) & (HV_TLB_SIZE - 1), i >= 5));
+                uint64_t *ent = m.percpu[0].ijc + (size_t)(rb[i].flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
+                int r = e.read_tag == pva - HV_TLB_ADJ, w = e.write_tag == pva - HV_TLB_ADJ, x = ent[0] == tag || ent[2] == tag;
+                checks++;
+                if (r != want_r[i] || w != want_w[i] || x != want_x[i])
+                    printf("  FAIL TLBI of everything (%s), page %d: r%d w%d target %d, want r%d w%d target %d\n", away ? "switched out" : "running", i, r, w, x, want_r[i], want_w[i], want_x[i]), failures++;
+            }
+        }
+        /* EL1 targets at user VAs are in no list: the TLBI drops them. */
+        cpu.ttbr0_el1 = A;
+        static HvBlock lb;
+        lb = (HvBlock){.va = V + 0x80, .flags = HV_BLOCK_EL1, .code = (uint32_t *)(uintptr_t)0x1234};
+        hv_ijc_fill(&cpu, &lb);
+        uint64_t salt1 = cpu.ijc_salt[1];
+        hv_tlb_flush_all(&cpu);
+        checks++;
+        if (cpu.ijc_salt[1] == salt1) printf("  FAIL TLBI of everything kept an EL1 target at a user VA\n"), failures++;
+        hv_knob[HV_K_REVAL] = knob;
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

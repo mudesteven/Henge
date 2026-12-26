@@ -381,7 +381,7 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         int all_asids = op2 == 3 || op2 == 7; /* VAAE1, VAALE1 */
         hv_tlb_flush_va_page(cpu, va, all_asids ? -1 : (int)(xt >> 48));
     } else if (by_asid) {
-        hv_tlb_flush_user(cpu);
+        if (!hv_tlb_other_asid(cpu, (int)(xt >> 48))) hv_tlb_flush_user(cpu);
         hv_tlb_stash_drop(cpu, (int)(xt >> 48));
         cpu->m->stats.reset_why[1]++;
         if (cpu->m->stats_interval) cpu->m->stats.ijc_reset_kind[2]++;
@@ -434,7 +434,7 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
                 }
             }
         }
-        hv_tlb_flush(cpu);
+        hv_tlb_flush_all(cpu);
     }
 }
 

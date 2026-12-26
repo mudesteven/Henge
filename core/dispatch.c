@@ -1104,7 +1104,10 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(ijc_light) / 1e3, RATE(xchained));
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
                 s->stash_hits - last.stash_hits ? (double)(s->stash_entries - last.stash_entries) / (s->stash_hits - last.stash_hits) : 0.0);
-        fprintf(stderr, "  switches that saved nothing %.0f/s, saved over a kept one %.0f/s, found none kept %.0f/s; %.0f entries saved each; fresh branch-cache ids: none yet %.0f/s, another table base %.0f/s, no ASID %.0f/s\n",
+        fprintf(stderr, "  TLBIs of everything that checked instead (HV_REVAL): %.0f/s, %.0f entries kept each, %.1f us each; ids checked %.0f/s, %.0f pages each, %.0f pages/s dropped\n",
+                RATE(reval_flushes), RATE(reval_flushes) > 0 ? RATE(reval_kept) / RATE(reval_flushes) : 0.0, RATE(reval_flushes) > 0 ? RATE(reval_ticks) / RATE(reval_flushes) / 24 : 0.0,
+                RATE(reval_ids), RATE(reval_ids) > 0 ? RATE(reval_pages) / RATE(reval_ids) : 0.0, RATE(reval_lost));
+        fprintf(stderr, "  switches that filled their stash %.0f/s, saved over a kept one %.0f/s, found none kept %.0f/s; %.0f entries saved each; fresh branch-cache ids: none yet %.0f/s, another table base %.0f/s, no ASID %.0f/s\n",
                 RATE(stash_why[0]), RATE(stash_why[1]), RATE(stash_why[2]), RATE(stash_saves) > 0 ? RATE(stash_why[3]) / RATE(stash_saves) : 0.0, RATE(cid_why[0]), RATE(cid_why[1]), RATE(cid_why[2]));
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
                 RATE(tlb_miss_kind[0]) / 1e3, RATE(tlb_miss_kind[1]) / 1e3, RATE(tlb_miss_kind[2]) / 1e3, RATE(tlb_miss_kind[3]) / 1e3);

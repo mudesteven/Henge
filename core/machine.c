@@ -22,7 +22,7 @@ static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT], hv_no_fast_resume;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC",
-    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE"};
+    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID"};
 
 /* Waiting and waking (dispatch.c, wait_for_interrupt): what the environment does not set. */
 static void wait_knobs_init(void) {
@@ -112,6 +112,14 @@ static int init_rest(HvMachine *m) {
        a JIT check of 200 recompiled functions correct; bench times the same within noise). */
     hv_knob[HV_K_IJCPAGES] = getenv("HV_IJC_PAGES") ? atoi(getenv("HV_IJC_PAGES")) : 1;
     hv_knob[HV_K_DNSPROXY] = getenv("HV_DNS_PROXY") ? atoi(getenv("HV_DNS_PROXY")) : 1;
+    /* TLB entries and cached branch targets kept across process switches and TLBIs (mmu.c). HV_STASH_N: how many processes'
+       TLB entries each CPU puts aside (8 before); HV_REVAL: a TLBI of everything walks again for what is cached instead of
+       dropping it; HV_TLBI_EXACT: a TLBI drops only entries of its page and address space; HV_ALLASID: one of a user page
+       in every address space drops just that page's cached targets. */
+    hv_knob[HV_K_STASHN] = getenv("HV_STASH_N") ? atoi(getenv("HV_STASH_N")) : HV_STASHES;
+    hv_knob[HV_K_REVAL] = getenv("HV_REVAL") ? atoi(getenv("HV_REVAL")) : 1;
+    hv_knob[HV_K_TLBIEXACT] = getenv("HV_TLBI_EXACT") ? atoi(getenv("HV_TLBI_EXACT")) : 1;
+    hv_knob[HV_K_ALLASID] = getenv("HV_ALLASID") ? atoi(getenv("HV_ALLASID")) : 1;
     hv_knob[HV_K_RANGEDROP] = getenv("HV_RANGE_DROP") ? atoi(getenv("HV_RANGE_DROP")) : 256;
     hv_knob[HV_K_SYNCWAIT] = getenv("HV_SYNC_WAIT") ? atoi(getenv("HV_SYNC_WAIT")) : 1;
     /* HV_TLB_FLUSH_ALL=1: a whole-TLB flush clears all four tables instead of the entries logged as filled (issue #75
@@ -169,7 +177,11 @@ static int init_rest(HvMachine *m) {
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
         p->ucode = calloc(1u << HV_UCODE_BITS, 8);
         p->cid_chunks = calloc(65536, sizeof *p->cid_chunks);
-        if (!p->ijc || !p->ucode || !p->cid_chunks) return -1;
+        p->ucode_host = calloc(1u << HV_UCODE_BITS, sizeof *p->ucode_host);
+        p->ucode_next = calloc(1u << HV_UCODE_BITS, sizeof *p->ucode_next);
+        p->cid_head = calloc(65536, sizeof *p->cid_head);
+        p->cid_epoch = calloc(65536, sizeof *p->cid_epoch);
+        if (!p->ijc || !p->ucode || !p->cid_chunks || !p->ucode_host || !p->ucode_next || !p->cid_head || !p->cid_epoch) return -1;
         for (int k = 0; k < HV_STASHES; k++) {
             p->stash[k].slot = calloc(HV_STASH_CAP, sizeof *p->stash[k].slot);
             p->stash[k].ent = calloc(HV_STASH_CAP, sizeof *p->stash[k].ent);
@@ -278,7 +290,7 @@ void hv_cpu_process_requests(HvCpu *cpu) {
     pthread_mutex_unlock(&p->req_mu);
     if (flags & HV_REQ_TLB_ALL) {
         cpu->m->stats.flush_why[7]++;
-        hv_tlb_flush(cpu);
+        hv_tlb_flush_all(cpu);
     } else {
         for (uint32_t i = 0; i < n; i++) hv_tlbi_apply(cpu, q[i].op1, q[i].crn, q[i].crm, q[i].op2, q[i].xt);
     }
@@ -469,6 +481,10 @@ void hv_machine_free(HvMachine *m) {
         if (m->percpu[i].thread) mach_port_deallocate(mach_task_self(), m->percpu[i].thread);
         free(m->percpu[i].ijc);
         free(m->percpu[i].ucode);
+        free(m->percpu[i].ucode_host);
+        free(m->percpu[i].ucode_next);
+        free(m->percpu[i].cid_head);
+        free(m->percpu[i].cid_epoch);
         free(m->percpu[i].cid_chunks);
         for (int k = 0; k < HV_STASHES; k++) {
             free(m->percpu[i].stash[k].slot);
@@ -776,6 +792,12 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     p->ijc_keyed_count = 0;
     memset(p->ijc_pages, 0, sizeof p->ijc_pages);
     memset(p->ijc_hint, 0, sizeof p->ijc_hint);
+    /* And so must the (id, page) set and its lists: a page found there under a reused id would not be listed again. */
+    memset(p->ucode, 0, sizeof *p->ucode << HV_UCODE_BITS);
+    memset(p->cid_head, 0, 65536 * sizeof *p->cid_head);
+    p->ucode_count = 0;
+    p->last_fill[0] = p->last_fill[1] = 0;
+    p->ijc_low = 0;
     memset(p->jc, 0, sizeof p->jc);
     cpu->ijc = (uint64_t)(uintptr_t)p->ijc;
     cpu->lines_ptr = (uint64_t)(uintptr_t)&p->irq_line;

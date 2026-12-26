@@ -90,7 +90,8 @@ typedef struct HvStats {
     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
     uint64_t stash_saves, stash_hits, stash_entries; /* user TLB entries kept across process switches */
     uint64_t cid_why[3];      /* fresh branch-cache ids given at a process switch: the ASID had none (new, dropped or reset), its table base changed, no ASIDs */
-    uint64_t stash_why[4];    /* switches that saved nothing (too many entries), saved over a kept one, found none kept; user entries saved */
+    uint64_t reval_flushes, reval_kept, reval_ticks, reval_ids, reval_pages, reval_lost; /* HV_REVAL: whole-TLB TLBIs, entries kept, time; ids whose targets were checked, their pages, pages dropped */
+    uint64_t stash_why[4];    /* switches that filled their stash, saved over a kept one, found none kept; user entries saved */
     uint64_t code_protects;   /* pages that became code (every CPU's TLB scanned for writable entries) */
     uint64_t tlb_miss_kind[4]; /* TLB misses: EL0 empty, EL0 other page there, EL1 empty, EL1 other page there */
     uint64_t stash_stale;     /* process switches that found the stash dropped by a TLBI meanwhile */
@@ -158,12 +159,13 @@ _Static_assert(HV_MAX_CPUS <= UINT16_MAX, "HvBlock.maker width");
    names another address space) and put back when it comes back, as a TLB
    tagged by ASID keeps them. Any TLBI that could touch the address space
    (here or from another CPU) bumps gen; a stash whose gen moved is dropped. */
-#define HV_STASHES 8
+#define HV_STASHES 64 /* at most (HV_STASH_N uses fewer); untouched ones cost nothing */
 #define HV_STASH_CAP 1024
 typedef struct HvTlbStash {
     uint64_t ttbr0;      /* the address space (0: empty); read by other CPUs */
     uint32_t gen;        /* bumped by TLBIs (atomic) */
     uint32_t saved_gen;  /* gen when the entries were saved */
+    uint32_t saved_all_gen; /* and HvPerCpu.stash_all_gen */
     uint32_t n;
     uint64_t used;       /* for replacing the least recently saved */
     uint16_t *slot;      /* slot << 2 | table, as user_fills */
@@ -210,6 +212,13 @@ typedef struct HvPerCpu {
        entries instead of the whole address space's. Emptied with the user half. */
     uint64_t *ucode;
     uint32_t ucode_count;
+    /* Beside each of its entries: the host page the targets were cached from (0: dropped since), and the next entry + 1 of
+       the same id; and each id's first entry + 1. Id 0 is the kernel. So one id's pages can be checked against the page
+       tables after a TLBI of everything (ijc_reval): cid_epoch is ijc_epoch when the id was last found good. */
+    uint64_t *ucode_host;
+    uint32_t *ucode_next, *cid_head, *cid_epoch, ijc_epoch;
+    uint64_t last_host[2];       /* the host page of last_fill */
+    int ijc_low;                 /* EL1 targets at user VAs are cached (early boot): no list has them, so no checking */
     /* Per user id: which 32 MB chunks of its VA (hashed into 256) have cached
        targets, so a TLBI for a big range elsewhere (data, nearly always) drops nothing. */
     uint64_t (*cid_chunks)[4];
@@ -252,6 +261,7 @@ typedef struct HvPerCpu {
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
+    uint32_t stash_all_gen;      /* bumped by TLBIs of every address space (atomic) */
     /* Written by this CPU at every dispatcher entry, so on cache lines of their own: when every CPU bumped one
        shared counter (HvStats.blocks, .recent), each entry pulled that line across cores. hv_machine_blocks sums them. */
     uint8_t own_pad0[128];
@@ -484,7 +494,7 @@ int hv_ic_ivau_drops(void);
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
 enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_JITSEGS, HV_K_FASTEXC,
-    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_COUNT };
+    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_COUNT };
 /* HV_FAST_EXC, a sum of: SVC and ERET through the light helper; the virtual timer's registers too; a timer found due
    at an exception or return raised at once. */
 enum { HV_FASTEXC_EXC = 1, HV_FASTEXC_TIMER = 2, HV_FASTEXC_DUE = 4 };

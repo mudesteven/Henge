@@ -32,6 +32,8 @@ typedef struct HvWalk {
 void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out);
 
 void hv_tlb_flush(HvCpu *cpu);
+void hv_tlb_flush_all(HvCpu *cpu); /* a TLBI of everything: what the page tables still say may stay (HV_REVAL) */
+int hv_tlb_other_asid(HvCpu *cpu, int asid); /* TLBI ASIDE1 of asid leaves the live user entries alone (HV_TLBI_EXACT) */
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va);
 void hv_tlb_flush_user(HvCpu *cpu);
 void hv_kva_hist_dump(FILE *f); /* HV_KVA_HIST, see mmu.c */
@@ -74,7 +76,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid);       /* just 
 /* The same for npages pages from va in one go (big range TLBIs; HV_RANGE_DROP sets how big). */
 int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid);
 void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid);
-void hv_ucode_add(HvCpu *cpu, uint64_t va); /* a user target was cached in this page (current address space) */
+void hv_ucode_add(HvCpu *cpu, uint64_t va, uint64_t host); /* a target is about to be cached in this page (current address space, or the kernel), now at host */
 void hv_tlb_protect_code(HvCpu *cpu, const uint8_t *host_page);
 void hv_tlb_protect_code_page(HvCpu *cpu, struct HvRam *ram, uint64_t pg); /* the same, through the page's write hints */
 
