@@ -102,6 +102,36 @@ Notes, Calendar and System Settings, all open at once.
 The iOS shell (memory caps, background keep-alive, Instant Resume) and the M2's thermals remain to
 be checked on the iPad.
 
+## Checked on the iPad Pro M2 (iPadOS 27.0.1, 8 GB, 2026-12-26)
+
+`macos27-ring` with 4 vCPUs, 3072 MB of guest RAM and a 1 GB code cache. These runs were driven
+remotely with Autopilot, on a separate test copy of the app (`com.henge.app.dev`).
+
+| Check | Result |
+|---|---|
+| JIT | Turned on by the built-in helper in 3–8 s. |
+| Boot to the login screen | About 2½ minutes. |
+| Login to a usable desktop | About 2½ minutes. |
+| Opening Safari | It opened, showing its Start Page. |
+| Memory | Henge used about 3.0 GB. iOS still left about 2.1 GB before its limit. No jetsam. |
+| Guest RAM | 3072 MB on every start. It no longer shrinks after a restart (fixed in 9b7c599). |
+| Heat | `thermal Normal` throughout a 12-minute session. |
+| Code cache | 0 full flushes. 59 evictions in 12 minutes, about 96 ms each with every CPU stopped. |
+| Background and back | Fixed in this branch: the Mac now runs on even when Henge comes back inactive (see below). |
+| Instant Resume, with iOS closing Henge | Saved in 3.7 s (1.18 GB). Resumed in **0.7 s**, Safari still open. |
+
+During login, translation took 8–14% of the time. Waiting on other CPUs and locks (tlbi acks,
+the translation lock) took about 2% of one CPU. On the 15.6.1 guest with 6 vCPUs, the tlbi ack
+waits had taken 30% of one CPU. So use 4 vCPUs on this iPad.
+
+The background bug: Henge brought back while the screen is asleep, or while it sits behind Control
+Center, stays *inactive*. The Mac paused for the background was only resumed on *active*, so it
+stayed paused. The log showed `scene inactive, Mac state 4`. Coming back from the background now
+resumes it either way.
+
+**For daily use:** turn on Instant Resume (Settings). Without it, every time iOS closes Henge you
+pay a full boot and login, about 5 minutes.
+
 ## Building
 
 `ios/scripts/package_ipa.sh` needs Husk's prebuilts (`ios/scripts/fetch_deps.sh`, `HUSK=` path) and
