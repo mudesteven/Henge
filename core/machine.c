@@ -115,11 +115,12 @@ static int init_rest(HvMachine *m) {
     /* TLB entries and cached branch targets kept across process switches and TLBIs (mmu.c). HV_STASH_N: how many processes'
        TLB entries each CPU puts aside (8 before); HV_REVAL: a TLBI of everything walks again for what is cached instead of
        dropping it; HV_TLBI_EXACT: a TLBI drops only entries of its page and address space; HV_ALLASID: one of a user page
-       in every address space drops just that page's cached targets. */
-    hv_knob[HV_K_STASHN] = getenv("HV_STASH_N") ? atoi(getenv("HV_STASH_N")) : HV_STASHES;
-    hv_knob[HV_K_REVAL] = getenv("HV_REVAL") ? atoi(getenv("HV_REVAL")) : 1;
-    hv_knob[HV_K_TLBIEXACT] = getenv("HV_TLBI_EXACT") ? atoi(getenv("HV_TLBI_EXACT")) : 1;
-    hv_knob[HV_K_ALLASID] = getenv("HV_ALLASID") ? atoi(getenv("HV_ALLASID")) : 1;
+       in every address space drops just that page's cached targets. All off: together they made spawns no faster on the Mac
+       (+2.6% time, sd 6.7% of 6 comparisons, 2026-12-26), though they halve the branch-cache ids lost. */
+    hv_knob[HV_K_STASHN] = getenv("HV_STASH_N") ? atoi(getenv("HV_STASH_N")) : 8;
+    hv_knob[HV_K_REVAL] = getenv("HV_REVAL") ? atoi(getenv("HV_REVAL")) : 0;
+    hv_knob[HV_K_TLBIEXACT] = getenv("HV_TLBI_EXACT") ? atoi(getenv("HV_TLBI_EXACT")) : 0;
+    hv_knob[HV_K_ALLASID] = getenv("HV_ALLASID") ? atoi(getenv("HV_ALLASID")) : 0;
     hv_knob[HV_K_ANYVA] = getenv("HV_ANYVA") ? atoi(getenv("HV_ANYVA")) : 1; /* see hv_anyva */
     hv_knob[HV_K_RANGEDROP] = getenv("HV_RANGE_DROP") ? atoi(getenv("HV_RANGE_DROP")) : 256;
     hv_knob[HV_K_SYNCWAIT] = getenv("HV_SYNC_WAIT") ? atoi(getenv("HV_SYNC_WAIT")) : 1;
