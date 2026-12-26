@@ -13,7 +13,7 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_fastexc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash $(B)/test_wake $(B)/test_anyva $(B)/test_regions $(B)/test_codewrite $(B)/test_tlbi \
-        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm
+        $(B)/test_net $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -37,6 +37,8 @@ SLIRP_CFLAGS = $(shell pkg-config --cflags slirp)
 SLIRP_LIBS = $(shell pkg-config --libs slirp)
 $(B)/net_slirp.o: host/net_slirp.c host/*.h devices/*.h core/*.h | $(B)
 	$(CC) $(CFLAGS) $(SLIRP_CFLAGS) -c $< -o $@
+$(B)/test_net: tests/test_net.c host/net_slirp.c host/*.h devices/*.h core/*.h | $(B)
+	$(CC) $(CFLAGS) $(SLIRP_CFLAGS) $< $(SLIRP_LIBS) -o $@
 $(B)/dns_proxy.o: host/dns_proxy.c host/dns_proxy.h core/machine.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 

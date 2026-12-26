@@ -28,6 +28,7 @@
 #define MAX_FRAME 65550
 #define MAX_TIMERS 64
 #define MAX_POLL 1024
+#define MAX_FD 65536
 
 typedef struct Frame {
     uint32_t len;
@@ -58,6 +59,7 @@ static _Atomic int stopping;
 static Timer timers[MAX_TIMERS];
 static struct pollfd pfds[MAX_POLL];
 static int npfd;
+static uint8_t was_read[MAX_FD]; /* by descriptor: libslirp has asked to read this socket since it was made */
 uint64_t hv_net_tx_frames, hv_net_rx_frames;
 
 static char share_socket[256];
@@ -149,7 +151,8 @@ static void timer_mod(void *timer, int64_t expire_ms, void *opaque) {
 }
 
 static void register_poll_socket(slirp_os_socket fd, void *opaque) {
-    (void)fd, (void)opaque;
+    (void)opaque;
+    if (fd >= 0 && fd < MAX_FD) was_read[fd] = 0;
 }
 
 static void unregister_poll_socket(slirp_os_socket fd, void *opaque) {
@@ -164,18 +167,25 @@ static void notify(void *opaque) {
 
 static int add_poll(slirp_os_socket fd, int events, void *opaque) {
     (void)opaque;
-    if (npfd == MAX_POLL) return -1;
+    if (npfd == MAX_POLL || fd < 0 || fd >= MAX_FD) return -1;
     short ev = 0;
-    if (events & SLIRP_POLL_IN) ev |= POLLIN;
+    if (events & SLIRP_POLL_IN) ev |= POLLIN, was_read[fd] = 1;
     if (events & SLIRP_POLL_OUT) ev |= POLLOUT;
     if (events & SLIRP_POLL_PRI) ev |= POLLPRI;
     pfds[npfd] = (struct pollfd){fd, ev, 0};
     return npfd++;
 }
 
+/* poll reports a hang-up or an error whether it was asked for or not, and libslirp reads the socket on either.
+   While the guest is slow to take what has come, it asks to write only: its buffer may be full, and a read
+   then stops the program (assert(buf_len != 0) in soread). So a connection it does not want to read is
+   writable then, nothing more: the write fails, which ends that side, and the rest is read when there is room.
+   A socket it has never read is still connecting, its buffer empty: it must hear that the connection failed. */
 static int get_revents(int idx, void *opaque) {
     (void)opaque;
     short r = pfds[idx].revents;
+    if (r & (POLLHUP | POLLERR) && !(pfds[idx].events & POLLIN) && was_read[pfds[idx].fd])
+        r = (short)((r & ~(POLLHUP | POLLERR)) | (pfds[idx].events & POLLOUT));
     int ev = 0;
     if (r & POLLIN) ev |= SLIRP_POLL_IN;
     if (r & POLLOUT) ev |= SLIRP_POLL_OUT;
