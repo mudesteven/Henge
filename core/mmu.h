@@ -77,7 +77,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid, int *wait);    
 /* The same for npages pages from va in one go (big range TLBIs; HV_RANGE_DROP sets how big). */
 int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid, int *wait);
 /* *wait, 0 at first: whether the TLBI is over only once target has left its block, and what hv_tlbi_drop_over must undo then. */
-enum { HV_DROP_WAIT = 1, HV_DROP_OPEN = 2 };
+enum { HV_DROP_WAIT = 1, HV_DROP_OPEN = 2, HV_DROP_SITES = 4 }; /* SITES: target must drop its load sites (HvCpu.sites) before it is over */
 void hv_tlbi_drop_over(HvCpu *target, int wait);
 void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid);
 void hv_ucode_add(HvCpu *cpu, uint64_t va, uint64_t host); /* a target is about to be cached in this page (current address space, or the kernel), now at host */

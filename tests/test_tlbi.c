@@ -26,6 +26,7 @@ __asm__(
     ".macro USER name, insns:vararg\n _\\name:\n 1:\n \\insns\n cmp x6, x2\n cinc x3, x3, eq\n add x4, x4, #1\n b 1b\n .long 0\n .endm\n"
     "USER g_plain, str x5, [x1] ; ldr x6, [x1, #64] ; str x5, [x1] ; ldr x6, [x1, #64]\n"
     "USER g_pair, stp x5, x5, [x1] ; ldp x6, x7, [x1, #64]\n"
+    "USER g_offset, mov x9, #64 ; str x5, [x1] ; ldr x6, [x1, x9] ; ldr x7, [x1, x9] ; cmp x7, x2 ; csel x6, x7, x6, eq\n"
     "USER g_atomic, ldr x6, [x1, #64] ; swpal x5, x8, [x1]\n"
     /* x0: the PTE, x1, x2: its values, x3, x4: the memory of x1's and x2's page (EL1's own mapping), x5: the TLBI's operand,
        x6: results {late stores, moves}, x7: POISON, x12: the offset used in the page */
@@ -50,7 +51,7 @@ __asm__(
     " ldr x11, [x9]\n cmp x11, x7\n ldr x11, [x6]\n cinc x11, x11, ne\n str x11, [x6]\n str xzr, [x9]\n str xzr, [x9, #64]\n"
     " ldr x11, [x6, #8]\n add x11, x11, #1\n str x11, [x6, #8]\n mov x11, x3\n mov x3, x4\n mov x4, x11\n"
     " add x10, x10, #1\n stlr x10, [x13]\n b 1b\n .long 0\n");
-extern const uint32_t g_plain[], g_pair[], g_atomic[], g_vae1is[], g_vaae1is[], g_vale1is[], g_rvae1is[], g_aside1is[], g_vmalle1is[], g_first[], g_second[];
+extern const uint32_t g_plain[], g_pair[], g_offset[], g_atomic[], g_vae1is[], g_vaae1is[], g_vale1is[], g_rvae1is[], g_aside1is[], g_vmalle1is[], g_first[], g_second[];
 
 static HvMachine m;
 static HvCpu cpus[3];
@@ -153,6 +154,7 @@ int main(void) {
     f += round_of("VAE1IS, plain accesses", g_plain, 0, g_vae1is, NULL, 1, s);
     f += round_of("VAE1IS, plain, never suspended", g_plain, 0, g_vae1is, NULL, 0, s);
     f += round_of("VAE1IS, pairs", g_pair, 0, g_vae1is, NULL, 1, s);
+    f += round_of("VAE1IS, register offsets", g_offset, 0, g_vae1is, NULL, 1, s);
     f += round_of("VAE1IS, atomics", g_atomic, 0, g_vae1is, NULL, 1, s);
     f += round_of("VAE1IS, the page's end (the slow path)", g_plain, PAGE - 72, g_vae1is, NULL, 1, s); /* the load in the last 8 bytes */
     f += round_of("VAAE1IS", g_plain, 0, g_vaae1is, NULL, 1, s);

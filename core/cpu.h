@@ -32,6 +32,15 @@ typedef struct HvTlbHalf {
     int64_t addend;
 } HvTlbHalf;
 
+/* HV_SITES: the page a user load last found its address in, for one check with no TLB lookup before the access. Copies of read
+   entries of TLB table 0, made and used by translated code and dropped (all at once) only by their own CPU:
+   - when an entry of that table goes or changes, by whatever makes it do so (hv_tlb_set, hv_site_drop);
+   - when another CPU dropped one from outside: it asks (HV_REQ_SITES) and waits, as it must for the entry (hv_tlbi_drop_remote_va);
+   - an entry that only gave way to another page's in its slot leaves its copies, which are still right. From then on
+     (sites_loose) any TLBI may be about one of them. */
+typedef struct HvSite { uint64_t page; int64_t addend; } HvSite;
+#define HV_SITES 1024
+
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
    the mapping is what it was with one comparison. Given the addend it gives the VA back. */
 static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
@@ -51,7 +60,7 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #define HV_IJC_TABLES 16
 #define HV_RET_BITS 13 /* entries in a return table */
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
-#define HV_CPU_RET_TAB 0x201000 /* just past the TLB */
+#define HV_CPU_RET_TAB 0x205000 /* just past the TLB */
 
 /* Guest CPU state. While a translated block runs, host x28 points here and the
    guest's x0..x17, x19..x27, x29 and x30 live in the same host registers.
@@ -130,7 +139,10 @@ typedef struct HvCpu {
        this CPU fills it, in translated code (translate_grouped); others only ever store HV_TLB_INVALID in stack_page. */
     uint64_t stack_page __attribute__((aligned(128))); /* 0x580 */
     int64_t stack_addend;    /* 0x588 */
-    /* 0x600: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
+    uint64_t sites_used;     /* 0x590: not 0 once translated code has put something in sites */
+    uint32_t sites_loose;    /* 0x598 */
+    HvSite sites[HV_SITES] __attribute__((aligned(128))); /* 0x600 */
+    /* 0x4600: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing. Each entry (by its code,
        hv_tlb_code) is in three arrays, each table-major: loads read only tlb_r, stores only tlb_w, so the
        lines a stream of loads pulls in hold eight pages each and nothing loads never use. The addend is in
@@ -142,7 +154,7 @@ typedef struct HvCpu {
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x600 - HV_TLB_BYTES];
+    char ret_pad[HV_CPU_RET_TAB - 0x4600 - HV_TLB_BYTES];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -247,7 +259,9 @@ typedef struct HvCpu {
 #define HV_CPU_IJC_TAB     0x440
 #define HV_CPU_STACK_PAGE  0x580
 #define HV_CPU_STACK_ADDEND 0x588
-#define HV_CPU_TLB         0x600
+#define HV_CPU_SITES_USED  0x590
+#define HV_CPU_SITES       0x600
+#define HV_CPU_TLB         0x4600
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
@@ -287,6 +301,8 @@ _Static_assert(offsetof(HvCpu, helper_routine) == HV_CPU_HELPER, "HvCpu layout")
 _Static_assert(offsetof(HvCpu, helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, stack_page) == HV_CPU_STACK_PAGE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, stack_addend) == HV_CPU_STACK_ADDEND, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, sites_used) == HV_CPU_SITES_USED, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, sites) == HV_CPU_SITES, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_r) == HV_CPU_TLB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_w) == HV_CPU_TLB + HV_TLB_W_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_x) == HV_CPU_TLB + HV_TLB_X_OFF, "HvCpu layout");
@@ -373,8 +389,23 @@ static inline void hv_stack_drop(HvCpu *cpu) {
     __atomic_store_n(&cpu->stack_page, HV_TLB_INVALID, __ATOMIC_RELAXED);
 }
 
+static inline void hv_site_drop(HvCpu *cpu) {
+    if (!cpu->sites_used) return;
+    for (int i = 0; i < HV_SITES; i++) cpu->sites[i].page = HV_TLB_INVALID;
+    cpu->sites_used = 0;
+    __atomic_store_n(&cpu->sites_loose, 0, __ATOMIC_RELEASE);
+}
+
 /* Put a whole entry at code: the addend into both halves, whatever the tags (C reads tlb_r's). */
 static inline void hv_tlb_set(HvCpu *cpu, uint32_t code, HvTlbEntry v) {
+    if (code < HV_TLB_SIZE && cpu->sites_used && cpu->tlb_r[code].tag != HV_TLB_INVALID && (cpu->tlb_r[code].tag != v.read_tag || cpu->tlb_r[code].addend != v.addend)) {
+        uint64_t other = v.read_tag != HV_TLB_INVALID ? v.read_tag : v.write_tag; /* neither: cleared, or now for execution only */
+        if (other == HV_TLB_INVALID || other == cpu->tlb_r[code].tag) hv_site_drop(cpu);
+        else {
+            cpu->sites_loose = 1;
+            __atomic_thread_fence(__ATOMIC_RELEASE); /* seen by whoever sees the entry replaced (drop_others) */
+        }
+    }
     cpu->tlb_r[code] = (HvTlbHalf){v.read_tag, v.addend};
     cpu->tlb_w[code] = (HvTlbHalf){v.write_tag, v.addend};
     cpu->tlb_x[code] = v.exec_tag;

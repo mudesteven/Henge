@@ -537,12 +537,13 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 }
                 if (done) {
                     /* It may be between its check of an entry and its access: then not before it has left its block. (With the big lock no other CPU is in one.) */
-                    int ack = hv_knob[HV_K_TLBIACK] == 1 ? wait[i] & HV_DROP_WAIT : hv_knob[HV_K_TLBIACK];
+                    int ack = hv_knob[HV_K_TLBIACK] == 1 || m->sites > 0 ? wait[i] & HV_DROP_WAIT || hv_knob[HV_K_TLBIACK] > 1 : hv_knob[HV_K_TLBIACK];
                     if (m->stats_interval) __atomic_add_fetch(ack ? &m->stats.tlbi_acks : &m->stats.tlbi_free, 1, __ATOMIC_RELAXED);
-                    if (ack && !m->big_lock_on) seq[i] = hv_cpu_post(c, 0);
+                    if (ack && !m->big_lock_on) seq[i] = hv_cpu_post(c, wait[i] & HV_DROP_SITES ? HV_REQ_SITES : 0);
                     continue;
                 }
                 if (m->stats_interval) m->stats.posted_kind[why]++;
+                if (wait[i] & HV_DROP_SITES) hv_cpu_post(c, HV_REQ_SITES); /* entries dropped from here already: the TLBI will not find them */
                 seq[i] = hv_cpu_post_tlbi(c, op1, crn, crm, op2, xt);
             }
             for (int i = 0; i < m->ncpus; i++)
