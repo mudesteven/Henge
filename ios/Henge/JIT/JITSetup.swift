@@ -466,8 +466,8 @@ final class JITCoordinator: ObservableObject {
         guard let problem = JITConnectionProblem(helperMessage: helperMessage),
               case .retry(let wait) = JITRetryPolicy.decision(situation: networkSituation, problem: problem, attempt: attempt)
         else { return false }
-        status = JITRetryPolicy.statusText(nextAttempt: attempt + 1)
-        log("helper could not connect (attempt \(attempt)); retrying in \(Int(wait))s")
+        status = JITRetryPolicy.statusText(nextAttempt: attempt + 1, problem: problem)
+        log("helper failed (\(problem), attempt \(attempt)); retrying in \(Int(wait))s")
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
             guard self != nil else { return }
