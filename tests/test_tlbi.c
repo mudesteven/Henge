@@ -23,11 +23,12 @@
 __asm__(
     ".arch armv8.4-a\n .text\n .p2align 4\n"
     /* x1: the address, x2: POISON, x3: loads that returned it, x4: rounds, x5: a value never POISON */
-    ".macro USER name, insns:vararg\n _\\name:\n 1:\n \\insns\n cmp x6, x2\n cinc x3, x3, eq\n add x4, x4, #1\n b 1b\n .long 0\n .endm\n"
-    "USER g_plain, str x5, [x1] ; ldr x6, [x1, #64] ; str x5, [x1] ; ldr x6, [x1, #64]\n"
-    "USER g_pair, stp x5, x5, [x1] ; ldp x6, x7, [x1, #64]\n"
-    "USER g_offset, mov x9, #64 ; str x5, [x1] ; ldr x6, [x1, x9] ; ldr x7, [x1, x9] ; cmp x7, x2 ; csel x6, x7, x6, eq\n"
-    "USER g_atomic, ldr x6, [x1, #64] ; swpal x5, x8, [x1]\n"
+    /* one instruction a line: ';' starts a comment here, and in a macro's argument either separator loses what follows it */
+    ".macro AGAIN\n cmp x6, x2\n cinc x3, x3, eq\n add x4, x4, #1\n b 1b\n .long 0\n .endm\n"
+    "_g_plain:\n 1:\n str x5, [x1]\n ldr x6, [x1, #64]\n str x5, [x1]\n ldr x6, [x1, #64]\n AGAIN\n"
+    "_g_pair:\n 1:\n stp x5, x5, [x1]\n ldp x6, x7, [x1, #64]\n AGAIN\n"
+    "_g_offset:\n 1:\n mov x9, #64\n str x5, [x1]\n ldr x6, [x1, x9]\n ldr x7, [x1, x9]\n cmp x7, x2\n csel x6, x7, x6, eq\n AGAIN\n"
+    "_g_atomic:\n 1:\n ldr x6, [x1, #64]\n swpal x5, x8, [x1]\n AGAIN\n"
     /* x0: the PTE, x1, x2: its values, x3, x4: the memory of x1's and x2's page (EL1's own mapping), x5: the TLBI's operand,
        x6: results {late stores, moves}, x7: POISON, x12: the offset used in the page */
     ".macro MOVER name, tlbi:vararg\n _\\name:\n 1:\n str x1, [x0]\n dsb ish\n \\tlbi\n dsb ish\n"
