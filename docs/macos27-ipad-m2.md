@@ -114,9 +114,9 @@ remotely with Autopilot, on a separate test copy of the app (`com.henge.app.dev`
 | Login to a usable desktop | About 2½ minutes. |
 | Opening Safari | It opened, showing its Start Page. |
 | Memory | Henge used about 3.0 GB. iOS still left about 2.1 GB before its limit. No jetsam. |
-| Guest RAM | 3072 MB on every start. It no longer shrinks after a restart (fixed in 9b7c599). |
-| Heat | `thermal Normal` throughout a 12-minute session. |
-| Code cache | 0 full flushes. 59 evictions in 12 minutes, about 96 ms each with every CPU stopped. |
+| Guest RAM | 3072 MB on every start, including three starts in one process and a restart from inside macOS (fixed in 737c2f1, see below). |
+| Heat and stability | `thermal Normal` throughout a 25-minute session that loaded 6 websites in Safari and opened Notes and System Settings 6 times. No guest panic or restart. |
+| Code cache | 0 full flushes. Each eviction stops every CPU: 96 ms before a366c4d, 76 ms after it (127 evictions in 25 minutes). |
 | Background and back | Fixed in this branch: the Mac now runs on even when Henge comes back inactive (see below). |
 | Instant Resume, with iOS closing Henge | Saved in 3.7 s (1.18 GB). Resumed in **0.7 s**, Safari still open. |
 
@@ -128,6 +128,28 @@ The background bug: Henge brought back while the screen is asleep, or while it s
 Center, stays *inactive*. The Mac paused for the background was only resumed on *active*, so it
 stayed paused. The log showed `scene inactive, Mac state 4`. Coming back from the background now
 resumes it either way.
+
+The restart bug: after a Mac ends, iOS reuses its address space, and the largest free piece is
+then about the old RAM's size or nothing at all. Keeping 512 MB back from that piece shrank the
+Mac at every restart. Using the piece whole made the restart fail. Now the old RAM's range stays
+reserved, with its pages given back, and the next Mac maps its RAM there.
+
+### CPU: benchmarks in the guest's Terminal
+
+`perl` loop, 60 process spawns, `gzip -9` of the word list, timed with `/usr/bin/time -p`:
+
+| | perl | spawns | gzip |
+|---|---|---|---|
+| iPad, macOS 27 guest | 0.29–0.31 s | 0.41–0.50 s | 0.56–0.58 s |
+| Mac host, native | 0.10 s | 0.11 s | 0.27 s |
+
+Thirteen rounds alternated these settings live (`knob`), with the code cache flushed before each
+round: `HV_RECHECK=0`, `HV_SUPERBLOCKS=1` and `HV_MOVIMM=1`. None of them moved the numbers
+beyond round-to-round noise, so the defaults stay.
+
+A profile of login and app launches (`HV_PROF_IOS=2`) put 75–80% of busy time in translated
+code. Of that, 21% was waiting on software-TLB entries that were not in the L1 cache. The TLB is
+2 MB per vCPU, and table-major is already the default.
 
 **For daily use:** turn on Instant Resume (Settings). Without it, every time iOS closes Henge you
 pay a full boot and login, about 5 minutes.
