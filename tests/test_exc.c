@@ -129,10 +129,12 @@ int main(void) {
 
     static const TestProgram sf = TEST_PROGRAM(p_sysreg_fast);
     m.stats_interval = 1000000;
+    hv_stats_collect(&m); /* the helper counts are kept per CPU */
     uint64_t mrs0 = m.stats.helper[HV_OP_MRS], msr0 = m.stats.helper[HV_OP_MSR];
     uint64_t f2 = m.stats.flush_why[2], f3 = m.stats.flush_why[3];
     if (!run(&sf, &c, 0)) {
         m.stats_interval = 0;
+        hv_stats_collect(&m);
         check("sysreg_fast", "UAO #1", c.x[1], 1u << 23);
         check("sysreg_fast", "UAO #0", c.x[2], 0);
         check("sysreg_fast", "UAO reg", c.x[3], 1u << 23);
