@@ -48,6 +48,8 @@ struct SessionView: View {
     @State private var helperRunning = false
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @Environment(\.scenePhase) private var scenePhase
+    /// The phase before the current one: back from the background counts as coming back, active or not.
+    @State private var lastPhase = ScenePhase.active
 
 
     var body: some View {
@@ -176,7 +178,13 @@ struct SessionView: View {
         }
         .onChange(of: pointerNeeded) { PointerLock.set(!$0) }
         .onChange(of: scenePhase) { phase in
-            guard phase != .active else {
+            let from = lastPhase
+            lastPhase = phase
+            HengeLog.log("session", "scene \(phase == .active ? "active" : phase == .inactive ? "inactive" : "background"), Mac state \(henge_vm_state())")
+            // Back in the foreground: the GPU is Henge's again, so the Mac runs on. Not only on active: a Henge brought
+            // back while the screen is asleep or behind Control Center stays inactive, and its Mac stayed paused
+            // until it was touched (an iPad Pro M2, 2026-12-26).
+            guard phase != .active, !(phase == .inactive && from == .background) else {
                 display.refresh()
                 InstantResume.cameBack(mac)
                 return

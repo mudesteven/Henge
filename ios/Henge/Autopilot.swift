@@ -8,6 +8,7 @@ import UIKit
 /// Documents/henge-autopilot-once.txt is renamed to henge-autopilot.txt and followed, so the next
 /// launch runs nothing. Put the files there with devicectl device copy to. One command per line,
 /// picking up lines added later while it runs:
+///   jit                turn JIT on with built-in StikJIT, as Turn On JIT does, and wait for it
 ///   mac [NAME]         start that Mac (the one used last without a name) once JIT is on
 ///   wait SECONDS
 ///   type TEXT          typed into the Mac (the log shows only how long it is)
@@ -62,6 +63,14 @@ enum Autopilot {
         let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
         let arg = parts.count > 1 ? parts[1] : ""
         switch parts[0] {
+        case "jit":
+            // Turn JIT on as Turn On JIT does, then wait for it (up to 2 minutes).
+            if !JITBootstrap.ready {
+                JITCoordinator.shared.method = .builtIn
+                JITCoordinator.shared.enable()
+                for _ in 0..<240 where !JITBootstrap.ready { try? await Task.sleep(nanoseconds: 500_000_000) }
+            }
+            HengeLog.log("autopilot", JITBootstrap.ready ? "JIT is on" : "JIT did not come on")
         case "mac":
             for _ in 0..<240 where !JITBootstrap.ready { try? await Task.sleep(nanoseconds: 500_000_000) }
             guard JITBootstrap.ready else { HengeLog.log("autopilot", "JIT is not on; not starting a Mac"); return }
