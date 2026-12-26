@@ -20,6 +20,10 @@ enum EngineTuning {
         // base register) and far fewer display freezes with the refresh event (issue #164). The Mac tool leaves both off.
         "HV_GROUPS": "1",
         "HV_PVG_VBLANK": "1",
+        // No HV_BALLOON default (#214 set "0"), so MemoryRelief (KeepAlive.swift) finds no balloon and does nothing:
+        // the balloon is untried on a phone, it can punch a whole 16 KB page for a 4 KB one the guest lists
+        // (devices/virtio_balloon.c), and #214's one test run had an unexplained guest panic. HV_BALLOON=0 in
+        // henge-env.txt turns it on.
         "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
         // The stats line stays, without the diagnostics that cost the guest time: a second page walk per slow access
         // that missed the TLB and per lookup miss, and a walk of every translated block at each line (~1.7M on a
