@@ -79,6 +79,26 @@ landed wherever the pointer already was.
 - The set-up disk is kept as `~/HengeTest/mac27-desktop` (user `henge`, password `henge`), so later
   comparisons can start from the desktop.
 
+### With the 8 GB iPad's limits (3 GB Mac, 1 GB code cache, the iOS engine defaults)
+
+The same desktop disk, booted with `--ram 3072`, `HV_JIT_MB=1024` and `HV_GROUPS=1 HV_PVG_VBLANK=1
+HV_STATS_DEEP=0 HV_HZ=60 HV_FLUSH=2`. The workload was login, Safari, Wikipedia, an article, then
+Notes, Calendar and System Settings, all open at once.
+
+- Everything opened, with no panics.
+- **The code cache filled:** 1 GB, about 3.2-3.3M blocks of about 320 bytes each. It evicted 39-58
+  times in 5-7 minutes, at about 47 ms each, so 1.8-2.8 s in all. There were no full flushes.
+  `macos27-ring`, which evicts a segment at a time, did no better here: 39 evictions and 1.8 s,
+  against 44 and 2.1 s on `macos27-perf` over the same steps.
+- **Peak footprint was 5.32 GB on the Mac.** 2.4 GB of that was ParavirtualizedGraphics IOSurfaces,
+  which the iPad's own display code does not have. 1.8 GB was untagged (the touched guest RAM and
+  the code) and 0.73 GB was large mallocs: the block and chain tables, which are sized for the
+  1 GB cache.
+- **Estimate for the iPad:** 3 GB guest + 1 GB code + about 0.7 GB tables + display. That is about
+  5-5.2 GB, under the 5.5 GB limit at which the app picks the 1 GB cache, with little room. On the
+  iPad, watch the footprint line in the log. If iOS closes Henge, set the code cache to 512 MB in
+  Settings before you lower the Mac's memory.
+
 The iOS shell (memory caps, background keep-alive, Instant Resume) and the M2's thermals remain to
 be checked on the iPad.
 
