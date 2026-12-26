@@ -20,10 +20,20 @@ enum GuestMemory {
         // makes up the difference with its own swap, on the Mac's disk, which iOS has none of.
         let physical = ProcessInfo.processInfo.physicalMemory >> 20
         let fits: UInt64 = physical <= 6700 ? 2048 : physical <= 8700 ? 3072 : UInt64.max
-        let ram = min(UInt64(mac.ramMB), room, reach > 512 ? reach - 512 : 0, fits) / 512 * 512
-        HengeLog.log("session", "guest RAM \(ram) MB (asked \(mac.ramMB), disk room \(room), largest mapping \(reach), this device fits \(fits == UInt64.max ? "any" : String(fits)))")
+        // 512 MB is kept back for what the engine maps after the guest's RAM. After a restart the largest free piece
+        // is usually the previous Mac's own RAM, freed: that size, with the engine beside it, has just run in this
+        // process, so it is used again whole. Keeping 512 MB back from it as well shrank the Mac at every restart
+        // (an iPad Pro M2, 2026-12-26: 3072, then 2560, then 2048 MB, and macOS swapped hard).
+        let usable = max(reach > 512 ? reach - 512 : 0, lastRunMB > 0 && reach >= lastRunMB ? lastRunMB : 0)
+        let ram = min(UInt64(mac.ramMB), room, usable, fits) / 512 * 512
+        HengeLog.log("session", "guest RAM \(ram) MB (asked \(mac.ramMB), disk room \(room), largest mapping \(reach), "
+                     + "this device fits \(fits == UInt64.max ? "any" : String(fits)), last run \(lastRunMB))")
+        if ram > 0 { lastRunMB = ram }
         return ram
     }
+
+    /// The RAM the last Mac in this process booted with (0: none yet).
+    private static var lastRunMB: UInt64 = 0
 }
 
 /// machine.json in an exported folder (tools/export_ios.sh writes it).
