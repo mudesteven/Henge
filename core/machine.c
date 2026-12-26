@@ -54,7 +54,7 @@ int hv_knob_set(HvMachine *m, const char *name, int value) {
     for (int i = 0; i < HV_K_COUNT; i++)
         if (!strcmp(name, hv_knob_names[i])) {
             hv_knob[i] = value;
-            if (i >= HV_K_WFI_EXACT) return 1; /* nothing translated depends on these */
+            if (i >= HV_K_WFI_EXACT && i <= HV_K_VBLANK_DUE) return 1; /* waiting and waking: nothing translated depends on these */
             __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
             hv_machine_kick_all(m);
             return 1;
