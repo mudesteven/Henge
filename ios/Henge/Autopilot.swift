@@ -47,7 +47,7 @@ enum Autopilot {
             let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
             var lines = text.components(separatedBy: "\n")
             lines.removeLast() // only whole lines: the last piece has no newline yet
-            if lines.count < done { done = 0 } // a new file
+            if lines.count < done, !lines.isEmpty { done = 0 } // a new file (an empty read is one being rewritten: wait for it)
             while done < lines.count, !Task.isCancelled {
                 let line = lines[done].trimmingCharacters(in: .whitespaces)
                 done += 1
