@@ -118,6 +118,8 @@ remotely with Autopilot, on a separate test copy of the app (`com.henge.app.dev`
 | Heat and stability | `thermal Normal` throughout a 25-minute session that loaded 6 websites in Safari and opened Notes and System Settings 6 times. No guest panic or restart. |
 | Code cache | 0 full flushes. Each eviction stops every CPU: 96 ms before a366c4d, 76 ms after it (127 evictions in 25 minutes). |
 | Background and back | Fixed in this branch: the Mac now runs on even when Henge comes back inactive (see below). |
+| GPU crash | A 45-minute session crashed after 22 minutes: the GPU driver faulted creating a render pipeline (upstream issue #102). With the fix from upstream PR #188 (94d2be5), the same 39-minute session ran with no crash. |
+| Long background stay | 20 minutes in the background with the Mac paused: woke to its desktop, live. |
 | Instant Resume, with iOS closing Henge | Saved in 3.7 s (1.18 GB). Resumed in **0.7 s**, Safari still open. |
 
 During login, translation took 8–14% of the time. Waiting on other CPUs and locks (tlbi acks,
