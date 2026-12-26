@@ -57,8 +57,9 @@ typedef struct HvBlock {
 #define HV_BLOCK_FPOFF 2u        /* CPACR_EL1.FPEN traps FP/SIMD at this EL */
 #define HV_BLOCK_SPX   4u        /* EL1 with SPSel = 1 (SP_EL1 in use, SP_EL0 banked) */
 #define HV_BLOCK_PAN   8u        /* EL1 with PSTATE.PAN set (selects TLB table 2) */
+#define HV_BLOCK_ANYVA 16u       /* good wherever its page is mapped (hv_anyva); past the branch-cache table index */
 
-_Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN) <= UINT16_MAX, "HvBlock.flags width");
+_Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN | HV_BLOCK_ANYVA) <= UINT16_MAX, "HvBlock.flags width");
 
 #define HV_MAX_RAM 8
 #define HV_MAX_MMIO 48
@@ -494,12 +495,31 @@ int hv_ic_ivau_drops(void);
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
 enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_JITSEGS, HV_K_FASTEXC,
-    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_COUNT };
+    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_COUNT };
 /* HV_FAST_EXC, a sum of: SVC and ERET through the light helper; the virtual timer's registers too; a timer found due
    at an exception or return raised at once. */
 enum { HV_FASTEXC_EXC = 1, HV_FASTEXC_TIMER = 2, HV_FASTEXC_DUE = 4 };
 extern int hv_knob[HV_K_COUNT];
 extern int hv_no_fast_resume; /* HV_NO_FAST_RESUME: every exception and return goes through the dispatcher */
+
+/* HV_ANYVA: one translation for every address a page of user code is mapped at. ASLR slides dyld and the program itself
+   anew in each process, and with blocks keyed by VA every process translated the same physical code again (half of all
+   translations while a shell spawns commands). Such a block's va is its offset in its 16 KB page and every address in it
+   is relative to that page; cpu->page_va says where the page is mapped, and is set on each way into one:
+     - the dispatcher, and C that names the next block (hv_ijc_resolve, fast_resume): in C;
+     - a hit in the indirect-branch cache: the entry leads to HV_ANYVA_ENTRY words before the block, which take the
+       page from x15, the tag (VA ^ salt; user salts are bits 63..48 only);
+     - a predicted return: the code after the call takes it from x30 (put_call);
+     - another block of the same page: it is right already. Exits to other pages go through the branch cache.
+   Whether a page's code is translated so depends on the VA page alone, so blocks chained in a page are of one kind.
+   Not the shared region (one address in every process) nor the kernel. */
+#define HV_ANYVA_ENTRY 2
+#define HV_PAGE_OFF ((1ull << HV_TLB_PAGE_BITS) - 1)
+static inline int hv_anyva(const HvMachine *m, uint64_t va, uint32_t flags) {
+    if ((flags & HV_BLOCK_EL1) || va >> 48 || va - 0x180000000ull < 0x180000000ull || !hv_knob[HV_K_ANYVA] || !m->chain || m->trace) return 0;
+    return ((va ^ m->stop_pc) & ~HV_PAGE_OFF) && ((va ^ m->stop_pc2) & ~HV_PAGE_OFF); /* a stop is at a VA */
+}
+
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */
 extern uint32_t *hv_smc_counts;

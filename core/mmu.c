@@ -1251,6 +1251,13 @@ int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b) {
     return ok;
 }
 
+int hv_ijc_fill_at(HvCpu *cpu, HvBlock *b, uint64_t va) {
+    if (!(b->flags & HV_BLOCK_ANYVA)) return hv_ijc_fill_checked(cpu, b);
+    HvBlock at; /* what the fill reads of it (field by field: no memcpy here) */
+    at.va = va, at.pa = b->pa, at.flags = b->flags, at.gen = b->gen, at.ram = b->ram, at.pg = b->pg, at.code = b->code - HV_ANYVA_ENTRY;
+    return hv_ijc_fill_checked(cpu, &at);
+}
+
 static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags);
 
 void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
@@ -1261,6 +1268,9 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
     HvMachine *m = cpu->m;
     HvPerCpu *pcs = cpu->pc_state;
     int kernel = flags & HV_BLOCK_EL1;
+    flags &= ~HV_BLOCK_ANYVA; /* the branch's block; the target's own kind: */
+    if (hv_anyva(m, va, flags)) flags |= HV_BLOCK_ANYVA;
+    uint64_t key = flags & HV_BLOCK_ANYVA ? va & HV_PAGE_OFF : va;
 #define FAIL(k) do { if (m->stats_interval) cpu->pc_state->hot.light_fail[k]++; return 0; } while (0)
     if (!m->chain || va == m->stop_pc || va == m->stop_pc2 || (int)((va >> 55) & 1) != kernel || (va & 3)) FAIL(0);
     if (pcs->ijc_keyed_count >= (1u << 17) || pcs->ucode_count + 1 >= (1u << HV_UCODE_BITS) / 2) FAIL(1);
@@ -1289,14 +1299,14 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     HvBlock *b = pcs->jc[j].va == va ? pcs->jc[j].b : NULL;
     if (!(b && b->pa == pa && b->flags == flags && b->gen == gen)) {
-        b = hv_block_find(m, hv_block_hash(va, pa, flags), va, pa, flags, gen);
+        b = hv_block_find(m, hv_block_hash(key, pa, flags), key, pa, flags, gen);
         if (!b) FAIL(3);
 #undef FAIL
         pcs->jc[j].va = va, pcs->jc[j].b = b;
     }
     if (m->stats_interval) { /* what the fill replaces, as the dispatcher counts it */
         uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
-        uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
+        uint64_t tag = va ^ cpu->ijc_salt[kernel];
         uint64_t old = t[(size_t)hv_ijc_index(tag) * 2];
         int k = !old ? 0 : (old >> 48) != (tag >> 48) ? 1 : 2;
         if (k == 1) {
@@ -1308,7 +1318,8 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         if (!kernel) cpu->pc_state->hot.light_region[(va - 0x180000000ull) < 0x100000000ull ? 0 : 1]++;
     }
     /* Cached only while the TLB still maps it, inside ijc_seq (see hv_ijc_fill_checked). */
-    if (!hv_ijc_fill_checked(cpu, b)) return 0;
+    if (!hv_ijc_fill_at(cpu, b, va)) return 0;
+    cpu->page_va = va & ~HV_PAGE_OFF; /* it runs next, entered at its code */
     return b->code;
 }
 

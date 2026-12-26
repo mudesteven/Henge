@@ -45,6 +45,10 @@ void *hv_fast_resume(HvCpu *cpu) {
     uint64_t *ent = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
     void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
     int found = code != NULL;
+    if (found && hv_anyva(m, va, flags)) { /* not through its entry words: x15 is not the tag here */
+        cpu->page_va = va & ~HV_PAGE_OFF;
+        code = (uint32_t *)code + HV_ANYVA_ENTRY;
+    }
     if (!code) code = hv_ijc_resolve(cpu, va, flags); /* made already but not cached: cache it */
     if (code) {
         /* A block found in the hash may be one another CPU just wrote, and this one must not run what it fetched
@@ -102,7 +106,7 @@ uint64_t hv_light(HvCpu *cpu, const HvHelperInfo *info) {
     }
     if (m->stats_interval) cpu->pc_state->hot.helper[op]++;
     if (op == HV_OP_ERET) hv_eret(cpu);
-    else hv_take_exception(cpu, HV_EXC_SYNC, HV_EC_SVC64 << 26 | 1u << 25 | ((insn >> 5) & 0xffff), 0, 0, info->pc + 4);
+    else hv_take_exception(cpu, HV_EXC_SYNC, HV_EC_SVC64 << 26 | 1u << 25 | ((insn >> 5) & 0xffff), 0, 0, info->pc + (info->op & HV_OP_ANYVA ? cpu->page_va : 0) + 4);
     void *code = hv_fast_resume(cpu);
     return code ? (uint64_t)(uintptr_t)code : HV_LIGHT_LEAVE;
 }

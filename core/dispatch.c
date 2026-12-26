@@ -424,15 +424,17 @@ static HvBlock *alloc_block_in_seg(HvMachine *m, uint32_t seg) {
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
     int failed = 0;
+    if (hv_anyva(m, va, flags)) flags |= HV_BLOCK_ANYVA;
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     __typeof__(cpu->pc_state->jc[0]) *jc = cpu->pc_state->jc;
     HvBlock *c = jc[j].va == va ? jc[j].b : NULL;
     if (c && c->pa == pa && c->flags == flags && c->ram->page_gen[c->pg] == c->gen) return c;
-    uint32_t h = hash_of(va, pa, flags);
+    uint64_t key = flags & HV_BLOCK_ANYVA ? va & HV_PAGE_OFF : va; /* the block's va */
+    uint32_t h = hash_of(key, pa, flags);
     HvRam *ram = hv_ram_lookup(m, pa);
     uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
     uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
-    HvBlock *b = find(m, h, va, pa, flags, gen);
+    HvBlock *b = find(m, h, key, pa, flags, gen);
     if (b) {
         jc[j].va = va, jc[j].b = b;
         return b;
@@ -451,7 +453,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     }
     /* Translate without the lock, into this thread's buffer... */
-    HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
+    HvBlock nb = {.va = key, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TRANSLATE, __ATOMIC_RELAXED);
@@ -475,7 +477,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     block_dump(&nb, code);
     /* ...then take the lock only to publish it. */
     tr_lock(m);
-    b = find(m, h, va, pa, flags, gen); /* another CPU may have just made it: ours is dropped (its space stays used until its segment is taken back) */
+    b = find(m, h, key, pa, flags, gen); /* another CPU may have just made it: ours is dropped (its space stays used until its segment is taken back) */
     if (b) {
         hv_translate_discard_slots(m);
         pthread_mutex_unlock(&m->tr_mu);
@@ -639,7 +641,8 @@ uint32_t hv_helper(HvCpu *cpu, const HvHelperInfo *info_in) {
 
 static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     HvHelperInfo info_copy = *info_in;
-    info_copy.op &= HV_OP_MASK; /* the rest: hv_helper_thunk's refill flags, and HV_OP_LIGHT */
+    if (info_copy.op & HV_OP_ANYVA) info_copy.pc += cpu->page_va;
+    info_copy.op &= HV_OP_MASK; /* the rest: hv_helper_thunk's refill flags, HV_OP_LIGHT and HV_OP_ANYVA */
     const HvHelperInfo *info = &info_copy;
     if (info->op < 12 && cpu->m->stats_interval) cpu->pc_state->hot.helper[info->op]++;
     if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS))
@@ -901,11 +904,12 @@ static void print_profile(HvMachine *m) {
             if (k < nfn) fn[k].n++;
             continue;
         }
-        uint32_t h = (uint32_t)((b->va >> 2) ^ b->flags) & (SLOTS - 1);
+        uint64_t bva = b->flags & HV_BLOCK_ANYVA ? b->pa : b->va; /* one block for many VAs: by where the code is */
+        uint32_t h = (uint32_t)((bva >> 2) ^ b->flags) & (SLOTS - 1);
         int probes = 0;
-        while (top[h].n && (top[h].va != b->va || top[h].flags != b->flags) && ++probes < 64) h = (h + 1) & (SLOTS - 1);
+        while (top[h].n && (top[h].va != bva || top[h].flags != b->flags) && ++probes < 64) h = (h + 1) & (SLOTS - 1);
         if (probes == 64) continue; /* table full: the block is too cold to make the list anyway */
-        top[h].va = b->va;
+        top[h].va = bva;
         top[h].flags = b->flags;
         top[h].ninsns = b->ninsns;
         top[h].n++;
@@ -1421,10 +1425,11 @@ static int run_loop(HvCpu *cpu, int one) {
         /* Remember it for indirect branches (not the tests' stop PC: that must reach us). */
         /* EL0 tables only hold user VAs and EL1 tables kernel VAs, so each half has its own salt. */
         int kernel = b->flags & HV_BLOCK_EL1;
-        if (m->chain && b->va != m->stop_pc && b->va != m->stop_pc2 && (int)((b->va >> 55) & 1) == kernel) {
+        uint64_t at = cpu->pc; /* b->va, but for a block good at any */
+        if (m->chain && at != m->stop_pc && at != m->stop_pc2 && (int)((at >> 55) & 1) == kernel) {
             HvPerCpu *pcs = cpu->pc_state;
             uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
-            uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
+            uint64_t tag = at ^ cpu->ijc_salt[kernel];
             uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
             if (why == 5 && (ent[0] == tag || ent[2] == tag)) {
                 why = 4; /* it was cached: not a miss */
@@ -1471,11 +1476,11 @@ static int run_loop(HvCpu *cpu, int one) {
                 }
                 cpu->pc_state->hot.fill_kind[kind]++;
             }
-            if (hv_ijc_fill_checked(cpu, b) && m->stats_interval) cpu->pc_state->hot.ijc_fills++;
+            if (hv_ijc_fill_at(cpu, b, at) && m->stats_interval) cpu->pc_state->hot.ijc_fills++;
         }
         /* The block before left through a chainable direct branch to this one: link them. */
         /* Only if nothing in between (an abort, an interrupt) sent the CPU elsewhere. */
-        if (pending_chain && !m->trace && b->va == chain_pc && b->flags == chain_flags) chain(m, pending_chain, b);
+        if (pending_chain && !m->trace && at == chain_pc && (b->flags & ~HV_BLOCK_ANYVA) == chain_flags) chain(m, pending_chain, b);
         pending_chain = NULL;
         if (m->trace) fprintf(stderr, "block %llx el%u\n", (unsigned long long)cpu->pc, cpu->el);
         if (m->log >= 4 && host_pointer_check(cpu, prev_pc)) return HV_EXIT_UNSUPPORTED;
@@ -1512,6 +1517,7 @@ static int run_loop(HvCpu *cpu, int one) {
         if (m->stats_interval && cpu->index == 0 && (entered & 0xffff) == 0) print_stats(cpu, 0);
         if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= hv_jit_extent(&m->jit) || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))
             fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
+        cpu->page_va = at & ~HV_PAGE_OFF;
         hv_enter(cpu, b->code);
 
         if (cpu->exit_reason == HV_EXIT_BRANCH && cpu->last_stub && m->chain) {

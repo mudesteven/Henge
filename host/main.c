@@ -152,10 +152,11 @@ static void prof_sample(thread_act_t th) {
                     break;
                 }
         }
-        uint32_t h = (uint32_t)((b->va >> 2) * 0x9e3779b1u) & (PROF_SLOTS - 1);
+        uint64_t bva = b->flags & HV_BLOCK_ANYVA ? b->pa : b->va; /* one block for many VAs: by where the code is */
+        uint32_t h = (uint32_t)((bva >> 2) * 0x9e3779b1u) & (PROF_SLOTS - 1);
         for (int p = 0; p < 32; p++, h = (h + 1) & (PROF_SLOTS - 1)) {
-            if (!prof_blocks[h].n || prof_blocks[h].va == b->va) {
-                prof_blocks[h].va = b->va, prof_blocks[h].el = el, prof_blocks[h].n++;
+            if (!prof_blocks[h].n || prof_blocks[h].va == bva) {
+                prof_blocks[h].va = bva, prof_blocks[h].el = el, prof_blocks[h].n++;
                 break;
             }
         }

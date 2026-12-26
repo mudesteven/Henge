@@ -32,6 +32,7 @@
 #define CPU_IJC_SALT 0x3d8
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
+#define CPU_PAGE_VA 0x518
 #define IJC_BITS 18
 
     .text
@@ -322,7 +323,11 @@ _hv_chain_thunk:
 2:  str x6, [x28, #CPU_LAST_STUB]
 1:  stp x0, x1, [x28]
     ldr x0, [x7, #8]
-    str x0, [x28, #CPU_PC]
+    tbz x0, #0, 3f                // bit 0: relative to where the block's page is mapped (hv_anyva)
+    ldr x1, [x28, #CPU_PAGE_VA]
+    add x0, x0, x1
+    sub x0, x0, #1
+3:  str x0, [x28, #CPU_PC]
     ldr x1, [x28, #CPU_EXIT]
     br x1
 
@@ -400,11 +405,13 @@ _hv_xjump_thunk:
     eor x15, x15, x7
     cbnz x15, 6f
     ldr x6, [x6, #8]
+    mov x15, x7                   // the tag, as an inline lookup leaves it (hv_anyva)
     br x6
 6:  ldr x15, [x6, #16]
     eor x15, x15, x7
     cbnz x15, 1f
     ldr x6, [x6, #24]
+    mov x15, x7
     br x6
 1:  // a miss: as hv_ijc_thunk, then leave if the block is not made yet
     ldr x7, [x28, #CPU_REFILL_RET]

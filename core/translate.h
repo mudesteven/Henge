@@ -12,6 +12,7 @@ typedef struct HvHelperInfo {
     uint32_t op;
 } HvHelperInfo;
 
+#define HV_OP_ANYVA 0x40u /* in op: pc is relative to cpu->page_va */
 enum {
     HV_OP_MEM = 1,     /* a load or store the fast path did not handle: emulate it whole */
     HV_OP_MRS,
@@ -30,7 +31,7 @@ enum {
 /* In the op word's low byte with one of the above: hv_helper_thunk tries hv_light first (light.c), which answers with
    one of these, or the code to go on in. */
 #define HV_OP_LIGHT 0x80u
-#define HV_OP_MASK 0x7fu
+#define HV_OP_MASK 0x3fu
 enum { HV_LIGHT_DONE, HV_LIGHT_FULL /* not done: the full helper */, HV_LIGHT_LEAVE /* to the dispatcher, at cpu->pc */ };
 
 #define HV_MAX_BLOCK_INSNS 128
