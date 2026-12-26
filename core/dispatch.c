@@ -703,67 +703,124 @@ static void count_wait(HvCpu *cpu, int end, uint64_t t0, uint64_t due) {
     p->hot.wake_lat_ticks += lat;
 }
 
-/* WFI: sleep until an interrupt is pending (masked or not) or the next timer
-   event, at most 10 ms. WFI may complete early, so the guest just runs again
-   if nothing happened. */
+/* The devices' and timers' turn, from the dispatcher (which checks for interrupts after it): when the CPU's timer is due. */
+static uint64_t do_tick(HvCpu *cpu) {
+    HvPerCpu *p = cpu->pc_state;
+    p->ticking = 1;
+    uint64_t due = cpu->m->tick(cpu->m, cpu);
+    p->ticking = 0;
+    return due;
+}
+
+/* Watch wake_pending until something is posted or `until` (host ticks); 1: something was. */
+static int watch_wake(HvPerCpu *p, uint64_t until) {
+    static int sleep_ok = -1; /* does the host's WFE come back soon by itself? (see wfe()) */
+    if (sleep_ok < 0) {
+        __asm__ volatile("sevl; wfe" ::: "memory");
+        uint64_t t = mach_absolute_time();
+        __asm__ volatile("wfe" ::: "memory");
+        sleep_ok = mach_absolute_time() - t < 24 * 20;
+    }
+    uint32_t v;
+    for (;;) {
+        __asm__ volatile("ldaxr %w0, [%1]" : "=r"(v) : "r"(&p->wake_pending) : "memory"); /* a store to it wakes the WFE */
+        if (v || mach_absolute_time() >= until) break;
+        if (sleep_ok) __asm__ volatile("wfe" ::: "memory");
+        else __asm__ volatile("yield" ::: "memory");
+    }
+    __asm__ volatile("clrex" ::: "memory");
+    return v != 0;
+}
+
+/* WFI: sleep until an interrupt is pending (masked or not), a device has work
+   for CPU 0, or the next timer event, at most 10 ms (HV_WFI_CAP; CPU 0 polls
+   the devices, so never longer for it). WFI may complete early, so the guest
+   just runs again if nothing happened.
+
+   No wakeup is lost: whoever wakes a CPU first publishes why (irq_line, a
+   device's queue, halted), then posts wake_pending. Here it is cleared first
+   (HV_WFI_EXACT), then all of those are looked at, and the CPU sleeps only if
+   nothing was posted since. A wakeup from before the WFI, for something the CPU
+   has long dealt with while it ran, then does not end it. */
 static int wait_for_interrupt(HvCpu *cpu) {
     HvMachine *m = cpu->m;
-    uint64_t deadline = m->tick ? m->tick(m, cpu) : 0;
     HvPerCpu *p = cpu->pc_state;
+    int exact = hv_knob[HV_K_WFI_EXACT];
+    if (exact) __atomic_exchange_n(&p->wake_pending, 0, __ATOMIC_SEQ_CST);
+    uint64_t deadline = m->tick ? do_tick(cpu) : 0;
+    if (exact) cpu->timer_due = deadline;
     if (p->irq_line || p->fiq_line) {
         count_wait(cpu, 0, 0, 0);
         return 0;
     }
     if (!m->tick) return -1; /* nothing could ever wake us */
-    uint64_t now = mach_absolute_time();
-    uint64_t wait_ticks = deadline && deadline > now ? deadline - now : 240000; /* the counter runs at 24 MHz */
-    if (wait_ticks > 240000) wait_ticks = 240000;
-    uint64_t t0 = mach_absolute_time();
+    if (cpu->halted) return 0;
+    uint64_t now = mach_absolute_time(), t0 = now;
+    uint64_t cap = cpu->index && hv_knob[HV_K_WFI_CAP] > 0 ? (uint64_t)hv_knob[HV_K_WFI_CAP] * 24000 : 240000; /* the counter runs at 24 MHz */
+    uint64_t wait_ticks = deadline ? (deadline > now ? deadline - now : 1) : cap;
+    if (!exact && deadline && deadline <= now) wait_ticks = cap;
+    if (wait_ticks > cap) wait_ticks = cap;
     /* Sleep until the next timer event or until a device thread has work for us. */
     hv_big_unlock(m); /* let the other CPUs run while this one sleeps */
     park(cpu);
     /* A thread on another CPU often has something for this one microseconds later
        (a pipe, a Mach message: macOS is made of these), and waking a sleeping host
-       thread takes far longer than that: watch for it a little first. HV_WFI_SPIN: microseconds. */
-    int spin_us = hv_knob[HV_K_WFI_SPIN];
-    if (spin_us) {
-        static int sleep_ok = -1; /* does the host's WFE come back soon by itself? (see wfe()) */
-        if (sleep_ok < 0) {
-            __asm__ volatile("sevl; wfe" ::: "memory");
-            uint64_t t = mach_absolute_time();
-            __asm__ volatile("wfe" ::: "memory");
-            sleep_ok = mach_absolute_time() - t < 24 * 20;
-        }
-        uint64_t until = mach_absolute_time() + (uint64_t)spin_us * 24;
-        for (;;) {
-            uint32_t v;
-            __asm__ volatile("ldaxr %w0, [%1]" : "=r"(v) : "r"(&p->wake_pending) : "memory"); /* a store to it wakes the WFE */
-            if (v || mach_absolute_time() >= until) break;
-            if (sleep_ok) __asm__ volatile("wfe" ::: "memory");
-            else __asm__ volatile("yield" ::: "memory");
-        }
-        __asm__ volatile("clrex" ::: "memory");
+       thread takes far longer than that: watch for it a little first. HV_WFI_SPIN:
+       microseconds, always. HV_WFI_ADAPT: at most that many, and only while it pays:
+       a wait that ended within them doubles the next watch, a longer one ends watching
+       until the next short one, and no more than half of the CPUs watch at a time. */
+    uint32_t adapt = hv_knob[HV_K_WFI_ADAPT] > 0 ? (uint32_t)hv_knob[HV_K_WFI_ADAPT] * 24 : 0;
+    uint64_t watch = hv_knob[HV_K_WFI_SPIN] > 0 ? (uint64_t)hv_knob[HV_K_WFI_SPIN] * 24 : 0;
+    int counted = 0, seen = 0;
+    if (adapt && p->watch_ticks) {
+        counted = __atomic_add_fetch(&m->watchers, 1, __ATOMIC_RELAXED) <= (m->ncpus + 1) / 2;
+        if (!counted) __atomic_sub_fetch(&m->watchers, 1, __ATOMIC_RELAXED);
+        else if (watch < p->watch_ticks) watch = p->watch_ticks;
     }
-    int end;
-    pthread_mutex_lock(&p->wake_mu);
-    if (!p->wake_pending) {
-        end = 3;
-        struct timespec ts = {(time_t)(wait_ticks / 24000000), (long)(wait_ticks % 24000000) * 1000 / 24};
-        pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
-        if (!p->wake_pending) end = wait_ticks == 240000 ? 6 : 5;
-    } else {
-        end = spin_us && mach_absolute_time() - t0 > 24 ? 2 : 1;
+    if (watch) seen = watch_wake(p, t0 + (watch < wait_ticks ? watch : wait_ticks));
+    if (counted) __atomic_sub_fetch(&m->watchers, 1, __ATOMIC_RELAXED);
+    uint64_t gone = watch ? mach_absolute_time() - t0 : 0;
+    int slept = 0;
+    if (!seen && gone < wait_ticks) {
+        uint64_t left = wait_ticks - gone;
+        if (hv_knob[HV_K_WFI_FUTEX]) {
+            int none = 0;
+            if (__atomic_compare_exchange_n(&p->wake_pending, &none, HV_WAKE_ASLEEP, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+                slept = 1;
+                hv_word_wait(&p->wake_pending, HV_WAKE_ASLEEP, (uint32_t)((left + 23) / 24));
+            }
+        } else {
+            pthread_mutex_lock(&p->wake_mu);
+            __atomic_store_n(&p->cond_waiting, 1, __ATOMIC_SEQ_CST);
+            if (!__atomic_load_n(&p->wake_pending, __ATOMIC_SEQ_CST)) {
+                slept = 1;
+                struct timespec ts = {(time_t)(left / 24000000), (long)(left % 24000000) * 1000 / 24};
+                pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
+            }
+            __atomic_store_n(&p->cond_waiting, 0, __ATOMIC_SEQ_CST);
+            pthread_mutex_unlock(&p->wake_mu);
+        }
     }
-    p->wake_pending = 0;
-    pthread_mutex_unlock(&p->wake_mu);
-    if (end == 1 && (p->irq_line || p->fiq_line)) end = 2; /* it came just as the CPU lay down */
-    if (end == 3 && !p->irq_line && !p->fiq_line) end = 4;
-    count_wait(cpu, end, t0, now + wait_ticks);
+    int posted = __atomic_exchange_n(&p->wake_pending, 0, __ATOMIC_SEQ_CST) == HV_WAKE_POSTED;
+    uint64_t t1 = mach_absolute_time();
+    if (adapt && !posted) p->watch_ticks = 0;
+    else if (adapt) p->watch_ticks = t1 - t0 > adapt ? 0 : !p->watch_ticks ? (adapt < 240 ? adapt : 240) : p->watch_ticks * 2 > adapt ? adapt : p->watch_ticks * 2;
+    {
+        int irq = p->irq_line || p->fiq_line;
+        count_wait(cpu, !posted ? (wait_ticks == cap ? 6 : 5) : slept ? (irq ? 3 : 4) : seen ? 2 : irq ? 2 : 1, t0, now + wait_ticks);
+    }
+    /* What exit_req asks for is done here and at the top of the dispatcher: a kick from while it slept needs no second
+       round (a tick takes the device lock on CPU 0). Whoever asks after this sets it again. */
+    if (exact && !m->big_lock_on) {
+        __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_SEQ_CST);
+        cpu->excl_addr = ~0ull;
+    }
     unpark(cpu);
     hv_big_lock(m);
-    cpu->pc_state->hot.wfi++;
-    cpu->pc_state->hot.wfi_ticks += mach_absolute_time() - t0;
-    m->tick(m, cpu);
+    p->hot.wfi++;
+    p->hot.wfi_ticks += t1 - t0;
+    deadline = do_tick(cpu);
+    if (exact) cpu->timer_due = deadline;
     return 0;
 }
 
@@ -1111,12 +1168,14 @@ static void wait_while_off(HvCpu *cpu) {
     hv_big_unlock(m);
     park(cpu);
     pthread_mutex_lock(&p->wake_mu);
+    __atomic_store_n(&p->cond_waiting, 1, __ATOMIC_SEQ_CST); /* before it looks at halted: hv_cpu_wake */
     __atomic_store_n(&cpu->parked_off, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&cpu->off, __ATOMIC_ACQUIRE) && !cpu->halted) {
         p->wake_pending = 0;
         pthread_cond_wait(&p->wake_cv, &p->wake_mu);
     }
     __atomic_store_n(&cpu->parked_off, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&p->cond_waiting, 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&p->wake_mu);
     unpark(cpu);
     hv_big_lock(m);
@@ -1242,7 +1301,7 @@ static int run_loop(HvCpu *cpu, int one) {
            CPU) or once this CPU's own timer is due. */
         if (m->tick && (kicked || (++since_tick >= 64 && (since_tick = 0, (next_due = cpu->timer_due) && mach_absolute_time() >= next_due)))) {
             since_tick = 0;
-            next_due = m->tick(m, cpu);
+            next_due = do_tick(cpu);
             cpu->timer_due = next_due;
         }
         int why = pending_chain ? 0 : kicked ? 1 : last_reason != HV_EXIT_BRANCH ? 2 : 5;

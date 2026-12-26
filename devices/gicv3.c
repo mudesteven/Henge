@@ -81,6 +81,8 @@ static void update_cpu(HvGic *g, int c) {
     int raised = (irq && !p->irq_line) || (fiq && !p->fiq_line);
     p->irq_line = irq;
     p->fiq_line = fiq;
+    /* A CPU raising its own line from the dispatcher's tick looks at it next: nothing to leave, nobody to wake. */
+    if (raised && g->m->cpus[c] == hv_self && p->ticking && hv_knob[HV_K_WFI_EXACT]) return;
     if (raised && g->m->cpus[c] && g->m->ncpus > 1) hv_cpu_wake(g->m->cpus[c]); /* it may be asleep in WFI, or running */
 }
 

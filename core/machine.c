@@ -21,7 +21,17 @@ extern void hv_xjump_thunk(void);
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT], hv_no_fast_resume;
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC",
+    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP"};
+
+/* Waiting and waking (dispatch.c, wait_for_interrupt): what the environment does not set. */
+static void wait_knobs_init(void) {
+    static const struct { int k, v; } def[] = {{HV_K_WFI_EXACT, 1}, {HV_K_WFI_FUTEX, 1}, {HV_K_WFI_ADAPT, 0}, {HV_K_WFI_CAP, 10}};
+    for (size_t i = 0; i < sizeof def / sizeof def[0]; i++) {
+        const char *v = getenv(hv_knob_names[def[i].k]);
+        hv_knob[def[i].k] = v ? atoi(v) : def[i].v;
+    }
+}
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -43,6 +53,7 @@ int hv_knob_set(HvMachine *m, const char *name, int value) {
     for (int i = 0; i < HV_K_COUNT; i++)
         if (!strcmp(name, hv_knob_names[i])) {
             hv_knob[i] = value;
+            if (i >= HV_K_WFI_EXACT) return 1; /* nothing translated depends on these */
             __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
             hv_machine_kick_all(m);
             return 1;
@@ -81,6 +92,7 @@ static int init_rest(HvMachine *m) {
         pthread_mutex_init(&m->percpu[i].req_mu, NULL);
     }
     m->locks_initialized = 1;
+    wait_knobs_init();
     m->stats_deep = getenv("HV_STATS_DEEP") ? atoi(getenv("HV_STATS_DEEP")) : 1;
     /* HV_MOVIMM=1: constants built in registers instead of loaded from the pool (translate.c put_lit). Off: no
        measured gain (Mac mix 24.1 s either way, 2026-11-08); the tests pass with it on (HV_MOVIMM=1 make test). */
@@ -230,6 +242,14 @@ extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
 #define HV_ULF_WAKE_ALL 0x100u
 #define HV_ULF_NO_ERRNO 0x1000000u
 
+void hv_word_wait(void *addr, uint32_t value, uint32_t timeout_us) {
+    __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, addr, value, timeout_us);
+}
+
+void hv_word_wake(void *addr) {
+    __ulock_wake(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, addr, 0);
+}
+
 /* Wake whoever sleeps on p's ack_seq (it moved, or p stopped using its TLB). */
 static void ack_wake(HvPerCpu *p) {
     if (__atomic_load_n(&p->ack_waiters, __ATOMIC_SEQ_CST))
@@ -375,10 +395,14 @@ void hv_cpu_wake(HvCpu *cpu) {
         __atomic_add_fetch(&p->hot.wake_from[cpu == hv_self ? 0 : waiting ? 2 : 1], 1, __ATOMIC_RELAXED);
         if (waiting) __atomic_store_n(&p->wake_at, mach_absolute_time(), __ATOMIC_RELAXED);
     }
-    pthread_mutex_lock(&p->wake_mu);
-    p->wake_pending = 1;
-    pthread_cond_signal(&p->wake_cv);
-    pthread_mutex_unlock(&p->wake_mu);
+    int was = __atomic_exchange_n(&p->wake_pending, HV_WAKE_POSTED, __ATOMIC_SEQ_CST);
+    if (was == HV_WAKE_ASLEEP) hv_word_wake(&p->wake_pending);
+    /* A CPU going to wait on wake_cv says so before it looks at wake_pending, off and halted: seen either here or there. */
+    if (__atomic_load_n(&p->cond_waiting, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_lock(&p->wake_mu);
+        pthread_cond_signal(&p->wake_cv);
+        pthread_mutex_unlock(&p->wake_mu);
+    }
 }
 
 void hv_machine_kick_all(HvMachine *m) {
