@@ -102,6 +102,7 @@ typedef struct {
     uint32_t flags;
     int slow_mem;
     uint64_t page;       /* guest VA of the 16 KB page the block is in */
+    uint64_t start;      /* the block's va */
     int no_ijc;          /* indirect branches always go to the dispatcher (breakpoints, tests' stop PC) */
     HvMachine *m;
     uint64_t cur_pc;     /* guest PC of the instruction being translated (or whose out-of-line exit is) */
@@ -405,24 +406,35 @@ static int check_exits_always(void) {
    known now, as the VA is) must allow fetching and hold the host addend the
    page had when this block was translated. The block the dispatcher chains
    it to must be in that physical page (chain() in dispatch.c). The addend is
-   looked up now, in the translating CPU's page tables; 0 if it cannot be. */
+   looked up now, in the translating CPU's page tables; 0 if it cannot be.
+   A block good at any VA (hv_anyva) has the target page's host address instead of its addend: where the page is
+   mapped, and so its TLB entry, are worked out as it runs. */
 static uint64_t cross_addend(Emit *e, uint64_t target) {
     static int off = -1; /* HV_NO_XCHAIN: exits to other pages always look the target up */
     if (off < 0) off = getenv("HV_NO_XCHAIN") != NULL;
     HvCpu *cpu = hv_self;
-    if (off || !cpu || e->no_ijc || !e->m->chain || (e->flags & HV_BLOCK_ANYVA) || hv_anyva(e->m, target, e->flags)) return 0; /* page_va would not be set */
+    if (off || !cpu || e->no_ijc || !e->m->chain) return 0;
+    uint64_t page = 0;
+    if (e->flags & HV_BLOCK_ANYVA) {
+        int64_t d = (int64_t)(target & ~HV_PAGE_OFF);
+        if (e->m->anyva < 2 || d <= -(1 << 24) || d >= (1 << 24) || ((cpu->pc ^ e->start) & HV_PAGE_OFF)) return 0; /* the dispatcher translates for cpu->pc */
+        page = cpu->pc & ~HV_PAGE_OFF;
+        target += page;
+        if (!hv_anyva(e->m, target, e->flags)) return 0;
+        page = target & ~HV_PAGE_OFF; /* added to the addend: the host page */
+    } else if (hv_anyva(e->m, target, e->flags)) return 0; /* page_va would not be set */
     /* This CPU's TLB first: an entry there is the mapping now. */
     int table = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
     HvTlbEntry te = hv_tlb_at(cpu, (target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t tpage = target & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-    if (te.exec_tag == hv_exec_key(tpage, te.addend)) return (uint64_t)te.addend;
+    if (te.exec_tag == hv_exec_key(tpage, te.addend)) return (uint64_t)te.addend + page;
     HvWalk w;
     hv_mmu_walk(cpu, target, HV_ACC_EXEC, (e->flags & HV_BLOCK_EL1) ? 1 : 0, &w);
     if (w.fsc || w.block_size < (1ull << HV_TLB_PAGE_BITS)) return 0;
     uint64_t page_pa = w.pa & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     HvRam *ram = hv_ram_lookup(e->m, page_pa);
     if (!ram || page_pa + (1ull << HV_TLB_PAGE_BITS) - ram->pa > ram->size) return 0;
-    return (uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - (target & ~((1ull << HV_TLB_PAGE_BITS) - 1));
+    return (uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - (target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) + page;
 }
 
 static int use_xjump(void) {
@@ -478,14 +490,32 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     e->m->slot_tseg[slot_index] = 0;
     e->m->slot_tprev[slot_index] = 0;
     e->m->slot_tnext[slot_index] = 0;
-    uint32_t to_exit = ~0u;
+    uint32_t to_exit = ~0u, to_miss = ~0u;
+    int moves = xa && (e->flags & HV_BLOCK_ANYVA);
+    if (moves) {
+        /* As below, with the page's VA from page_va; then page_va is the target's, which the exit's data is relative to. */
+        int64_t d = (int64_t)(target & ~HV_PAGE_OFF);
+        uint32_t off = HV_CPU_TLB + HV_TLB_X_OFF; /* EL0's table is the first */
+        put(e, LDR_X(7, 28, HV_CPU_PAGE_VA));
+        put_add_imm(e, 7, 7, d);
+        put_lit(e, 15, xa);
+        put(e, 0xcb000000u | 7 << 16 | 15 << 5 | 15);           /* sub x15, x15, x7: the addend if it is mapped so */
+        put(e, 0xca000000u | 3u << 22 | 15 << 16 | 20 << 10 | 7 << 5 | 15); /* eor x15, x7, x15, ror #20: hv_exec_key */
+        put(e, UBFM_X(6, 7, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
+        put(e, ADD_LSL(6, 28, 6, 3));
+        put(e, 0x91400000u | (off >> 12) << 10 | 6 << 5 | 6);   /* add x6, x6, #off & ~0xfff */
+        put(e, LDR_X(6, 6, off & 0xfff));
+        put(e, 0xca000000u | 15 << 16 | 6 << 5 | 6);            /* eor x6, x6, x15 */
+        to_miss = e->n;
+        put(e, CBNZ_X(6));
+        put(e, STR_X(7, 28, HV_CPU_PAGE_VA));
+    }
     if (check) {
         put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */
         to_exit = e->n;
         put(e, 0x35000000u | 15);                                         /* cbnz w15, slow (patched below) */
     }
-    uint32_t to_miss = ~0u;
-    if (xa) {
+    if (xa && !moves) {
         /* The target page's fetch tag: its VA and addend, against what they were. */
         int table = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
         uint32_t off = HV_CPU_TLB + HV_TLB_X_OFF + hv_tlb_code((uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table) * 8u;
@@ -534,14 +564,15 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     if (lit_at != ~0u) patch_branch(&e->w[lit_at], (int64_t)e->n - lit_at);
     put(e, (uint32_t)(uintptr_t)slot);
     put(e, (uint32_t)((uintptr_t)slot >> 32));
-    put(e, (uint32_t)target | (e->flags & HV_BLOCK_ANYVA ? 1u : 0u)); /* bit 0: relative to page_va */
-    put(e, (uint32_t)(target >> 32));
+    uint64_t to = moves ? target & HV_PAGE_OFF : target;
+    put(e, (uint32_t)to | (e->flags & HV_BLOCK_ANYVA ? 1u : 0u)); /* bit 0: relative to page_va */
+    put(e, (uint32_t)(to >> 32));
     if (xa) {
         link_here(e, to_miss, p0);
-        if (use_xjump()) put_xjump(e, target, 0); /* exit_req was checked above if it had to be */
+        if (use_xjump()) put_xjump(e, target, moves && check); /* exit_req was checked above if it had to be */
         else {
             put_pc(e, 15, target, 6);
-            put_ijc_jump(e, 0);
+            put_ijc_jump(e, moves && check);
         }
     }
     if (!p0) cold_off(e);
@@ -2243,6 +2274,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->flags = b->flags;
     e->slow_mem = m->slow_mem || hv_knob[HV_K_PREDSTAT]; /* HV_PREDSTAT (measuring): every access through hv_mem_emulate */
     e->page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+    e->start = b->va;
     e->no_ijc = !m->chain;
     e->m = m;
     e->nogroup = nogroup;

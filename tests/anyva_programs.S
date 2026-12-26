@@ -6,7 +6,7 @@
 .endm
     .text
     .p2align 14
-    .globl _anyva_code, _anyva_other, _anyva_code_end, _anyva_vectors, _anyva_vectors_end
+    .globl _anyva_far, _anyva_code, _anyva_other, _anyva_code_end, _anyva_vectors, _anyva_vectors_end
 _anyva_code:
     mov x24, #3
 Louter:
@@ -88,6 +88,7 @@ Lafter:
     adr x8, .
     OUT x8
     b Llastcall
+_anyva_far:
 Lfar:
     adr x9, .
     OUT x9

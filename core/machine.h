@@ -511,7 +511,9 @@ extern int hv_no_fast_resume; /* HV_NO_FAST_RESUME: every exception and return g
      - a hit in the indirect-branch cache: the entry leads to HV_ANYVA_ENTRY words before the block, which take the
        page from x15, the tag (VA ^ salt; user salts are bits 63..48 only);
      - a predicted return: the code after the call takes it from x30 (put_call);
-     - another block of the same page: it is right already. Exits to other pages go through the branch cache.
+     - another block of the same page: it is right already;
+     - a direct branch to another page: the exit sets it once the check that the page is mapped there passes
+       (put_branch_exit; HV_ANYVA=1: none of these are chained, they go through the branch cache).
    Whether a page's code is translated so depends on the VA page alone, so blocks chained in a page are of one kind.
    Not the shared region (one address in every process) nor the kernel. */
 #define HV_ANYVA_ENTRY 2

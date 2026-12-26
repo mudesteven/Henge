@@ -8,11 +8,12 @@
 #include "machine.h"
 #include "mmu.h"
 
-extern const char anyva_code[], anyva_other[], anyva_code_end[], anyva_vectors[], anyva_vectors_end[];
+extern const char anyva_far[], anyva_code[], anyva_other[], anyva_code_end[], anyva_vectors[], anyva_vectors_end[];
 
 #define PT_PA 0x80000000ull
 #define PT_SIZE (1u << 20)
 #define CODE_PA 0x90000000ull
+#define COPY_PA 0x94000000ull
 #define VEC_PA 0x98000000ull
 #define DATA_PA 0xa0000000ull
 #define DATA_VA 0x500000000ull
@@ -55,12 +56,18 @@ int main(void) {
     hv_machine_add_ram(&m, VEC_PA, (uint64_t)(anyva_vectors_end - anyva_vectors), (void *)anyva_vectors, 1);
     hv_machine_add_ram(&m, DATA_PA, DATA_SIZE, data, 0);
     /* Page offsets that differ in every way the translation could care about: bit 14, the TLB slot, far apart. */
+    /* A copy in which one instruction of the second page differs. Some runs have the first page next to it: what a
+       block was chained to in the second page of the original must not run there. */
+    uint8_t *copy = aligned_alloc(16384, code_size);
+    memcpy(copy, anyva_code, code_size);
+    *(uint32_t *)(copy + (anyva_far - anyva_code)) = 0xd28b4b49; /* movz x9, #0x5a5a, was adr x9, . */
+    hv_machine_add_ram(&m, COPY_PA, code_size, copy, 0);
     static const uint64_t at[6] = {0x100000000ull, 0x100004000ull + 0x40000000, 0x10cafc000ull, 0x7ff000014000ull, 0x400000000ull, 0x100000000ull};
     static uint8_t want[6][DATA_SIZE];
     static uint64_t want_x[6][31];
     m.stop_pc = STOP_VA;
     for (int superblocks = 0; superblocks < 2; superblocks++)
-        for (int on = 0; on < 2; on++) {
+        for (int on = 0; on < 3; on++) {
             hv_knob[HV_K_SUPERBLOCKS] = superblocks;
             hv_knob[HV_K_ANYVA] = on;
             hv_flush_blocks(&m);
@@ -70,6 +77,8 @@ int main(void) {
                 uint64_t root = alloc_table(), alias = at[(s + 1) % 5] + 0x20000000;
                 map(root, at[s], CODE_PA, code_size, 3);
                 map(root, alias, CODE_PA, code_size, 3);
+                int other = s == 2 || s == 3; /* the code after the first page is the copy's */
+                if (other) map(root, at[s] + 16384, COPY_PA + 16384, code_size - 16384, 3);
                 map(root, VEC_VA, VEC_PA, 16384, 2);
                 map(root, DATA_VA, DATA_PA, DATA_SIZE, 1);
                 memset(data, 0, DATA_SIZE);
@@ -111,7 +120,7 @@ int main(void) {
                         break;
                     }
                 if (memcmp(cpu.x, want_x[s], sizeof want_x[s])) printf("  FAIL at %llx: registers differ\n", (unsigned long long)at[s]), failures++;
-                if (s && made) printf("  FAIL at %llx: %llu blocks translated again\n", (unsigned long long)at[s], (unsigned long long)made), failures++;
+                if (s > 3 && made) printf("  FAIL at %llx: %llu blocks translated again\n", (unsigned long long)at[s], (unsigned long long)made), failures++;
             }
         }
     /* Set live, the knob counts only from the flush on: until then blocks of the old kind are in the branch caches. */

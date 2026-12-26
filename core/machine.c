@@ -121,7 +121,7 @@ static int init_rest(HvMachine *m) {
     hv_knob[HV_K_REVAL] = getenv("HV_REVAL") ? atoi(getenv("HV_REVAL")) : 0;
     hv_knob[HV_K_TLBIEXACT] = getenv("HV_TLBI_EXACT") ? atoi(getenv("HV_TLBI_EXACT")) : 0;
     hv_knob[HV_K_ALLASID] = getenv("HV_ALLASID") ? atoi(getenv("HV_ALLASID")) : 0;
-    hv_knob[HV_K_ANYVA] = getenv("HV_ANYVA") ? atoi(getenv("HV_ANYVA")) : 1; /* see hv_anyva */
+    hv_knob[HV_K_ANYVA] = getenv("HV_ANYVA") ? atoi(getenv("HV_ANYVA")) : 2; /* see hv_anyva */
     hv_knob[HV_K_RANGEDROP] = getenv("HV_RANGE_DROP") ? atoi(getenv("HV_RANGE_DROP")) : 256;
     hv_knob[HV_K_SYNCWAIT] = getenv("HV_SYNC_WAIT") ? atoi(getenv("HV_SYNC_WAIT")) : 1;
     /* HV_TLB_FLUSH_ALL=1: a whole-TLB flush clears all four tables instead of the entries logged as filled (issue #75
