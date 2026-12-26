@@ -48,14 +48,14 @@ static void *kicker(void *unused) { /* as host/vm.c's, impatient */
     return NULL;
 }
 
-static void round_trip(const char *name, int exact, int futex, int adapt, int timers, int noise, double secs) {
+static void round_trip(const char *name, int exact, int futex, int adapt, int narrow, int timers, int noise, double secs) {
     static uint8_t *ram;
     if (!ram) ram = aligned_alloc(16384, 32768);
     memset(ram, 0, 32768);
     memcpy(ram, wake_program, (size_t)(wake_program_end - wake_program));
     if (hv_machine_init(&m, 4 << 20)) exit(1);
     hv_knob[HV_K_WFI_EXACT] = exact, hv_knob[HV_K_WFI_FUTEX] = futex, hv_knob[HV_K_WFI_ADAPT] = adapt;
-    hv_knob[HV_K_WFI_CAP] = 20000;
+    hv_knob[HV_K_GIC_NARROW] = narrow, hv_knob[HV_K_WFI_CAP] = 20000;
     hv_machine_add_ram(&m, CODE, 32768, ram, 0);
     gic = hv_gicv3_create(&m, 0x10000000, 0x10010000);
     m.tick = m.timer_tick = tick;
@@ -118,11 +118,11 @@ int main(void) {
     for (int timers = 0; timers < 2; timers++)
         for (int noise = 0; noise < 2; noise++)
             for (int k = 0; k < 6; k++) {
-                static const int set[6][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}, {1, 1, 40}, {1, 0, 40}};
+                static const int set[6][4] = {{0, 0, 0, 0}, {1, 0, 0, 0}, {0, 1, 0, 1}, {1, 1, 0, 1}, {1, 1, 40, 1}, {1, 0, 40, 1}};
                 char name[80];
-                snprintf(name, sizeof name, "%s%s%s%s%s", set[k][0] ? "exact " : "", set[k][1] ? "futex " : "cond ", set[k][2] ? "adapt " : "",
-                         timers ? "timers " : "", noise ? "noise" : "");
-                round_trip(name, set[k][0], set[k][1], set[k][2], timers, noise, secs);
+                snprintf(name, sizeof name, "%s%s%s%s%s%s", set[k][0] ? "exact " : "", set[k][1] ? "futex " : "cond ", set[k][2] ? "adapt " : "",
+                         set[k][3] ? "narrow " : "", timers ? "timers " : "", noise ? "noise" : "");
+                round_trip(name, set[k][0], set[k][1], set[k][2], set[k][3], timers, noise, secs);
             }
     printf("Wakeups: %d failures\n", failures);
     return failures != 0;

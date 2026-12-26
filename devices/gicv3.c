@@ -91,7 +91,12 @@ static void hv_gicv3_update_body(HvGic *g) {
 }
 
 static void update_intid(HvGic *g, int c, int intid) {
-    if (intid >= 32) hv_gicv3_update_body(g);
+    /* A device's interrupt concerns only the CPU it is routed to; the one that took it, too (its running priority). */
+    if (intid >= 32 && intid < HV_GIC_NUM_IRQS && hv_knob[HV_K_GIC_NARROW]) {
+        int t = target_of(g, intid);
+        update_cpu(g, t);
+        if (c != t && c < ncpus(g)) update_cpu(g, c);
+    } else if (intid >= 32) hv_gicv3_update_body(g);
     else if (c < ncpus(g)) update_cpu(g, c);
 }
 
@@ -174,12 +179,14 @@ static void icc_write_body(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
     HvGic *g = m->gic;
     int c = (int)cpu->index;
     HvGicCpu *k = &g->cpu[c];
+    uint32_t sent = 0; /* CPUs an IPI went to */
     switch (reg) {
     case R(3, 0, 4, 6, 0): k->pmr = v & 0xff; break;
     case R(3, 0, 12, 12, 1): case R(3, 0, 12, 8, 1): end_of_interrupt(g, c, (int)(v & 0xffffff)); return; /* EOIR1/0 */
     case R(3, 0, 12, 11, 1):                                           /* DIR */
         if ((v & 0xffffff) < HV_GIC_NUM_IRQS) F(g, c, active, (int)(v & 0xffffff)) = 0;
-        break;
+        update_intid(g, c, (int)(v & 0xffffff));
+        return;
     case R(3, 0, 12, 8, 3): k->bpr0 = v & 7; break;
     case R(3, 0, 12, 12, 3): k->bpr1 = v & 7; break;
     case R(3, 0, 12, 12, 4): k->icc_ctlr = v & 3; break;              /* CBPR, EOImode */
@@ -195,13 +202,19 @@ static void icc_write_body(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
         for (int t = 0; t < ncpus(g); t++) {
             uint64_t mp = m->cpus[t] ? m->cpus[t]->mpidr & 0xffffff : (uint64_t)t;
             int hit = irm ? t != c : aff == (mp >> 8) && rs == (mp & 0xff) >> 4 && ((v >> (mp & 0xf)) & 1);
-            if (hit) g->cpu[t].latch[intid] = 1;
+            if (hit) g->cpu[t].latch[intid] = 1, sent |= 1u << t;
         }
         break;
     }
     default: break;
     }
-    hv_gicv3_update(g);
+    if (!hv_knob[HV_K_GIC_NARROW]) {
+        hv_gicv3_update(g);
+        return;
+    }
+    /* The other registers are this CPU's own; an IPI is for the CPUs it names. */
+    for (int t = 0; t < ncpus(g); t++)
+        if (t == c || (sent >> t & 1)) update_cpu(g, t);
 }
 
 /* ---- MMIO: bitmap, byte and route registers shared by GICD and GICR ---- */
