@@ -34,7 +34,9 @@ translated block unchanged. Only these are rewritten:
   Indirect branches go through a small cache and fall back to the dispatcher,
   and returns go through a per-CPU return table;
 - system register access, exceptions, and barriers that touch guest state, which
-  call helpers;
+  call helpers. System calls, exception returns and the virtual timer's
+  registers try a light helper first (`core/light.c`), which leaves the guest's
+  SIMD registers in place, so it is built without SIMD and never calls libc;
 - pointer-authentication instructions, which become a strip or a no-op, since the
   host's keys cannot be the guest's;
 - any instruction that uses a register the translator reserves for itself; those
