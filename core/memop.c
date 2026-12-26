@@ -307,7 +307,7 @@ int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, in
                         tag != HV_TLB_INVALID && ((va - tag - HV_TLB_ADJ) >> HV_TLB_PAGE_BITS) == 0 ? 2 : 0;
             if (!had_entry) {
                 int other = t->read_tag != HV_TLB_INVALID || t->write_tag != HV_TLB_INVALID || t->exec_tag != HV_TLB_INVALID;
-                cpu->m->stats.tlb_miss_kind[(el ? 2 : 0) + other]++;
+                cpu->pc_state->hot.tlb_miss_kind[(el ? 2 : 0) + other]++;
             }
         }
         uint32_t fsc = hv_mmu_access(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &pa);
@@ -321,7 +321,7 @@ int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, in
             uint64_t inpage = va & ((1ull << HV_TLB_PAGE_BITS) - 1);
             int why = !ram ? 0 : write && ram->code_pages[(pa - ram->pa) >> HV_TLB_PAGE_BITS] ? 1
                     : inpage + len > (1ull << HV_TLB_PAGE_BITS) - HV_TLB_ADJ ? 2 : had_entry == 0 ? 3 : had_entry == 2 ? 5 : 4;
-            cpu->m->stats.slow_why[why]++;
+            cpu->pc_state->hot.slow_why[why]++;
             if (why == 3 && cpu->m->stats_deep) { /* a miss the light refill could not fill: a small guest page? (one more walk: deep only) */
                 HvWalk w;
                 hv_mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
