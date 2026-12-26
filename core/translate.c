@@ -1081,7 +1081,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     } else if (literal) {
         put_lit(e, A, pc + op.imm);
     } else {
-        if (base_stolen) {
+        /* SP plus an offset: one ADD/SUB (immediate), which reads SP as register 31, not a copy of SP and then the add. */
+        int sp_imm = sp_base && op.imm && (op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE);
+        if (base_stolen && !sp_imm) {
             put(e, sp_base ? ADD_SP_TO(A) : LDR_X(A, 28, slot_of(op.rn)));
             base = A;
         }
