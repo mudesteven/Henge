@@ -36,6 +36,31 @@ on-device checks below are what decide whether each change stays.
   page-corruption path, an unexplained guest panic in its only test).
 - **Display**: a missing Metal drawable is retried after 16 ms, not 100 ms.
 
+## Checked with a real macOS 27.2 guest (Mac host, 2026-12-25)
+
+The Mac tool (`hengevm`) runs the same engine as the app, minus the iOS shell. I installed macOS 27.2
+(26B123) with it from Apple's restore image (`--install`, about 10 minutes). macOS finished its
+post-install restarts and reached Setup Assistant. Each build then booted the same APFS clone of
+that disk, with 4 vCPUs and 4 GB, as on the M2:
+
+| Run | Hello screen | Restarts / panics | Host CPU on the Hello screen (s per 10 s) |
+|---|---|---|---|
+| `main` (×2) | 30–40 s | 0 / 0 | 32.5, 26.6 |
+| `macos27-perf` (×2) | 30–50 s | 0 / 0 | 31.5, 26.2 |
+| `macos27-ring` (×2) | 30–40 s | 0 / 0 | 34.5, 34.8 (back to back with perf: 26.6 against 26.2) |
+| `macos27-perf` with the iOS defaults | 30 s | 0 / 0 | 26.3 |
+| `macos27-ring` with the iOS defaults | 30 s | 0 / 0 | 27.0 |
+
+The iOS defaults are `HV_GROUPS=1 HV_PVG_VBLANK=1 HV_STATS_DEEP=0 HV_HZ=60 HV_FLUSH=2`. The
+screenshot interval was 10 s. The host's load changed between runs, so only runs made close in time
+are comparable. On those, the three builds use the same CPU within noise.
+
+- **Ring branch:** traps on MRS from about 110K/s to 34–51K/s, and on MSR by about 30%, through
+  the inlined system registers.
+- **Bottom line:** all three builds and both default sets boot macOS 27 and run Setup Assistant with
+  no restarts or panics and a clean display. A real desktop workload (Safari, apps), the iOS shell
+  (memory caps, background keep-alive) and the M2's thermals remain to be checked on the iPad.
+
 ## Building
 
 `ios/scripts/package_ipa.sh` needs Husk's prebuilts (`ios/scripts/fetch_deps.sh`, `HUSK=` path) and
