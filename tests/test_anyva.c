@@ -114,6 +114,18 @@ int main(void) {
                 if (s && made) printf("  FAIL at %llx: %llu blocks translated again\n", (unsigned long long)at[s], (unsigned long long)made), failures++;
             }
         }
+    /* Set live, the knob counts only from the flush on: until then blocks of the old kind are in the branch caches. */
+    m.stop_pc = ~0ull;
+    for (int on = 1; on >= 0; on--) {
+        hv_knob[HV_K_ANYVA] = on;
+        hv_flush_blocks(&m);
+        hv_knob_set(&m, "HV_ANYVA", !on);
+        checks++;
+        if (hv_anyva(&m, at[0], 0) != on) printf("  FAIL the knob changed blocks before the flush\n"), failures++;
+        hv_flush_blocks(&m);
+        checks++;
+        if (hv_anyva(&m, at[0], 0) != !on) printf("  FAIL the knob did not change blocks at the flush\n"), failures++;
+    }
     printf("anyva: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

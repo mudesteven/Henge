@@ -326,6 +326,7 @@ typedef struct HvMachine {
     uint64_t watch_va;   /* debugging: log every write that touches this guest VA (0: off) */
     uint64_t watch_pa;   /* debugging: the same by physical address */
     HvStats stats;
+    int anyva;               /* HV_ANYVA as of the last full flush: a knob set live must not change the kind of blocks still in use */
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */
     uint32_t *slot_site;     /* JIT word offset + 1 (0: NULL) of the B chaining rewrites */
@@ -516,7 +517,7 @@ extern int hv_no_fast_resume; /* HV_NO_FAST_RESUME: every exception and return g
 #define HV_ANYVA_ENTRY 2
 #define HV_PAGE_OFF ((1ull << HV_TLB_PAGE_BITS) - 1)
 static inline int hv_anyva(const HvMachine *m, uint64_t va, uint32_t flags) {
-    if ((flags & HV_BLOCK_EL1) || va >> 48 || va - 0x180000000ull < 0x180000000ull || !hv_knob[HV_K_ANYVA] || !m->chain || m->trace) return 0;
+    if ((flags & HV_BLOCK_EL1) || va >> 48 || va - 0x180000000ull < 0x180000000ull || !m->anyva || !m->chain || m->trace) return 0;
     return ((va ^ m->stop_pc) & ~HV_PAGE_OFF) && ((va ^ m->stop_pc2) & ~HV_PAGE_OFF); /* a stop is at a VA */
 }
 

@@ -955,6 +955,7 @@ static void *cpu_thread(void *unused) {
     hv_vm_cpu_qos();
     /* --break PC: stop the brk_hits-th time execution reaches PC. */
     m.stop_pc = a->brk;
+    if (a->brk != ~0ull) hv_knob[HV_K_ANYVA] = m.anyva = 0; /* it comes and goes below with no flush, and hv_anyva depends on it */
     int r;
     for (;;) {
         r = hv_vm_run_cpu0();
