@@ -45,5 +45,6 @@ int hv_translate_commit_slots(HvMachine *m);
 uint32_t hv_translate_last_words(void);
 
 int hv_branch_retarget(uint32_t *w, int64_t off);
+uint32_t hv_chain_insn(const uint32_t *site, const uint32_t *code);
 
 #endif

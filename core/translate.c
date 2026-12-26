@@ -2232,6 +2232,20 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
 
 uint32_t hv_translate_last_words(void) { return E.flat ? E.pool_at : E.nhot; } /* hot words (no pool) of this thread's last block */
 
+/* The word that chains the exit B at site to code: that B, or 0 if code is out of its reach. A block is often placed
+   right after the one that leads to it (translated next, from the same CPU's chunk), and then the B would go to the
+   next word, or past the NOP that pads a hot part to 8 bytes: a NOP there falls through instead, with no taken branch
+   (1.6% and 1.4% of translated-code samples on the iPad were such a B). B and NOP may replace each other while other
+   CPUs run the word, and unchaining writes the B to the stub over either. HV_CHAIN_NOP=0: always the B. */
+uint32_t hv_chain_insn(const uint32_t *site, const uint32_t *code) {
+    static int nop = -1;
+    if (nop < 0) nop = !getenv("HV_CHAIN_NOP") || atoi(getenv("HV_CHAIN_NOP")) != 0;
+    int64_t off = code - site;
+    if (off < -(1 << 25) || off >= (1 << 25)) return 0;
+    if (nop && (off == 1 || (off == 2 && site[1] == 0xd503201fu))) return 0xd503201fu;
+    return B_OP | (uint32_t)(off & 0x3ffffff);
+}
+
 /* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
 int hv_branch_retarget(uint32_t *w, int64_t off) {
     uint32_t op = *w;
@@ -2310,7 +2324,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         m->slots[slot] = (uint64_t)(uintptr_t)code;
         uint32_t at = e->site[k].at;
         int64_t off = code - ((e->site[k].cold ? cold : dst) + at);
-        if (off >= -(1 << 25) && off < (1 << 25)) (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+        if (off >= -(1 << 25) && off < (1 << 25)) (e->site[k].cold ? e->cold : e->hot)[at] = B_OP | (uint32_t)(off & 0x3ffffff); /* never the next word: nothing is placed after this block yet */
         if (e->site[k].has_cond) hv_branch_retarget(&e->hot[e->site[k].cond_at], code - (dst + e->site[k].cond_at));
         if (m->stats_interval) m->stats.chained_early++;
     }
