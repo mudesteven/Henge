@@ -485,14 +485,14 @@ static void *fast_resume(HvCpu *cpu) {
     if (off < 0) off = getenv("HV_NO_FAST_RESUME") != NULL;
     HvMachine *m = cpu->m;
     HvPerCpu *p = cpu->pc_state;
-    if (off || !m->chain || m->trace || m->log >= 2 || !p || cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2 || cpu->halted || cpu->off) { if (m->stats_interval) m->stats.fr_fail[0]++; return NULL; }
+    if (off || !m->chain || m->trace || m->log >= 2 || !p || cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2 || cpu->halted || cpu->off) { if (m->stats_interval) cpu->pc_state->hot.fr_fail[0]++; return NULL; }
     if (__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) || __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
         __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED)) {
-        if (m->stats_interval) m->stats.fr_fail[1]++;
+        if (m->stats_interval) cpu->pc_state->hot.fr_fail[1]++;
         return NULL;
     }
-    if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F))) { if (m->stats_interval) m->stats.fr_fail[2]++; return NULL; }
-    if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) { if (m->stats_interval) m->stats.fr_fail[3]++; return NULL; }
+    if ((p->irq_line && !(cpu->daif & HV_PSTATE_I)) || (p->fiq_line && !(cpu->daif & HV_PSTATE_F))) { if (m->stats_interval) cpu->pc_state->hot.fr_fail[2]++; return NULL; }
+    if (cpu->timer_due && mach_absolute_time() >= cpu->timer_due) { if (m->stats_interval) cpu->pc_state->hot.fr_fail[3]++; return NULL; }
     uint32_t flags = block_flags(cpu);
     int kernel = flags & HV_BLOCK_EL1;
     uint64_t va = cpu->pc;
@@ -503,8 +503,8 @@ static void *fast_resume(HvCpu *cpu) {
     if (!code) code = hv_ijc_resolve(cpu, va, flags); /* made already but not cached: cache it */
     if (code) {
         cpu->exit_reason = HV_EXIT_BRANCH;
-        if (m->stats_interval) m->stats.fast_resumes++;
-    } else if (m->stats_interval) m->stats.fr_fail[4]++;
+        if (m->stats_interval) cpu->pc_state->hot.fast_resumes++;
+    } else if (m->stats_interval) cpu->pc_state->hot.fr_fail[4]++;
     return code;
 }
 
@@ -560,7 +560,7 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     HvHelperInfo info_copy = *info_in;
     info_copy.op &= 0xff; /* the rest: hv_helper_thunk's refill flags */
     const HvHelperInfo *info = &info_copy;
-    if (info->op < 12 && cpu->m->stats_interval) cpu->m->stats.helper[info->op]++;
+    if (info->op < 12 && cpu->m->stats_interval) cpu->pc_state->hot.helper[info->op]++;
     if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS))
         reg_hist[(info->insn >> 5) & 0xffff] += info->op == HV_OP_MRS ? 1 : 1ull << 32;
     switch (info->op) {
@@ -633,14 +633,14 @@ void hv_debug_el0_in_kernel(HvCpu *cpu, const char *what) {
             for (int k = 15; k >= 0; k--) fprintf(stderr, " %llx", (unsigned long long)cpu->pc_state->recent[(cpu->pc_state->nrecent - 1 - k) & 15]);
             fprintf(stderr, "\n  (%s) el changes, oldest first:\n", what);
             for (int k = 15; k >= 0; k--) {
-                uint32_t i = (m->stats.nelchg - 1 - k) & 15;
-                if (m->stats.elchg[i].kind == 9)
-                    fprintf(stderr, "    eret at %llx from el%u to %llx spsr %llx\n", (unsigned long long)m->stats.elchg[i].from,
-                            m->stats.elchg[i].el, (unsigned long long)m->stats.elchg[i].to, (unsigned long long)m->stats.elchg[i].spsr);
+                uint32_t i = (cpu->pc_state->hot.nelchg - 1 - k) & 15;
+                if (cpu->pc_state->hot.elchg[i].kind == 9)
+                    fprintf(stderr, "    eret at %llx from el%u to %llx spsr %llx\n", (unsigned long long)cpu->pc_state->hot.elchg[i].from,
+                            cpu->pc_state->hot.elchg[i].el, (unsigned long long)cpu->pc_state->hot.elchg[i].to, (unsigned long long)cpu->pc_state->hot.elchg[i].spsr);
                 else
-                    fprintf(stderr, "    exception type %u esr %llx from el%u pc %llx (spsr %llx)\n", m->stats.elchg[i].kind,
-                            (unsigned long long)m->stats.elchg[i].to, m->stats.elchg[i].el,
-                            (unsigned long long)m->stats.elchg[i].from, (unsigned long long)m->stats.elchg[i].spsr);
+                    fprintf(stderr, "    exception type %u esr %llx from el%u pc %llx (spsr %llx)\n", cpu->pc_state->hot.elchg[i].kind,
+                            (unsigned long long)cpu->pc_state->hot.elchg[i].to, cpu->pc_state->hot.elchg[i].el,
+                            (unsigned long long)cpu->pc_state->hot.elchg[i].from, (unsigned long long)cpu->pc_state->hot.elchg[i].spsr);
             }
         }
     }
@@ -693,8 +693,8 @@ static int wait_for_interrupt(HvCpu *cpu) {
     pthread_mutex_unlock(&p->wake_mu);
     unpark(cpu);
     hv_big_lock(m);
-    m->stats.wfi++;
-    m->stats.wfi_ticks += mach_absolute_time() - t0;
+    cpu->pc_state->hot.wfi++;
+    cpu->pc_state->hot.wfi_ticks += mach_absolute_time() - t0;
     m->tick(m, cpu);
     return 0;
 }
@@ -789,7 +789,7 @@ static void print_stats(HvCpu *cpu, int force) {
     }
     double dt = (double)(now - last_t) / 24e6;
     HvStats *s = &m->stats;
-    s->blocks = hv_machine_blocks(m); /* counted per CPU (HvPerCpu.blocks); only this line reads the total */
+    hv_stats_collect(m); /* the counters each CPU keeps to itself (HvPerCpu.blocks, .hot) */
 #define RATE(f) ((double)(s->f - last.f) / dt)
     fprintf(stderr,
             "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
@@ -1180,7 +1180,7 @@ static int run_loop(HvCpu *cpu, int one) {
                                 "miss site %llx, elr %llx spsr %llx x30 %llx, fast resumes %llu\n  recent:",
                         (unsigned long long)cpu->pc, (unsigned long long)prev_pc, prev_b ? prev_b->flags : 0, prev_b ? prev_b->ninsns : 0,
                         last_reason, why, (unsigned long long)cpu->miss_site, (unsigned long long)cpu->elr_el1,
-                        (unsigned long long)cpu->spsr_el1, (unsigned long long)cpu->x[30], (unsigned long long)m->stats.fast_resumes);
+                        (unsigned long long)cpu->spsr_el1, (unsigned long long)cpu->x[30], (unsigned long long)cpu->pc_state->hot.fast_resumes);
                 for (int k = 0; k < 16; k++)
                     fprintf(stderr, " %llx", (unsigned long long)cpu->pc_state->recent[(cpu->pc_state->nrecent + k) & 15]);
                 fprintf(stderr, "\n");
@@ -1272,9 +1272,9 @@ static int run_loop(HvCpu *cpu, int one) {
                     int alive = kernel ? (c ^ 0xffff) == cpu->kernel_gen : cpu->asid_cid[cpu->cid_asid[c]] == c;
                     if (!alive) kind = 3;
                 }
-                m->stats.fill_kind[kind]++;
+                cpu->pc_state->hot.fill_kind[kind]++;
             }
-            if (hv_ijc_fill_checked(cpu, b) && m->stats_interval) m->stats.ijc_fills++;
+            if (hv_ijc_fill_checked(cpu, b) && m->stats_interval) cpu->pc_state->hot.ijc_fills++;
         }
         /* The block before left through a chainable direct branch to this one: link them. */
         /* Only if nothing in between (an abort, an interrupt) sent the CPU elsewhere. */
@@ -1284,7 +1284,7 @@ static int run_loop(HvCpu *cpu, int one) {
         if (m->log >= 4 && host_pointer_check(cpu, prev_pc)) return HV_EXIT_UNSUPPORTED;
         prev_pc = cpu->pc;
         prev_b = b;
-        if (m->stats_interval) m->stats.why[why]++;
+        if (m->stats_interval) cpu->pc_state->hot.why[why]++;
         {
             HvPerCpu *own = cpu->pc_state;
             own->recent[own->nrecent++ & 15] = cpu->pc | cpu->el;

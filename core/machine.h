@@ -124,8 +124,6 @@ typedef struct HvStats {
     uint64_t reset_why[8];    /* cache drops: full flush, TLBI by ASID, TLBI user VA, TLBI kernel VA, code change, user VA in every ASID (whole user half), keyed filter full, big user range */
     uint64_t why[6];          /* dispatcher entries by cause: chain fill, kick, exception/sysreg, interrupt, cached target, cache miss */
     uint64_t miss_kind[7];    /* cache misses by the branch that missed: RET, BR/BLR, B/BL, conditional, MSR, other, unknown */
-    struct { uint64_t from, to, spsr; uint32_t kind, el; } elchg[16]; /* debugging: last exception entries (kind = type) and ERETs (kind 9) */
-    uint32_t nelchg;
     uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
     uint64_t helper[12];      /* by HV_OP_* */
@@ -156,6 +154,22 @@ typedef struct HvTlbStash {
     uint16_t *slot;      /* slot << 2 | table, as user_fills */
     HvTlbEntry *ent;
 } HvTlbStash;
+
+/* The counters CPUs bump at every dispatcher entry, helper call, exception, light refill and branch-cache fill, kept
+   per CPU in HvPerCpu.hot (one shared HvStats line pulled across cores at each of those): hv_stats_collect adds them
+   into HvMachine.stats, under the same names, for the --stats line and the tests. */
+#define HV_HOT_ARRAYS(X) X(why, 6) X(helper, 12) X(fr_fail, 5) X(fill_kind, 4) X(light_kind, 4) X(light_region, 2) X(light_fail, 4) X(slow_why, 6) X(tlb_miss_kind, 4)
+#define HV_HOT_SCALARS(X) X(fast_resumes) X(ijc_fills) X(ijc_light) X(light_walks) X(refills) X(exceptions) X(interrupts) X(fetch_walks) X(wfi) X(wfi_ticks)
+typedef struct HvHotStats {
+#define HV_HOT_A(f, n) uint64_t f[n];
+#define HV_HOT_S(f) uint64_t f;
+    HV_HOT_ARRAYS(HV_HOT_A)
+    HV_HOT_SCALARS(HV_HOT_S)
+#undef HV_HOT_A
+#undef HV_HOT_S
+    struct { uint64_t from, to, spsr; uint32_t kind, el; } elchg[16]; /* debugging: this CPU's last exception entries (kind = type) and ERETs (kind 9) */
+    uint32_t nelchg;
+} HvHotStats;
 
 typedef struct HvPerCpu {
     /* Interrupt lines into this CPU, driven by the GIC. First and together:
@@ -219,6 +233,7 @@ typedef struct HvPerCpu {
     uint64_t blocks;             /* dispatcher entries (survives hv_cpu_reset, unlike HvCpu.icount) */
     uint64_t recent[16];         /* the last blocks' pc | el, for crash reports */
     uint32_t nrecent;
+    HvHotStats hot;
     uint8_t own_pad1[128];
 } HvPerCpu;
 
@@ -354,6 +369,7 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
 void hv_machine_free(HvMachine *m);
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly);
 uint64_t hv_machine_blocks(const HvMachine *m); /* dispatcher entries so far, every CPU */
+void hv_stats_collect(HvMachine *m); /* every CPU's HvPerCpu.hot and block count into m->stats */
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         uint64_t (*read)(void *, uint64_t, unsigned),
                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name);

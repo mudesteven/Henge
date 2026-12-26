@@ -684,6 +684,27 @@ uint64_t hv_machine_blocks(const HvMachine *m) {
     return n;
 }
 
+void hv_stats_collect(HvMachine *m) {
+    HvStats *s = &m->stats;
+    s->blocks = hv_machine_blocks(m);
+#define HV_HOT_A(f, n)                                                                                      \
+    for (int j = 0; j < (n); j++) {                                                                      \
+        uint64_t t = 0;                                                                                  \
+        for (int i = 0; i < HV_MAX_CPUS; i++) t += __atomic_load_n(&m->percpu[i].hot.f[j], __ATOMIC_RELAXED); \
+        s->f[j] = t;                                                                                     \
+    }
+#define HV_HOT_S(f)                                                                                          \
+    {                                                                                                        \
+        uint64_t t = 0;                                                                                      \
+        for (int i = 0; i < HV_MAX_CPUS; i++) t += __atomic_load_n(&m->percpu[i].hot.f, __ATOMIC_RELAXED); \
+        s->f = t;                                                                                            \
+    }
+    HV_HOT_ARRAYS(HV_HOT_A)
+    HV_HOT_SCALARS(HV_HOT_S)
+#undef HV_HOT_A
+#undef HV_HOT_S
+}
+
 void hv_cpu_reset(HvCpu *cpu, HvMachine *m) {
     hv_cpu_reset_index(cpu, m, 0);
 }
