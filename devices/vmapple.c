@@ -171,10 +171,25 @@ static void gic_msi_write(void *opaque, uint64_t off, uint64_t v, unsigned size)
    if it is refused. In pieces, as one memory entry has a size limit. */
 extern kern_return_t mach_memory_entry_ownership(mach_port_t entry, task_t owner, int ledger_tag, int ledger_flags);
 
-static uint8_t *alloc_no_footprint(uint64_t size) {
+/* Guest RAM's address range outlives its Mac while the process runs on. macOS restarting tears the machine down and
+   builds another, and by then iOS has put other mappings where the RAM was: on an iPad Pro M2 the same RAM no longer
+   fit (3072 -> 2560 -> 2048 MB over two restarts), and with no room kept back the restart did not start at all
+   (2026-12-26). A Mac's pages go back when it ends; its range stays reserved, and the next Mac's RAM goes there. */
+static uint8_t *parked_ram;
+static uint64_t parked_size;
+
+uint64_t hv_vmapple_parked_ram(void) { return parked_size; }
+
+/* Give the range's pages back and keep it reserved. 0 if it is reserved now. */
+static int park(uint8_t *at, uint64_t size) {
+    return mmap(at, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == at ? 0 : -1;
+}
+
+/* `at`: the parked range to fill, or NULL for anywhere. */
+static uint8_t *alloc_no_footprint(uint64_t size, uint8_t *at) {
     enum { CHUNK = 128u << 20, MAP_MEM_LEDGER_TAGGED_ = 0x002000, MAP_MEM_NAMED_CREATE_ = 0x020000, LEDGER_TAG_DEFAULT = 1, LEDGER_NO_FOOTPRINT = 1 };
-    vm_address_t base = 0;
-    if (vm_allocate(mach_task_self(), &base, size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NULL;
+    vm_address_t base = (vm_address_t)at;
+    if (!at && vm_allocate(mach_task_self(), &base, size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NULL;
     for (uint64_t off = 0; off < size; off += CHUNK) {
         uint64_t len = size - off < CHUNK ? size - off : CHUNK;
         memory_object_size_t got = len;
@@ -188,7 +203,8 @@ static uint8_t *alloc_no_footprint(uint64_t size) {
         if (entry != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), entry);
         if (kr != KERN_SUCCESS) {
             fprintf(stderr, "hengevm: guest RAM outside the footprint refused: %s\n", mach_error_string(kr));
-            vm_deallocate(mach_task_self(), base, size);
+            if (at) park(at, size);
+            else vm_deallocate(mach_task_self(), base, size);
             return NULL;
         }
     }
@@ -266,8 +282,15 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
        The file is unlinked at once and goes away with the process. */
     const char *ram_file = getenv("HV_RAM_FILE");
     b->ram = MAP_FAILED;
+    /* The last Mac's range, if this one fits in it; a bigger Mac lets it go and looks for room of its own. */
+    uint8_t *at = parked_ram && ram_size <= parked_size ? parked_ram : NULL;
+    if (parked_ram && !at) {
+        munmap(parked_ram, parked_size);
+        parked_ram = NULL, parked_size = 0;
+    }
+    if (at) fprintf(stderr, "hengevm: guest RAM goes where the last Mac's was (%llu MB kept)\n", (unsigned long long)(parked_size >> 20));
     if (!getenv("HV_RAM_NO_LEDGER")) {
-        uint8_t *free_of_footprint = alloc_no_footprint(ram_size);
+        uint8_t *free_of_footprint = alloc_no_footprint(ram_size, at);
         if (free_of_footprint) b->ram = free_of_footprint;
     }
     if (b->ram == MAP_FAILED && ram_file && *ram_file) {
@@ -275,7 +298,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         if (fd >= 0) {
             unlink(ram_file);
             if (ftruncate(fd, (off_t)ram_size) == 0)
-                b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                b->ram = mmap(at, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED | (at ? MAP_FIXED : 0), fd, 0);
             if (b->ram != MAP_FAILED) b->ram_fd = fd; /* the balloon punches holes in it */
             else close(fd);
         }
@@ -290,8 +313,11 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
             }
         }
     }
-    if (b->ram == MAP_FAILED) b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (b->ram == MAP_FAILED) return -1;
+    if (b->ram == MAP_FAILED) b->ram = mmap(at, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | (at ? MAP_FIXED : 0), -1, 0);
+    if (b->ram == MAP_FAILED) {
+        if (at) park(at, ram_size); /* a failed MAP_FIXED may have left the range unmapped */
+        return -1;
+    }
     b->rom = mmap(NULL, ROM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (b->rom == MAP_FAILED) return -1;
     /* QEMU maps the firmware as RAM, and so do we. */
@@ -392,7 +418,17 @@ void hv_vmapple_destroy(HvVmapple *b) {
     free(b->sealed);
     free(b->cfg);
     if (b->rom && b->rom != MAP_FAILED) munmap(b->rom, ROM_SIZE);
-    if (b->ram && b->ram != MAP_FAILED) munmap(b->ram, b->ram_size);
+    if (b->ram && b->ram != MAP_FAILED) {
+        if (b->ram == parked_ram) { /* the whole range, if this Mac had less of it */
+            if (park(parked_ram, parked_size) != 0) {
+                munmap(parked_ram, parked_size);
+                parked_ram = NULL, parked_size = 0;
+            }
+        } else if (park(b->ram, b->ram_size) == 0) {
+            if (parked_ram) munmap(parked_ram, parked_size);
+            parked_ram = b->ram, parked_size = b->ram_size;
+        } else munmap(b->ram, b->ram_size);
+    }
     if (b->ram_fd >= 0) close(b->ram_fd);
     memset(b, 0, sizeof *b);
     b->ram_fd = -1;

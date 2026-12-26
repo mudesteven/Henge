@@ -128,6 +128,8 @@ void henge_vm_free_display(const uint8_t *pixels);
    increased virtual addressing entitlement raises it). */
 uint64_t henge_largest_reservation_gb(void); /* measuring: the biggest PROT_NONE reservation, in GB */
 uint64_t henge_largest_mapping_mb(void);
+/* MB of address space the last Mac's RAM keeps reserved for the next Mac in this process (0: none). */
+uint64_t henge_parked_ram_mb(void);
 /* Bytes this process may still allocate before jetsam (os_proc_available_memory). */
 size_t henge_available_memory(void);
 
