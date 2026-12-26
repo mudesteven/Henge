@@ -87,7 +87,7 @@ typedef struct {
    any slow path among the instructions that depend on one (a cluster: groups that overlap, first to last access) goes to
    a plain copy of the cluster, at the same instruction, and stays there to its end. So a check is never relied on across
    a helper, a TLB refill, a barrier or an exit, and a fault is always taken by a plain access, with its own PC and
-   address. Another CPU's TLBI looks at gaddend (hv_tlb_held). */
+   address. Another CPU's TLBI of the page waits until this one has left its block (hv_tlbi_drop_remote_va). */
 #define REGION_SPAN 256 /* bytes one group may cover: a range across a page end always runs the copy */
 
 typedef struct {

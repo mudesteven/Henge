@@ -343,6 +343,7 @@ int hv_sysreg_msr(HvCpu *cpu, uint32_t insn, uint64_t pc) {
 /* One TLBI, applied to one CPU's TLB and indirect-branch cache. */
 void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt) {
     uint64_t pc = cpu->pc;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* as in hv_tlb_flush */
     /* VAE1, VAAE1, VALE1, VAALE1 (and their IS/OS forms) name one page:
        Xt[43:0] is VA[55:12]. Everything else (all, by ASID, ranges) drops it all. */
     int by_va = crn == 8 && op1 == 0 && (crm == 1 || crm == 3 || crm == 7) && (op2 & 1);
@@ -493,8 +494,8 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         if (broadcast) {
             /* One page or a small range (the common cases): the others' TLB
                entries, stashed entries and cached branch targets for it go from
-               here (hv_tlbi_drop_remote_va), with nobody waited for unless a page
-               walk or cache fill of theirs raced; one that may be running code
+               here (hv_tlbi_drop_remote_va), and only those that had one, or whose page
+               walk or cache fill raced, are waited for; one that may be running code
                from the page is made to leave its block. */
             int by_va = crn == 8 && op1 == 0 && (crm == 1 || crm == 3) && (op2 & 1);
             uint64_t va = (uint64_t)((int64_t)((xt & 0xfffffffffffull) << 20) >> 8);
@@ -511,6 +512,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 npages = 1;
             }
             uint64_t seq[HV_MAX_CPUS] = {0};
+            int wait[HV_MAX_CPUS] = {0};
             for (int i = 0; i < m->ncpus; i++) {
                 HvCpu *c = m->cpus[i];
                 if (!c || c == cpu) continue;
@@ -520,7 +522,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 int done = npages > 0, why = !npages ? (by_range ? 1 : 2) : 0;
                 if (done && npages > 1 && hv_knob[HV_K_RANGEDROP] > 0) {
                     int r = 0;
-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_range(c, va, npages, asid)) == 0; t++)
+                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_range(c, va, npages, asid, &wait[i])) == 0; t++)
                         for (int s = 0; s < 64; s++) __asm__ volatile("yield");
                     done = r == 1;
                     if (r < 0) why = 3;
@@ -528,17 +530,25 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 else for (uint64_t p = 0; done && p < npages; p++) {
                     uint64_t pva = va + (p << HV_TLB_PAGE_BITS);
                     int r = 0;
-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va(c, pva, asid)) == 0; t++)
+                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va(c, pva, asid, &wait[i])) == 0; t++)
                         for (int s = 0; s < 64; s++) __asm__ volatile("yield");
                     done = r == 1;
                     if (r < 0) why = 3;
                 }
-                if (done) continue;
+                if (done) {
+                    /* It may be between its check of an entry and its access: then not before it has left its block. (With the big lock no other CPU is in one.) */
+                    int ack = hv_knob[HV_K_TLBIACK] == 1 ? wait[i] & HV_DROP_WAIT : hv_knob[HV_K_TLBIACK];
+                    if (m->stats_interval) __atomic_add_fetch(ack ? &m->stats.tlbi_acks : &m->stats.tlbi_free, 1, __ATOMIC_RELAXED);
+                    if (ack && !m->big_lock_on) seq[i] = hv_cpu_post(c, 0);
+                    continue;
+                }
                 if (m->stats_interval) m->stats.posted_kind[why]++;
                 seq[i] = hv_cpu_post_tlbi(c, op1, crn, crm, op2, xt);
             }
             for (int i = 0; i < m->ncpus; i++)
                 if (seq[i]) hv_cpu_sync(cpu, m->cpus[i], seq[i]);
+            for (int i = 0; i < m->ncpus; i++)
+                if (wait[i]) hv_tlbi_drop_over(m->cpus[i], wait[i]);
         }
         return 0;
     }

@@ -386,12 +386,4 @@ static inline void hv_tlb_clear(HvCpu *cpu, uint32_t code) {
     hv_tlb_set(cpu, code, (HvTlbEntry){HV_TLB_INVALID, HV_TLB_INVALID, HV_TLB_INVALID, (int64_t)HV_TLB_INVALID});
 }
 
-/* Another CPU dropping the entry at code (racing its owner's reads): just the tags, each one atomic. A full fence and
-   hv_stack_drop must follow. */
-static inline void hv_tlb_drop_tags(HvCpu *cpu, uint32_t code) {
-    __atomic_store_n(&cpu->tlb_r[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
-    __atomic_store_n(&cpu->tlb_w[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
-    __atomic_store_n(&cpu->tlb_x[code], HV_TLB_INVALID, __ATOMIC_RELAXED);
-}
-
 #endif

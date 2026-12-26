@@ -120,9 +120,12 @@ static void one_cpu(void) {
                 case 3: hv_tlb_flush_va_page(cpu, sp, 0); break;
                 case 4: hv_tlb_flush_user(cpu); break;
                 case 5: hv_tlb_flush_user_range(cpu, sp - PAGE, 2 * PAGE); break;
-                /* -1: it asks for the CPU itself to be waited for (the last check was of this page); the entries are gone all the same */
-                case 6: check(hv_tlbi_drop_remote_va(cpu, sp, 0) != 0, what); break;
-                case 7: check(hv_tlbi_drop_remote_range(cpu, sp - PAGE, 2, 0) != 0, what); break;
+                case 6: case 7: { /* this CPU had an entry, so it is one to wait for */
+                    int wait = 0;
+                    check((k == 6 ? hv_tlbi_drop_remote_va(cpu, sp, 0, &wait) : hv_tlbi_drop_remote_range(cpu, sp - PAGE, 2, 0, &wait)) == 1 && (wait & HV_DROP_WAIT), what);
+                    hv_tlbi_drop_over(cpu, wait);
+                    break;
+                }
                 }
             }
             for (int i = 0; i < 4; i++) cpu->x[i] = ++n;
@@ -217,8 +220,7 @@ static void two_cpus(double secs) {
     for (int i = 0; i < 2; i++) pthread_join(th[i], NULL);
     uint64_t late = word(5, 0), moves = word(5, 8), stored = cpus[0].x[0];
     printf("  stack page moved %llu times under %llu runs of stores, %llu numbers came late\n", (unsigned long long)moves, (unsigned long long)stored, (unsigned long long)late);
-    /* A thread taken off its core between a check and its store may be late (as with any inline access), once in a great while. */
-    check(moves > 100 && stored > 100 && late <= 2 + moves / 2000, "stores in a page after the TLBI that took it away");
+    check(moves > 100 && stored > 100 && !late, "stores in a page after the TLBI that took it away");
     hv_machine_free(&m);
 }
 
