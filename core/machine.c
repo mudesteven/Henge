@@ -22,12 +22,12 @@ static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT], hv_no_fast_resume;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC",
-    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST"};
+    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE"};
 
 /* Waiting and waking (dispatch.c, wait_for_interrupt): what the environment does not set. */
 static void wait_knobs_init(void) {
     static const struct { int k, v; } def[] = {{HV_K_WFI_EXACT, 1}, {HV_K_WFI_FUTEX, 1}, {HV_K_WFI_ADAPT, 0}, {HV_K_WFI_CAP, 10},
-                                               {HV_K_GIC_NARROW, 1}, {HV_K_KICK_REST, 0}};
+                                               {HV_K_GIC_NARROW, 1}, {HV_K_KICK_REST, 0}, {HV_K_VBLANK_DUE, 0}};
     for (size_t i = 0; i < sizeof def / sizeof def[0]; i++) {
         const char *v = getenv(hv_knob_names[def[i].k]);
         hv_knob[def[i].k] = v ? atoi(v) : def[i].v;

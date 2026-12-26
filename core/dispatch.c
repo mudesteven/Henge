@@ -1048,8 +1048,8 @@ static void print_stats(HvCpu *cpu, int force) {
             fprintf(stderr, "  wakeup to running: mean %.1f us; %%: <2us %.0f, <5 %.0f, <10 %.0f, <20 %.0f, <50 %.0f, longer %.0f; wakeups/s of itself %.0f, of a running CPU %.0f, of a waiting one %.0f\n",
                     RATE(wake_lat_ticks) / 24 / lat, 100 * RATE(wake_lat[0]) / lat, 100 * RATE(wake_lat[1]) / lat, 100 * RATE(wake_lat[2]) / lat,
                     100 * RATE(wake_lat[3]) / lat, 100 * RATE(wake_lat[4]) / lat, 100 * RATE(wake_lat[5]) / lat, RATE(wake_from[0]), RATE(wake_from[1]), RATE(wake_from[2]));
-            fprintf(stderr, "  interrupts taken/s: IPI %.0f, virtual timer %.0f, physical timer %.0f, other PPI %.0f, devices %.0f\n", RATE(irq_ack[0]), RATE(irq_ack[1]),
-                    RATE(irq_ack[2]), RATE(irq_ack[3]), RATE(irq_ack[4]));
+            fprintf(stderr, "  interrupts taken/s: IPI %.0f, virtual timer %.0f, physical timer %.0f, other PPI %.0f, devices %.0f; refreshes %.0f\n", RATE(irq_ack[0]), RATE(irq_ack[1]),
+                    RATE(irq_ack[2]), RATE(irq_ack[3]), RATE(irq_ack[4]), RATE(vblanks));
         }
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
                 RATE(ijc_light) / 1e3, RATE(xchained));

@@ -139,6 +139,7 @@ typedef struct HvStats {
     uint64_t wake_lat_ticks;
     uint64_t timer_late_ticks; /* how long after its timer was due a waiting CPU went on (wfi_end[5] of them) */
     uint64_t wake_from[3];    /* hv_cpu_wake: by the CPU itself, of a running CPU, of a waiting one (counted by the caller's CPU, or the target's) */
+    uint64_t vblanks;         /* refresh events sent to the guest */
     uint64_t irq_ack[5];      /* interrupts the guest took: IPIs, virtual timer, physical timer, other PPIs, devices */
 } HvStats;
 
@@ -480,7 +481,7 @@ int hv_ic_ivau_drops(void);
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
 enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_JITSEGS, HV_K_FASTEXC,
-    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_COUNT };
+    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_COUNT };
 /* HV_FAST_EXC, a sum of: SVC and ERET through the light helper; the virtual timer's registers too; a timer found due
    at an exception or return raised at once. */
 enum { HV_FASTEXC_EXC = 1, HV_FASTEXC_TIMER = 2, HV_FASTEXC_DUE = 4 };

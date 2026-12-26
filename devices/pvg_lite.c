@@ -711,7 +711,8 @@ static void do_mapper(HvPvgLite *p) {
 /* Experiment (HV_PVG_VBLANK=1): the display's refresh event. The guest asks for event 8 in its mask (+104) while
    something waits on the display's timing (a display link); without it a video wallpaper stops when nothing else
    draws. Sent at the mode's rate while asked for. */
-static void vblank(HvPvgLite *p) {
+/* Returns when the next one is due (host ticks), 0: none is wanted. */
+static uint64_t vblank(HvPvgLite *p) {
     static int on = -1;
     static uint64_t period, next;
     if (on < 0) {
@@ -720,20 +721,22 @@ static void vblank(HvPvgLite *p) {
         uint64_t r = hz && atoi(hz) > 0 ? (uint64_t)atoi(hz) : 60;
         period = 24000000ull / r; /* host counter ticks (24 MHz) */
     }
-    if (!on || !p->display_pa) return;
+    if (!on || !p->display_pa) return 0;
     uint8_t *d = hv_phys_ptr(p->m, p->display_pa, 0x4000);
-    if (!d || !(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
+    if (!d || !(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return 0;
     uint64_t now = mach_absolute_time();
-    if (now < next) return;
+    if (now < next) return next;
     next = now + period;
     __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);
     p->vblanks++;
+    if (p->m->stats_interval) p->m->stats.vblanks++;
     hv_gicv3_pend(p->gic, p->gfx_irq);
+    return next;
 }
 
-void hv_pvg_lite_poll(HvPvgLite *p) {
-    if (!p) return;
-    vblank(p);
+uint64_t hv_pvg_lite_poll(HvPvgLite *p) {
+    if (!p) return 0;
+    uint64_t due = vblank(p);
     uint32_t chans = p->chan_pending;
     if (chans) {
         p->chan_pending = 0;
@@ -741,6 +744,7 @@ void hv_pvg_lite_poll(HvPvgLite *p) {
             if (chans & (1u << ch)) do_channel(p, ch);
         if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE)) hv_gicv3_pend(p->gic, p->gfx_irq);
     }
+    return due;
 }
 
 static uint64_t gfx_read(void *opaque, uint64_t off, unsigned size) {

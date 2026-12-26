@@ -241,7 +241,9 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     if (cpu->index != 0) return deadline; /* the others only have their own timers to look after */
     hv_pl031_tick(b->rtc);
     if (b->poll) b->poll();
-    hv_pvg_lite_poll(b->pvg);
+    uint64_t frame = hv_pvg_lite_poll(b->pvg);
+    /* An idle CPU 0 sleeps until its timer: up for the display's refresh, too, or the refresh comes up to 10 ms late. */
+    if (frame && hv_knob[HV_K_VBLANK_DUE] && (!deadline || frame < deadline)) deadline = frame;
     hv_virtio_blk_poll(b->root_blk);
     hv_virtio_blk_poll(b->aux_blk);
     hv_xhci_poll(b->usb);
