@@ -159,6 +159,16 @@ int main(void) {
             check(!memcmp(got, want, bytes), "what a load at a page's end returns", d);
         }
     }
+    /* A load that only ever finds its address in a page's last bytes: once the page is in the TLB no helper is needed. */
+    for (int size = 0; size < 3; size++) for (int d = 1; d <= 16; d++) {
+        uint32_t entry = size == 0 ? 96 : size == 1 ? 0 : 64, bytes = size == 0 ? 1 : size == 1 ? 8 : 16;
+        if ((uint32_t)d < bytes) continue;
+        hv_flush_blocks(&m), hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
+        go(entry, P + PAGE - (uint64_t)d, 0);
+        uint64_t slow = m.stat_slow_mem;
+        for (int i = 0; i < 3; i++) go(entry, P + PAGE - (uint64_t)d, 0);
+        check(m.stat_slow_mem == slow, "helpers for a load in a page's last bytes", d);
+    }
     printf("load sites: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

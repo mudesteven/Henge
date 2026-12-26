@@ -1478,6 +1478,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         uint32_t tlb = put_tlb_slot(e, T, addr, 0, 0);
         put(e, LDR_X(U, T, tlb));
         put(e, SUB_X(U, addr, U));
+        put_add_imm(e, U, U, (int64_t)op.bytes - 1 - HV_TLB_ADJ); /* exactly: a load that is always in a page's last bytes must get its entry too */
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
         put(e, CBNZ_X(U));
         uint8_t none[4];
