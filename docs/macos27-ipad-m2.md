@@ -1,0 +1,82 @@
+# macOS 27 on an iPad Pro M2: what this fork changes, and how to check it
+
+This fork (`mudesteven/Henge`) is tuned for running a macOS 27 Mac every day on an iPad Pro M2
+(iPad14,3–6; 4 performance and 4 efficiency cores; 8 GB, or 16 GB on 1–2 TB models).
+Nothing here has run on that iPad yet. The engine changes were measured on a Mac host, so the
+on-device checks below are what decide whether each change stays.
+
+## Branches
+
+| Branch | What it is |
+|---|---|
+| `macos27-perf` | The everyday branch: the changes below, each reviewed and tested on the Mac host. |
+| `macos27-ring` | `macos27-perf` plus upstream #186 (code cache as a ring of 8 segments, so a full cache drops its oldest eighth instead of everything; inlined hot sysregs). It has been reviewed with no bugs found and stress-tested on the Mac host (523K evictions, 0 mismatches), but has never booted a guest. Try it once `macos27-perf` is known to be good. |
+
+## What is in `macos27-perf`
+
+- **#250**: translated-block records 80 → 64 bytes, ~10% less code in rarely-run paths, and
+  per-CPU interrupt-controller refresh (11.8% less vCPU time on an idle timer on the Mac). It also
+  fixes two existing GIC bugs: an IROUTER access past the route table, and a route write that left
+  an interrupt on the wrong CPU.
+- **#218, part**: `HV_SYNC_WAIT=1` and `HV_RANGE_DROP=256` by default (fewer stalls waiting for
+  other CPUs to acknowledge TLB invalidations). On iOS, `HV_GROUPS=1` (+11% frames on an iPad;
+  +12.9% on the Mac's memory benchmark) and `HV_PVG_VBLANK=1`. Its relaxed race check
+  (`ijc_fills_elsewhere`) is **left out**: it could leave a stale branch-cache entry while
+  another CPU fills the same slot.
+- **Per-CPU counters**: every dispatcher entry, helper call, exception and refill used to bump a
+  counter shared by all CPUs. These now live in each CPU's own cache lines. In a dispatcher-heavy
+  stress test with stats on (as the app runs), 4 CPUs went from 81–100 to 33–50 ms and 6 CPUs from
+  123–135 to 39–44 ms. One CPU is unchanged.
+- **`HV_STATS_DEEP=0` on iOS**: the stats line stays. Its costly diagnostics are off: a second page
+  walk per missed access, and a walk of every translated block (~1.7M) on CPU 0 every 10 s.
+- **#214, part**: Henge stays awake in the background (silent audio; Settings → In the Background),
+  and a running Mac waits, paused, while you are away. An **8 GB iPad gets a 3 GB Mac and a 1 GB
+  code cache** (an 8 GB M4 iPad Pro was closed by iOS 4.4 minutes into macOS 27 with 4 GB + 1.5 GB).
+  Memory logging is added. The memory balloon default is **left out** (untried on a phone, possible
+  page-corruption path, an unexplained guest panic in its only test).
+- **Display**: a missing Metal drawable is retried after 16 ms, not 100 ms.
+
+## Building
+
+`ios/scripts/package_ipa.sh` needs Husk's prebuilts (`ios/scripts/fetch_deps.sh`, `HUSK=` path) and
+`xcodegen` (`brew install xcodegen`).
+
+## On the iPad: what to check
+
+Use the same Mac, the same macOS 27 build and the same session plan for every run.
+For example: boot, log in, open Safari and three apps, scroll, then leave it idle for 5 minutes.
+Do each comparison at least twice, alternating which build or setting goes first. The iPad gets hot
+after 1.5–2 minutes, which slows it down by up to three times, so compare runs of the same length
+from a cold start.
+
+Settings go in `Documents/henge-env.txt` (one `NAME=value` per line, read when a Mac starts).
+
+1. **Upstream `main` vs `macos27-perf`**, with stats lines (`HV_STATS=10` is the default). Compare:
+   - `blocks …M/s` and `% idle` on the `stats` line
+   - `waits: tlbi acks …%` (share of one CPU spent waiting)
+   - `full N` flushes
+   - the time to the desktop
+2. **8 GB iPad only: survival.** Run a 20-minute session with Safari and a few apps. Look for
+   `memory-warning`, `pressure` and the `footprint[…]` lines. Henge should still be running at
+   the end.
+3. **vCPUs: 3 vs 4** (the M2 has 4 performance cores, and the display and iPadOS UI need some too).
+   Compare the `waits: tlbi acks` lines and "off a core" on the `tlbi ack waits by length` line.
+4. **Grouped accesses**: Settings → Grouped memory accesses on vs off.
+5. **`macos27-ring` vs `macos27-perf`**, once 1–4 are settled. Compare:
+   - `full` flushes (should be 0) against evictions and their time on the stats line
+   - the 112–268 ms pauses a full flush causes, which should be gone
+   - any guest panic or app crash, the main risk of this branch
+6. **Background.** Leave Henge for a minute (Messages, lock screen) and come back. The Mac
+   should be paused, not closed. The log shows
+   `the Mac waits, paused, while Henge is in the background`.
+
+For a bug report, add `HV_STATS_DEEP=1` to bring the full stats diagnostics back.
+
+## Settings that help
+
+- **Wallpaper:** use a still wallpaper and set the screen saver to Never. A moving wallpaper is
+  decoded on the emulated CPUs.
+- **macOS accessibility:** turn on Reduce Motion and Reduce Transparency.
+- **Refresh rate:** 60 Hz. Use 30 Hz for heavy work. 120 Hz halves the CPU left for apps.
+- **First boot:** start from a prepared image, so the first session doesn't spend minutes in Setup
+  Assistant and indexing.
