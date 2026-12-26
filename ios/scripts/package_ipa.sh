@@ -51,6 +51,17 @@ if [ -n "$(find "$STAGE" -iname 'AVPBooter*' -o -iname 'AVPSEPBooter*')" ]; then
   echo "Apple's boot ROM is in the app: not packaging." >&2
   exit 1
 fi
+# HENGE_BUNDLE_DDI=<folder with Image.dmg, Image.dmg.trustcache, BuildManifest.plist>: a personal test build carries
+# the Developer Disk Image, and JIT setup copies it instead of downloading it. Apple's files, so never in the repository
+# or a build for others; the folder is the one doronz88/DeveloperDiskImage keeps (PersonalizedImages/Xcode_iOS_DDI_Personalized).
+if [ -n "$HENGE_BUNDLE_DDI" ]; then
+  for f in Image.dmg Image.dmg.trustcache BuildManifest.plist; do
+    [ -s "$HENGE_BUNDLE_DDI/$f" ] || { echo "HENGE_BUNDLE_DDI has no $f: not packaging." >&2; exit 1; }
+  done
+  mkdir -p "$SAPP/PlugIns/HengeJITHelper.appex/DDI"
+  cp "$HENGE_BUNDLE_DDI"/Image.dmg "$HENGE_BUNDLE_DDI"/Image.dmg.trustcache "$HENGE_BUNDLE_DDI"/BuildManifest.plist "$SAPP/PlugIns/HengeJITHelper.appex/DDI/"
+  echo "==> bundled the Developer Disk Image (personal build: do not share it)"
+fi
 sign() { codesign --force --sign - --timestamp=none "$@"; }
 for fw in "$SAPP"/Frameworks/*.framework; do [ -d "$fw" ] && sign "$fw"; done
 for ex in "$SAPP"/PlugIns/*.appex; do [ -d "$ex" ] && sign "$ex"; done

@@ -32,6 +32,7 @@ private enum HengeJITWork {
 
         do {
             try manager.createDirectory(at: root, withIntermediateDirectories: true)
+            if request.operation != .resetDDI { seedBundledDDI(into: paths) }
             if request.operation == .resetDDI {
                 try StikJIT.resetCachedDDI(at: paths)
                 return .init(success: true, message: "Developer Disk Image cache reset.",
@@ -101,6 +102,29 @@ private enum HengeJITWork {
 
     /// The last port that worked, then every open port in iOS's range, each probed with a real StikJIT call.
     /// The port changes at each reboot of the device, so a stale remembered one just falls through to the scan.
+    /// A build made with HENGE_BUNDLE_DDI carries the Developer Disk Image in this extension's DDI folder. Its files
+    /// go into StikJIT's cache when the cache lacks them, so setup need not download them from GitHub, whose raw
+    /// files answer 503 now and then. StikJIT downloads only what is still missing. Builds without the folder,
+    /// as the repository's own are (the image is Apple's), are unchanged.
+    private static func seedBundledDDI(into paths: DDIPaths) {
+        guard let bundled = Bundle.main.resourceURL?.appendingPathComponent("DDI", isDirectory: true) else { return }
+        let manager = FileManager.default
+        for target in [paths.imagePath, paths.trustcachePath, paths.manifestPath, paths.cryptexInfoPath, paths.rootHashPath]
+        where !target.isEmpty && !manager.fileExists(atPath: target) {
+            let source = bundled.appendingPathComponent((target as NSString).lastPathComponent)
+            guard manager.fileExists(atPath: source.path) else { continue }
+            do {
+                try manager.createDirectory(atPath: (target as NSString).deletingLastPathComponent,
+                                            withIntermediateDirectories: true)
+                try manager.copyItem(atPath: source.path, toPath: target)
+                NSLog("[HengeJIT] Developer Disk Image: copied bundled %@", source.lastPathComponent)
+            } catch {
+                NSLog("[HengeJIT] Developer Disk Image: could not copy bundled %@: %@",
+                      source.lastPathComponent, error.localizedDescription)
+            }
+        }
+    }
+
     private static func findRSDPort(pairingFile: URL, base: StikJIT.Configuration) -> UInt16? {
         func works(_ port: UInt16) -> Bool {
             var probe = base
