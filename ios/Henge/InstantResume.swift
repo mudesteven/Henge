@@ -97,7 +97,10 @@ enum InstantResume {
     /// any, is out of date the moment the Mac runs on.
     static func cameBack(_ mac: VirtualMac) {
         queue.async {
-            guard henge_vm_state() == 4 else { return }
+            guard henge_vm_state() == 4 else {
+                HengeLog.log("resume", "back: nothing to run on (state \(henge_vm_state()))")
+                return
+            }
             discard(for: mac)
             HengeLog.log("resume", henge_vm_continue() == 0 ? "back: the Mac runs on" : "back: the Mac could not run on")
         }
