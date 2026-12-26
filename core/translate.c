@@ -399,6 +399,12 @@ static int use_xjump(void) {
     return v;
 }
 
+static int far_stub(void) {
+    static int v = -1;
+    if (v < 0) v = !getenv("HV_FAR_STUB") || atoi(getenv("HV_FAR_STUB")) != 0;
+    return v;
+}
+
 static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     int check = !(plain && (target > e->cur_pc || plain == 2) && !check_exits_always());
     int p0 = e->in_cold;
@@ -476,11 +482,24 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         e->site[e->nsite++].stub_cold = (uint8_t)(e->in_cold && !e->flat);
         e->site_direct = !check && !xa;
     }
-    if (check) link_here(e, to_exit, p0);
+    /* Chained beyond the B's reach (128 MB; the code cache may be 1 GB), the B stays on the stub, and the stub
+       follows the slot itself: a BR of its own, which the CPU predicts, where hv_chain_thunk's RET went somewhere
+       other than its BLR's return address every time. An empty slot (not chained, or unchained meanwhile) goes on
+       to the thunk. HV_FAR_STUB=0: always through the thunk. */
+    uint32_t lit_at = ~0u;
+    if (far_stub()) {
+        lit_at = e->n;
+        put(e, 0x58000000u | 15);                                    /* ldr x15, <the slot's address, below> */
+        put(e, LDR_X(15, 15, 0));
+        put(e, CBZ_X(15) | 2u << 5);                                 /* cbz x15, the thunk */
+        put(e, BR_X(15));
+    }
+    if (check) link_here(e, to_exit, p0);                            /* asked to leave: the thunk, which sees it */
     put(e, STR_X(30, 28, HV_CPU_X(30)));
     put(e, LDR_X(15, 28, HV_CPU_CHAIN_THUNK));
     if ((e->n & 1) == 0) put(e, 0xd503201f);                         /* nop: the data starts 8-byte aligned */
     put(e, BLR_X(15));
+    if (lit_at != ~0u) patch_branch(&e->w[lit_at], (int64_t)e->n - lit_at);
     put(e, (uint32_t)(uintptr_t)slot);
     put(e, (uint32_t)((uintptr_t)slot >> 32));
     put(e, (uint32_t)target);
