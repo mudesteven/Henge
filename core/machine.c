@@ -79,6 +79,7 @@ static int init_rest(HvMachine *m) {
     }
     m->locks_initialized = 1;
     /* The TLB layout (cpu.h): HV_TLBT from the environment here too, so the Mac tool and the tests can pick it. */
+    m->stats_deep = getenv("HV_STATS_DEEP") ? atoi(getenv("HV_STATS_DEEP")) : 1;
     hv_knob[HV_K_TLBT] = getenv("HV_TLBT") ? atoi(getenv("HV_TLBT")) : 1; /* table-major unless asked: 9-20% faster in 5 of 6 paired rounds of the mix */
     hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
     /* HV_MOVIMM=1: constants built in registers instead of loaded from the pool (translate.c put_lit). Off: no
@@ -610,6 +611,12 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
     if (d->write) d->write(d->opaque, pa - d->pa, v, len);
     if (!d->self_locked) hv_dev_unlock(m);
     return 0;
+}
+
+uint64_t hv_machine_blocks(const HvMachine *m) {
+    uint64_t n = 0;
+    for (int i = 0; i < HV_MAX_CPUS; i++) n += __atomic_load_n(&m->percpu[i].blocks, __ATOMIC_RELAXED);
+    return n;
 }
 
 void hv_cpu_reset(HvCpu *cpu, HvMachine *m) {

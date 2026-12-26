@@ -21,6 +21,10 @@ enum EngineTuning {
         "HV_GROUPS": "1",
         "HV_PVG_VBLANK": "1",
         "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
+        // The stats line stays, without the diagnostics that cost the guest time: a second page walk per slow access
+        // that missed the TLB and per lookup miss, and a walk of every translated block at each line (~1.7M on a
+        // device, on CPU 0, every 10 s). HV_STATS_DEEP=1 in henge-env.txt brings them back for a bug report.
+        "HV_STATS_DEEP": "0",
     ]
 
     static func apply() {

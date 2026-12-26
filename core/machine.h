@@ -121,10 +121,8 @@ typedef struct HvStats {
     uint64_t reset_why[8];    /* cache drops: full flush, TLBI by ASID, TLBI user VA, TLBI kernel VA, code change, user VA in every ASID (whole user half), keyed filter full, big user range */
     uint64_t why[6];          /* dispatcher entries by cause: chain fill, kick, exception/sysreg, interrupt, cached target, cache miss */
     uint64_t miss_kind[7];    /* cache misses by the branch that missed: RET, BR/BLR, B/BL, conditional, MSR, other, unknown */
-    uint64_t recent[16];      /* debugging: the last blocks the dispatcher entered (pc | el) */
     struct { uint64_t from, to, spsr; uint32_t kind, el; } elchg[16]; /* debugging: last exception entries (kind = type) and ERETs (kind 9) */
     uint32_t nelchg;
-    uint64_t nrecent;
     uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
     uint64_t helper[12];      /* by HV_OP_* */
@@ -212,6 +210,13 @@ typedef struct HvPerCpu {
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
+    /* Written by this CPU at every dispatcher entry, so on cache lines of their own: when every CPU bumped one
+       shared counter (HvStats.blocks, .recent), each entry pulled that line across cores. hv_machine_blocks sums them. */
+    uint8_t own_pad0[128];
+    uint64_t blocks;             /* dispatcher entries (survives hv_cpu_reset, unlike HvCpu.icount) */
+    uint64_t recent[16];         /* the last blocks' pc | el, for crash reports */
+    uint32_t nrecent;
+    uint8_t own_pad1[128];
 } HvPerCpu;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
@@ -296,6 +301,9 @@ typedef struct HvMachine {
     pthread_cond_t big_cv;
     uint64_t big_next, big_serving;
     int stats_interval;  /* seconds between --stats lines, 0 = off */
+    /* --stats diagnostics that cost real work as the guest runs (an extra page walk per slow access that missed the
+       TLB and per lookup miss, a walk of the whole block hash at every stats line): 1 unless HV_STATS_DEEP=0. */
+    int stats_deep;
     /* --profile: host PCs of the CPU thread sampled every millisecond, drained by the stats line. */
     uint64_t *prof;
     uint32_t prof_head, prof_tail;
@@ -323,6 +331,7 @@ int hv_machine_init(HvMachine *m, size_t jit_bytes);
 int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
 void hv_machine_free(HvMachine *m);
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly);
+uint64_t hv_machine_blocks(const HvMachine *m); /* dispatcher entries so far, every CPU */
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         uint64_t (*read)(void *, uint64_t, unsigned),
                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name);
