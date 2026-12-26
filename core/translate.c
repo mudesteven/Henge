@@ -88,7 +88,7 @@ typedef struct {
    a plain copy of the cluster, at the same instruction, and stays there to its end. So a check is never relied on across
    a helper, a TLB refill, a barrier or an exit, and a fault is always taken by a plain access, with its own PC and
    address. Another CPU's TLBI looks at gaddend (hv_tlb_held). */
-#define REGION_SPAN 1024 /* bytes one group may cover: a range across a page end always runs the copy */
+#define REGION_SPAN 256 /* bytes one group may cover: a range across a page end always runs the copy */
 
 typedef struct {
     uint32_t hot[MAX_WORDS], cold[MAX_WORDS];
