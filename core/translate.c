@@ -2265,12 +2265,17 @@ uint32_t hv_chain_insn(const uint32_t *site, const uint32_t *code) {
     return B_OP | (uint32_t)(off & 0x3ffffff);
 }
 
-/* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
+/* A B, B.cond, CBZ, CBNZ, TBZ or TBNZ now going off words away, if it reaches. 1 if it does. */
 int hv_branch_retarget(uint32_t *w, int64_t off) {
     uint32_t op = *w;
     if ((op & 0x7c000000) == B_OP) {
         if (off < -(1 << 25) || off >= (1 << 25)) return 0;
         *w = (op & 0xfc000000) | (off & 0x3ffffff);
+        return 1;
+    }
+    if ((op & 0x7e000000) == 0x36000000) { /* TBZ, TBNZ (HV_K2 has them branch to the exit itself): above imm14 is the bit tested */
+        if (off < -(1 << 13) || off >= (1 << 13)) return 0;
+        *w = (op & ~(0x3fffu << 5)) | (uint32_t)(off & 0x3fff) << 5;
         return 1;
     }
     if (off < -(1 << 18) || off >= (1 << 18)) return 0;
