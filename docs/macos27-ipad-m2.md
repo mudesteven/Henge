@@ -58,8 +58,29 @@ are comparable. On those, the three builds use the same CPU within noise.
 - **Ring branch:** traps on MRS from about 110K/s to 34–51K/s, and on MSR by about 30%, through
   the inlined system registers.
 - **Bottom line:** all three builds and both default sets boot macOS 27 and run Setup Assistant with
-  no restarts or panics and a clean display. A real desktop workload (Safari, apps), the iOS shell
-  (memory caps, background keep-alive) and the M2's thermals remain to be checked on the iPad.
+  no restarts or panics and a clean display.
+
+### To a desktop, and Safari (`macos27-perf`, 4 vCPUs, 4 GB)
+
+A script (`HV_INPUT_FILE`) clicked through all of Setup Assistant, made a local account, and used the
+desktop. The script's clicks needed the pointer fix in this branch: on the Mac, before it, clicks
+landed wherever the pointer already was.
+
+- Setup Assistant to the desktop: about 25 minutes, most of it the script waiting on screenshots.
+  Account creation and the first login are the slow parts, at a few minutes each.
+- Desktop widgets loaded, including Weather, so networking works.
+- Safari opened in under 45 s from the Dock click. Wikipedia's front page, a search and the full
+  Stonehenge article, images and map included, each loaded in under 40 s.
+- About 3 of the 4 vCPUs were busy on average (84 CPU-minutes in 28 minutes). The process used
+  5.8 GB resident for the 4 GB guest.
+- Apple menu > Shut Down ended in `guest requested shutdown`. On the way, the kernel raised the
+  same undefined-instruction trap (`e7ffdeff`) 100 times. The next boot went to the login screen and
+  logged in to a clean desktop, with no "restarted because of a problem" report.
+- The set-up disk is kept as `~/HengeTest/mac27-desktop` (user `henge`, password `henge`), so later
+  comparisons can start from the desktop.
+
+The iOS shell (memory caps, background keep-alive, Instant Resume) and the M2's thermals remain to
+be checked on the iPad.
 
 ## Building
 

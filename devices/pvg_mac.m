@@ -434,6 +434,15 @@ static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     [iosfc mmioWriteAtOffset:off value:v];
 }
 
+int hv_pvg_cursor(int *x, int *y) {
+    id<PGDisplay> d = pgdisp;
+    if (!d) return -1;
+    PGDisplayCoord_t at = d.cursorPosition;
+    if (at.x == 0xffff) return -1;
+    *x = at.x, *y = at.y;
+    return 0;
+}
+
 void hv_pvg_poll(void) {
     /* Interrupts arrive on the framework's threads; QEMU pulses the line. */
     if (atomic_exchange(&pending_gfx, 0)) hv_gicv3_pend(board->gic, 32 + 0x11);
