@@ -370,6 +370,11 @@ void hv_cpu_wake(HvCpu *cpu) {
     __asm__ volatile("sev" ::: "memory");
     if (cpu->m->stats_interval) cpu->m->stats.kick_src[1]++;
     HvPerCpu *p = cpu->pc_state;
+    if (cpu->m->stats_interval) {
+        int waiting = !__atomic_load_n(&p->active, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&p->hot.wake_from[cpu == hv_self ? 0 : waiting ? 2 : 1], 1, __ATOMIC_RELAXED);
+        if (waiting) __atomic_store_n(&p->wake_at, mach_absolute_time(), __ATOMIC_RELAXED);
+    }
     pthread_mutex_lock(&p->wake_mu);
     p->wake_pending = 1;
     pthread_cond_signal(&p->wake_cv);

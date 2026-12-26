@@ -131,6 +131,15 @@ typedef struct HvStats {
     uint64_t helper[12];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
+    /* How each WFI ended: an interrupt was up already, a wakeup left over from while it ran (no interrupt), while
+       watching (HV_WFI_SPIN), woken with an interrupt, woken without one, its timer was due, the 10 ms cap. */
+    uint64_t wfi_end[7];
+    uint64_t wfi_len[8];      /* waits something else ended, by length: under 5 us, 10, 20, 50, 100, 300, 1000, longer */
+    uint64_t wake_lat[6];     /* from hv_cpu_wake to a waiting CPU going on: under 2 us, 5, 10, 20, 50, longer */
+    uint64_t wake_lat_ticks;
+    uint64_t timer_late_ticks; /* how long after its timer was due a waiting CPU went on (wfi_end[5] of them) */
+    uint64_t wake_from[3];    /* hv_cpu_wake: by the CPU itself, of a running CPU, of a waiting one (counted by the caller's CPU, or the target's) */
+    uint64_t irq_ack[5];      /* interrupts the guest took: IPIs, virtual timer, physical timer, other PPIs, devices */
 } HvStats;
 
 #define HV_MAX_CPUS 8
@@ -160,8 +169,9 @@ typedef struct HvTlbStash {
 /* The counters CPUs bump at every dispatcher entry, helper call, exception, light refill and branch-cache fill, kept
    per CPU in HvPerCpu.hot (one shared HvStats line pulled across cores at each of those): hv_stats_collect adds them
    into HvMachine.stats, under the same names, for the --stats line and the tests. */
-#define HV_HOT_ARRAYS(X) X(why, 6) X(helper, 12) X(fr_fail, 5) X(fill_kind, 4) X(light_kind, 4) X(light_region, 2) X(light_fail, 4) X(slow_why, 6) X(tlb_miss_kind, 4)
-#define HV_HOT_SCALARS(X) X(fast_resumes) X(ijc_fills) X(ijc_light) X(light_walks) X(refills) X(exceptions) X(interrupts) X(fetch_walks) X(wfi) X(wfi_ticks)
+#define HV_HOT_ARRAYS(X) X(why, 6) X(helper, 12) X(fr_fail, 5) X(fill_kind, 4) X(light_kind, 4) X(light_region, 2) X(light_fail, 4) X(slow_why, 6) X(tlb_miss_kind, 4) \
+    X(wfi_end, 7) X(wfi_len, 8) X(wake_lat, 6) X(wake_from, 3) X(irq_ack, 5)
+#define HV_HOT_SCALARS(X) X(fast_resumes) X(ijc_fills) X(ijc_light) X(light_walks) X(refills) X(exceptions) X(interrupts) X(fetch_walks) X(wfi) X(wfi_ticks) X(wake_lat_ticks) X(timer_late_ticks)
 typedef struct HvHotStats {
 #define HV_HOT_A(f, n) uint64_t f[n];
 #define HV_HOT_S(f) uint64_t f;
@@ -212,6 +222,7 @@ typedef struct HvPerCpu {
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
     int wake_pending;
+    uint64_t wake_at;            /* for --stats: when hv_cpu_wake last found it waiting */
     /* Work other CPUs ask of this one (only the owner may touch its TLB and
        branch cache while it runs). Posting bumps req_seq; the owner does the
        work at its next dispatcher entry and publishes ack_seq. */

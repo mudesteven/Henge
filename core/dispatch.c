@@ -684,6 +684,25 @@ void hv_debug_el0_in_kernel(HvCpu *cpu, const char *what) {
     }
 }
 
+/* --stats: how a WFI ended (HvStats.wfi_end), how long it waited and how soon after its wakeup or timer it went on. */
+static void count_wait(HvCpu *cpu, int end, uint64_t t0, uint64_t due) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!cpu->m->stats_interval) return;
+    static const uint16_t len_us[7] = {5, 10, 20, 50, 100, 300, 1000}, lat_us[5] = {2, 5, 10, 20, 50};
+    uint64_t now = mach_absolute_time();
+    p->hot.wfi_end[end]++;
+    if (end == 5) p->hot.timer_late_ticks += now > due ? now - due : 0;
+    if (end < 2 || end > 4) return;
+    int k = 0;
+    while (k < 7 && now - t0 >= len_us[k] * 24ull) k++;
+    p->hot.wfi_len[k]++;
+    uint64_t at = __atomic_load_n(&p->wake_at, __ATOMIC_RELAXED), lat = now > at ? now - at : 0;
+    if (at < t0) return; /* woken before it was seen waiting */
+    for (k = 0; k < 5 && lat >= lat_us[k] * 24ull;) k++;
+    p->hot.wake_lat[k]++;
+    p->hot.wake_lat_ticks += lat;
+}
+
 /* WFI: sleep until an interrupt is pending (masked or not) or the next timer
    event, at most 10 ms. WFI may complete early, so the guest just runs again
    if nothing happened. */
@@ -691,7 +710,10 @@ static int wait_for_interrupt(HvCpu *cpu) {
     HvMachine *m = cpu->m;
     uint64_t deadline = m->tick ? m->tick(m, cpu) : 0;
     HvPerCpu *p = cpu->pc_state;
-    if (p->irq_line || p->fiq_line) return 0;
+    if (p->irq_line || p->fiq_line) {
+        count_wait(cpu, 0, 0, 0);
+        return 0;
+    }
     if (!m->tick) return -1; /* nothing could ever wake us */
     uint64_t now = mach_absolute_time();
     uint64_t wait_ticks = deadline && deadline > now ? deadline - now : 240000; /* the counter runs at 24 MHz */
@@ -722,13 +744,21 @@ static int wait_for_interrupt(HvCpu *cpu) {
         }
         __asm__ volatile("clrex" ::: "memory");
     }
+    int end;
     pthread_mutex_lock(&p->wake_mu);
     if (!p->wake_pending) {
+        end = 3;
         struct timespec ts = {(time_t)(wait_ticks / 24000000), (long)(wait_ticks % 24000000) * 1000 / 24};
         pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
+        if (!p->wake_pending) end = wait_ticks == 240000 ? 6 : 5;
+    } else {
+        end = spin_us && mach_absolute_time() - t0 > 24 ? 2 : 1;
     }
     p->wake_pending = 0;
     pthread_mutex_unlock(&p->wake_mu);
+    if (end == 1 && (p->irq_line || p->fiq_line)) end = 2; /* it came just as the CPU lay down */
+    if (end == 3 && !p->irq_line && !p->fiq_line) end = 4;
+    count_wait(cpu, end, t0, now + wait_ticks);
     unpark(cpu);
     hv_big_lock(m);
     cpu->pc_state->hot.wfi++;
@@ -950,6 +980,19 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(chained_early), RATE(fast_resumes));
         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
+        {
+            double lat = RATE(wake_lat[0]) + RATE(wake_lat[1]) + RATE(wake_lat[2]) + RATE(wake_lat[3]) + RATE(wake_lat[4]) + RATE(wake_lat[5]) + 1e-9;
+            fprintf(stderr, "  waits/s ended by: interrupt already up %.0f, stale wakeup %.0f, while watching %.0f, wakeup %.0f, wakeup without interrupt %.0f, "
+                            "timer %.0f (%.0f us late), 10 ms cap %.0f\n", RATE(wfi_end[0]), RATE(wfi_end[1]), RATE(wfi_end[2]), RATE(wfi_end[3]),
+                    RATE(wfi_end[4]), RATE(wfi_end[5]), RATE(timer_late_ticks) / 24 / (RATE(wfi_end[5]) + 1e-9), RATE(wfi_end[6]));
+            fprintf(stderr, "  woken waits/s by length: <5us %.0f, <10 %.0f, <20 %.0f, <50 %.0f, <100 %.0f, <300 %.0f, <1000 %.0f, longer %.0f\n",
+                    RATE(wfi_len[0]), RATE(wfi_len[1]), RATE(wfi_len[2]), RATE(wfi_len[3]), RATE(wfi_len[4]), RATE(wfi_len[5]), RATE(wfi_len[6]), RATE(wfi_len[7]));
+            fprintf(stderr, "  wakeup to running: mean %.1f us; %%: <2us %.0f, <5 %.0f, <10 %.0f, <20 %.0f, <50 %.0f, longer %.0f; wakeups/s of itself %.0f, of a running CPU %.0f, of a waiting one %.0f\n",
+                    RATE(wake_lat_ticks) / 24 / lat, 100 * RATE(wake_lat[0]) / lat, 100 * RATE(wake_lat[1]) / lat, 100 * RATE(wake_lat[2]) / lat,
+                    100 * RATE(wake_lat[3]) / lat, 100 * RATE(wake_lat[4]) / lat, 100 * RATE(wake_lat[5]) / lat, RATE(wake_from[0]), RATE(wake_from[1]), RATE(wake_from[2]));
+            fprintf(stderr, "  interrupts taken/s: IPI %.0f, virtual timer %.0f, physical timer %.0f, other PPI %.0f, devices %.0f\n", RATE(irq_ack[0]), RATE(irq_ack[1]),
+                    RATE(irq_ack[2]), RATE(irq_ack[3]), RATE(irq_ack[4]));
+        }
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
                 RATE(ijc_light) / 1e3, RATE(xchained));
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),

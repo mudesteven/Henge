@@ -125,6 +125,7 @@ static uint64_t acknowledge(HvGic *g, int c, int grp) {
     if (i == SPURIOUS || F(g, c, group, i) != grp) return SPURIOUS;
     F(g, c, active, i) = 1;
     F(g, c, latch, i) = 0;
+    if (g->m->stats_interval) g->m->percpu[c].hot.irq_ack[i < 16 ? 0 : i == 27 ? 1 : i == 30 ? 2 : i < 32 ? 3 : 4]++;
     HvGicCpu *k = &g->cpu[c];
     if (k->depth < 32) k->stack[k->depth++] = (HvGicActive){(uint16_t)i, F(g, c, priority, i), (uint8_t)grp};
     update_intid(g, c, i);
