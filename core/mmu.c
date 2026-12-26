@@ -593,14 +593,15 @@ static int maps_writable(const HvTlbHalf *w, const uint8_t *host_page) {
 }
 
 /* RAM page pg just became code: drop write permission from cpu's entries for it. */
-void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
+/* Returns 0 if the CPU has had no write entry for the page since the last time. */
+int hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
     uint64_t *hint = &ram->whint[(size_t)cpu->index * ram->npages + pg];
     uint64_t h = __atomic_exchange_n(hint, 0, __ATOMIC_SEQ_CST);
     const uint8_t *host_page = ram->host + (pg << HV_TLB_PAGE_BITS);
     if (cpu->m) if (cpu->m->stats_interval) cpu->m->stats.protect_kind[h & HV_WHINT_MANY ? 2 : h ? 1 : 0]++;
     if (h & HV_WHINT_MANY) {
         hv_tlb_protect_code(cpu, host_page);
-        return;
+        return 1;
     }
     for (int k = 0; k < 3; k++) {
         uint64_t c = h >> (16 * k) & 0xffff;
@@ -608,6 +609,7 @@ void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
         HvTlbHalf *w = &cpu->tlb_w[c - 1];
         if (maps_writable(w, host_page)) w->tag = HV_TLB_INVALID;
     }
+    return h != 0;
 }
 
 void hv_tlb_protect_code(HvCpu *cpu, const uint8_t *host_page) {
@@ -988,7 +990,7 @@ static int walks_elsewhere(HvCpu *target, uint32_t s1, uint32_t s2, uint64_t va,
    block first. By the host pages it checked last (gaddend, never cleared: a page it is done with only costs the wait).
    After the tags were dropped and a full fence: one that has yet to load a tag finds it gone. One between the tag and
    the store to gaddend is missed, as a plain access between its check and its load or store always was. */
-int hv_tlb_holds(const HvCpu *target, const uint8_t *host_page) {
+static int hv_tlb_holds(const HvCpu *target, const uint8_t *host_page) {
     for (int s = 0; s < 4; s++)
         if (((__atomic_load_n(&target->gaddend[s], __ATOMIC_RELAXED) ^ (uint64_t)(uintptr_t)host_page) & 0x00ffffffffffc000ull) == 0) return 1;
     return 0;

@@ -605,7 +605,8 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     /* Blocks remember the generation they were made under; a stale one is
        retranslated the next time it is looked up. The block running now may
        finish with the old code, as it would with a real instruction pipeline. */
-    r->code_pages[pg] = 0;
+    uint8_t settled = 2; /* one being settled stays marked: nothing is made from it yet */
+    __atomic_compare_exchange_n(&r->code_pages[pg], &settled, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&r->page_gen[pg], 1, __ATOMIC_SEQ_CST);
     m->stats.flush_smc++;
     if (hv_smc_counts && pg < hv_smc_pages) {
@@ -674,6 +675,7 @@ void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
     HvRam *r = hv_ram_lookup(m, pa);
     if (!r || !len || pa + len - r->pa > r->size) return;
     uint64_t first = (pa - r->pa) >> HV_TLB_PAGE_BITS, last = (pa + len - 1 - r->pa) >> HV_TLB_PAGE_BITS;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* the data, then the look at code_pages: as in hv_phys_write */
     for (uint64_t pg = first; pg <= last; pg++)
         if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS));
 }
@@ -692,11 +694,44 @@ void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len) {
     return r->host + (pa - r->pa);
 }
 
+/* Guest RAM to or from a buffer. What a guest load or store moves goes in one access of its size, as other CPUs must never
+   see half of one (memcpy may go byte by byte); 16 bytes (a pair or a vector) in one of 16, whole when aligned. */
+static void ram_read(void *buf, const uint8_t *p, unsigned len) {
+    uint64_t v = 0;
+    switch (len) {
+    case 1: __asm__ volatile("ldrb %w0, [%1]" : "=r"(v) : "r"(p) : "memory"); break;
+    case 2: __asm__ volatile("ldrh %w0, [%1]" : "=r"(v) : "r"(p) : "memory"); break;
+    case 4: __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(p) : "memory"); break;
+    case 8: __asm__ volatile("ldr %0, [%1]" : "=r"(v) : "r"(p) : "memory"); break;
+    case 16: {
+        uint64_t hi;
+        __asm__ volatile("ldp %0, %1, [%2]" : "=&r"(v), "=r"(hi) : "r"(p) : "memory"); /* no SIMD here: the guest's may be live */
+        memcpy(buf, &v, 8), memcpy((uint8_t *)buf + 8, &hi, 8);
+        return;
+    }
+    default: memcpy(buf, p, len); return;
+    }
+    memcpy(buf, &v, len);
+}
+
+static void ram_write(uint8_t *p, const void *buf, unsigned len) {
+    uint64_t v[2] = {0, 0};
+    if (len <= 16) memcpy(v, buf, len);
+    switch (len) {
+    case 1: __asm__ volatile("strb %w0, [%1]" : : "r"(v[0]), "r"(p) : "memory"); break;
+    case 2: __asm__ volatile("strh %w0, [%1]" : : "r"(v[0]), "r"(p) : "memory"); break;
+    case 4: __asm__ volatile("str %w0, [%1]" : : "r"(v[0]), "r"(p) : "memory"); break;
+    case 8: __asm__ volatile("str %0, [%1]" : : "r"(v[0]), "r"(p) : "memory"); break;
+    case 16: __asm__ volatile("stp %0, %1, [%2]" : : "r"(v[0]), "r"(v[1]), "r"(p) : "memory"); break;
+    default: memcpy(p, buf, len);
+    }
+}
+
 /* MMIO is accessed in naturally sized pieces of at most 8 bytes. */
 int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
     void *p = hv_phys_ptr(m, pa, len);
     if (p) {
-        memcpy(buf, p, len);
+        ram_read(buf, p, len);
         return 0;
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
@@ -726,7 +761,11 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
                     (unsigned long long)m->watch_pa, (unsigned long long)v, len, (unsigned long long)pa,
                     (unsigned long long)m->access_pc);
         }
-        memcpy(r->host + off, buf, len);
+        ram_write(r->host + off, buf, len);
+        /* It may have become code since: then what was made from it may miss this write (the mark goes up before the code is read). */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (uint64_t pg = first; pg <= last; pg++)
+            if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_RELAXED)) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS));
         return 0;
     }
     HvMmio *d = hv_mmio_lookup(m, pa);

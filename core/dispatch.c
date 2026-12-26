@@ -423,19 +423,33 @@ static HvBlock *alloc_block_in_seg(HvMachine *m, uint32_t seg) {
     return &m->blocks[(size_t)c * m->block_chunk + m->chunk_len[c]++];
 }
 
-/* HV_REGIONS: a CPU in a cluster that checked this page before it was protected may still write to it, unnoticed. Have it
-   leave its block before the page's code is read: the dispatcher clears exit_req. One that does not within 20 us is not
-   running translated code (clusters hold no helpers), or its thread is off its core. */
-static void wait_writers(HvCpu *cpu, const uint8_t *host_page) {
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    for (int i = 0; i < cpu->m->ncpus; i++) {
-        HvCpu *c = cpu->m->cpus[i];
-        if (!c || c == cpu || !hv_tlb_holds(c, host_page)) continue;
-        hv_cpu_kick(c);
-        uint64_t t0 = mach_absolute_time();
-        while (__atomic_load_n(&c->exit_req, __ATOMIC_ACQUIRE) && mach_absolute_time() - t0 < 480) __asm__ volatile("yield");
+/* Make a page's writes noticed before any of its code is read: 0 in code_pages -> 1 -> 2 (settled). The mark first (no CPU
+   gets a write entry from then on: write_guard), then the write entries there are. A CPU that had one may be past its
+   check and yet to write, for as long as its thread is off its core, or to the end of a cluster (HV_REGIONS); so each of
+   those must say it has left its block (or be parked) before the page is settled, as for a TLBI. Only then is the code
+   read, so a write not in it comes later and takes the slow path. From the dispatcher only: it waits, and does this
+   CPU's own requests meanwhile, so what was looked up before may be out of date. */
+static void settle_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
+    HvMachine *m = cpu->m;
+    uint8_t none = 0;
+    if (!__atomic_compare_exchange_n(&ram->code_pages[pg], &none, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        if (none == 1) sched_yield(); /* another CPU is at it */
+        return;
     }
+    m->stats.code_protects++;
+    uint64_t seq[HV_MAX_CPUS] = {0};
+    int n = m->ncpus;
+    for (int i = 0; i < n; i++) {
+        HvCpu *c = m->cpus[i];
+        /* (With the big lock the others are between blocks.) */
+        if (c && hv_tlb_protect_code_page(c, ram, pg) && c != cpu && !m->big_lock_on) seq[i] = hv_cpu_post(c, 0);
+    }
+    for (int i = 0; i < n; i++)
+        if (seq[i]) hv_cpu_sync(cpu, m->cpus[i], seq[i]);
+    __atomic_store_n(&ram->code_pages[pg], 2, __ATOMIC_SEQ_CST);
 }
+
+#define LOOKUP_AGAIN ((HvBlock *)1)
 
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
@@ -457,17 +471,9 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     }
 
     if (m->flush_pending) goto flush_unlocked;
-    /* Writes to this page must take the slow path from now on so we notice them:
-       before its code is read (so a write after that, or the IC IVAU after it,
-       invalidates what we make), and without the lock (it may scan every CPU's
-       TLB; two CPUs doing it at once is harmless). */
-    if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
-        __atomic_store_n(&ram->code_pages[pg], 1, __ATOMIC_SEQ_CST); /* before the TLBs: see the end of tlb_fill */
-        m->stats.code_protects++;
-        for (int i = 0; i < m->ncpus; i++) /* in every CPU's TLB, or a write from another CPU goes unnoticed */
-            if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
-        if (m->regions > 0) wait_writers(cpu, ram->host + (pg << HV_TLB_PAGE_BITS));
-        gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_ACQUIRE) != 2) {
+        settle_code_page(cpu, ram, pg);
+        return LOOKUP_AGAIN;
     }
     /* Translate without the lock, into this thread's buffer... */
     HvBlock nb = {.va = key, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
@@ -1365,7 +1371,9 @@ static int run_loop(HvCpu *cpu, int one) {
             continue;
         }
         /* Someone asked the CPU to leave (the 1 ms kicker, a device, an invalidation): service devices now. */
-        int kicked = __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_RELAXED) != 0;
+        int kicked = __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_ACQ_REL) != 0;
+        /* A request posted since they were looked at above has just lost its kick: do it now, not whenever the next one comes. */
+        if (kicked) hv_cpu_process_requests(cpu);
         if (kicked && m->big_lock_on) {
             /* Give another CPU its turn. Whatever it does in between may touch
                what this CPU's exclusive monitor watches, so the monitor clears. */
@@ -1431,6 +1439,7 @@ static int run_loop(HvCpu *cpu, int one) {
         /* A flush or eviction while translating may have freed the slot the last exit came
            through, and new blocks may have it now: chaining it would rewrite one of theirs. */
         if (m->stats.block_flushes + m->stats.evictions != flushes) pending_chain = NULL;
+        if (b == LOOKUP_AGAIN) continue; /* the chain may stay: following it checks the page again */
         if (!b) {
             /* Everything is about to be dropped, or just was (another CPU may have
                done the flush this lookup asked for): try again after. */
