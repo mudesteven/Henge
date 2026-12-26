@@ -16,6 +16,20 @@ void hv_flush_blocks(HvMachine *m);
    them; the rest stay. A full flush when there is no ring or it cannot make room. Every CPU stopped. */
 void hv_evict_blocks(HvMachine *m);
 
+/* The block to go on in after an exception or return (light.c), or NULL: to the dispatcher. */
+void *hv_fast_resume(HvCpu *cpu);
+extern uint64_t hv_reg_hist[65536]; /* --stats: see dispatch.c */
+
+/* The HV_BLOCK_* state a block that runs now must have been translated for. */
+static inline uint32_t hv_block_flags(const HvCpu *cpu) {
+    uint32_t flags = cpu->el ? HV_BLOCK_EL1 : 0;
+    if (cpu->el && cpu->spsel) flags |= HV_BLOCK_SPX;
+    if (cpu->el && (cpu->pstate_extra & HV_PSTATE_PAN)) flags |= HV_BLOCK_PAN;
+    uint32_t fpen = (cpu->cpacr_el1 >> 20) & 3;
+    if (fpen == 0 || fpen == 2 || (fpen == 1 && cpu->el == 0)) flags |= HV_BLOCK_FPOFF;
+    return flags;
+}
+
 void hv_enter(HvCpu *cpu, void *block);
 /* While hv_run runs, the host FPCR/FPSR hold the guest's; these move them in and out. */
 void hv_fp_enter(HvCpu *cpu);

@@ -206,8 +206,7 @@ _hv_helper_entry:
     ldr x0, [x28]
     ret x15
 1:  ldr x15, [x28, #CPU_HELPER_RET]
-    ldr x0, [x28]
-    isb                           // the next block may be one another CPU just wrote (see hv_enter)
+    ldr x0, [x28]                 // (hv_fast_resume did the ISB the next block may need)
     ret x15
 
 // Shared tails of translated code, so each call site is a few words (the
@@ -222,6 +221,7 @@ _hv_helper_thunk:
     // A memory access whose op word names refill flags (bits 18..8): try the
     // light TLB refill (hv_tlb_refill) with x7 = the address before the helper.
     ldr w15, [x6, #12]
+    tbnz w15, #7, Llight
     ubfx w15, w15, #8, #11
     cbz w15, 3f
     str x30, [x28, #CPU_REFILL_RET]
@@ -269,6 +269,42 @@ _hv_helper_thunk:
 3:  stp x0, x1, [x28]
     mov x0, x6
     b _hv_helper_entry
+
+Llight:
+    // An op marked HV_OP_LIGHT: hv_light (light.c) with the guest's SIMD registers left where they are, and all its
+    // general registers in the HvCpu. It answers 0: done, on with the block; 1: not done, the full helper; 2: leave;
+    // else where to go on, in another block.
+    str x30, [x28, #CPU_REFILL_RET]
+    str x6, [x28, #0x130]         // spill[3], as above
+    stp x0, x1, [x28, #0]
+    SAVE_X2_X29
+    mrs x15, nzcv
+    str x15, [x28, #CPU_NZCV]
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    mov x0, x28
+    mov x1, x6
+    bl _hv_light
+    mov x7, x0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    LOAD_X1_X30
+    ldr x0, [x28]
+    cbz x7, 1f
+    tbnz x7, #0, 2f               // code is 4-byte aligned: bits 0 and 1 are only ever the answers' own
+    tbnz x7, #1, 3f
+    br x7
+1:  ldr x15, [x28, #CPU_REFILL_RET]
+    ret x15
+2:  ldr x30, [x28, #CPU_REFILL_RET]
+    ldr x0, [x28, #0x130]
+    b _hv_helper_entry
+3:  ldr x15, [x28, #CPU_EXIT]     // x0, x1 and pc are in the HvCpu
+    br x15
 
 // hv_chain_thunk: a chainable exit's slow side. The site did `str x30, [x28, #x30]`
 // and `blr`; x30 points at {slot address, target VA}. Follows the slot when

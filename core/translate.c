@@ -1773,6 +1773,12 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
     return 0;
 }
 
+/* HV_OP_LIGHT for the virtual timer's registers (CNTV_TVAL, CNTV_CTL, CNTV_CVAL) at EL1. */
+static uint32_t light_timer(const Emit *e, uint32_t insn) {
+    uint32_t reg = (insn >> 5) & 0xffff;
+    return (hv_knob[HV_K_FASTEXC] & HV_FASTEXC_TIMER) && (e->flags & HV_BLOCK_EL1) && reg >= SR(3, 3, 14, 3, 0) && reg <= SR(3, 3, 14, 3, 2) ? HV_OP_LIGHT : 0;
+}
+
 static int is_fp_insn(uint32_t insn) {
     uint32_t op0 = (insn >> 25) & 0xf;
     if ((op0 & 0x7) == 0x7) return 1;                        /* SIMD and FP data processing */
@@ -1818,14 +1824,14 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     case HV_INSN_SYSREG:
         if (translate_sysreg_inline(e, insn, pc)) return 0;
         if (((insn >> 21) & 1) && ((insn >> 19) & 3)) { /* MRS */
-            put_helper(e, pc, insn, HV_OP_MRS);
+            put_helper(e, pc, insn, HV_OP_MRS | light_timer(e, insn));
             return 0;
         }
         {
             int r = translate_msr_inline(e, insn, pc);
             if (r) return r - 1; /* 1: carries on, 2: the block ended */
         }
-        put_helper(e, pc, insn, HV_OP_MSR); /* state blocks depend on may change */
+        put_helper(e, pc, insn, HV_OP_MSR | light_timer(e, insn)); /* state blocks depend on may change */
         if (((insn >> 19) & 3) == 0 && (e->flags & HV_BLOCK_EL1)) {
             /* MSR SPSel/PAN, #imm at EL1: the flags of the next block are known, so
                go to it through that flags' indirect-branch cache instead of the dispatcher. */
@@ -1948,12 +1954,12 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         put_exit(e, pc + 4);
         return 1;
     case HV_INSN_EXCEPTION:
-        put_helper(e, pc, insn, HV_OP_EXCEPTION);
+        put_helper(e, pc, insn, HV_OP_EXCEPTION | ((insn & 0xffe0001f) == 0xd4000001 && (hv_knob[HV_K_FASTEXC] & HV_FASTEXC_EXC) ? HV_OP_LIGHT : 0));
         if ((insn & 0xffe0001f) == 0xd4000002 && (e->flags & HV_BLOCK_EL1)) return 0; /* HVC returns like a call */
         put_exit(e, pc + 4);
         return 1;
     case HV_INSN_ERET:
-        put_helper(e, pc, insn, HV_OP_ERET);
+        put_helper(e, pc, insn, HV_OP_ERET | (hv_knob[HV_K_FASTEXC] & HV_FASTEXC_EXC ? HV_OP_LIGHT : 0));
         put_exit(e, pc + 4);
         return 1;
     case HV_INSN_UNDEFINED:

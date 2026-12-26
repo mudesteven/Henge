@@ -467,6 +467,7 @@ HvGic *hv_gicv3_create(HvMachine *m, uint64_t dist_pa, uint64_t redist_pa) {
     for (int c = 0; c < HV_MAX_CPUS; c++) {
         g->cpu[c].waker = 6; /* ProcessorSleep and ChildrenAsleep until the guest wakes it */
         for (int i = 0; i < 16; i++) g->cpu[c].edge[i] = 1;
+        m->percpu[c].ppi_level = g->cpu[c].level;
     }
     m->gic = g;
     m->icc_read = icc_read;
