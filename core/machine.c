@@ -79,10 +79,7 @@ static int init_rest(HvMachine *m) {
         pthread_mutex_init(&m->percpu[i].req_mu, NULL);
     }
     m->locks_initialized = 1;
-    /* The TLB layout (cpu.h): HV_TLBT from the environment here too, so the Mac tool and the tests can pick it. */
     m->stats_deep = getenv("HV_STATS_DEEP") ? atoi(getenv("HV_STATS_DEEP")) : 1;
-    hv_knob[HV_K_TLBT] = getenv("HV_TLBT") ? atoi(getenv("HV_TLBT")) : 1; /* table-major unless asked: 9-20% faster in 5 of 6 paired rounds of the mix */
-    hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
     /* HV_MOVIMM=1: constants built in registers instead of loaded from the pool (translate.c put_lit). Off: no
        measured gain (Mac mix 24.1 s either way, 2026-11-08); the tests pass with it on (HV_MOVIMM=1 make test). */
     hv_knob[HV_K_MOVIMM] = getenv("HV_MOVIMM") ? atoi(getenv("HV_MOVIMM")) : 0;

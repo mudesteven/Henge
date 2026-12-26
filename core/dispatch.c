@@ -27,15 +27,6 @@ static uint64_t seen_va[1 << 18], seen_vapa[1 << 18];
 static void reset_retrans(void) { memset(seen_va, 0, sizeof seen_va); memset(seen_vapa, 0, sizeof seen_vapa); }
 
 void hv_flush_blocks(HvMachine *m) {
-    /* Every other CPU is parked (stop_the_world): the one moment the TLB layout can change. */
-    if ((hv_knob[HV_K_TLBT] != 0) != hv_tlb_tmajor) {
-        hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
-        for (int i = 0; i < m->ncpus; i++)
-            if (m->cpus[i]) {
-                m->cpus[i]->nkernel_fills = HV_KERNEL_FILLS + 1; /* the logs hold slots of the old layout: clear it all */
-                hv_tlb_flush(m->cpus[i]);
-            }
-    }
     m->stats.block_flushes++;
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     reset_retrans();
@@ -525,10 +516,10 @@ static uint32_t wfe(HvCpu *cpu) {
     if (spin < 0) spin = getenv("HV_WFE_SPIN") != NULL;
     uint64_t va = cpu->excl_addr;
     uint32_t size = cpu->excl_size;
-    const HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, cpu->el));
+    const HvTlbHalf *e = &cpu->tlb_r[hv_tlb_code((va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, cpu->el))];
     uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     if (spin || va == ~0ull || (size != 1 && size != 2 && size != 4 && size != 8) || (va & (size - 1)) ||
-        e->read_tag == HV_TLB_INVALID || e->read_tag + HV_TLB_ADJ != page) {
+        e->tag == HV_TLB_INVALID || e->tag + HV_TLB_ADJ != page) {
         __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED); /* let another CPU run: the dispatcher's way */
         return 0;
     }

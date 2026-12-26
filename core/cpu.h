@@ -11,18 +11,26 @@ enum HvHaltReason {
     HV_HALT_SAVE /* stopped to be saved (instant resume): it can run on, or be saved and resumed later */
 };
 
-/* One software TLB entry. host = guest VA + addend. The exec tag is the guest
-   VA of the 16 KB page. The read and write tags are that minus HV_TLB_ADJ, so
+/* One software TLB entry, as C sees it (the stashes keep these). host = guest VA + addend. The exec tag
+   is the guest VA of the 16 KB page (hv_exec_key). The read and write tags are that minus HV_TLB_ADJ, so
    translated code checks "same page, and the access ends in it" for any access
    of up to 16 bytes with one subtract and shift: VA - tag = offset + 15 must
    be below 16 KB. (An access in a page's last 15 bytes takes the slow path.)
-   Invalid tags are HV_TLB_INVALID, which no address minus it brings near 0. */
+   Invalid tags are HV_TLB_INVALID, which no address minus it brings near 0.
+   In the HvCpu an entry is kept in three pieces, by what translated code reads together (see tlb_r). */
 typedef struct HvTlbEntry {
     uint64_t read_tag;
     uint64_t write_tag;
     uint64_t exec_tag;
     int64_t addend;
 } HvTlbEntry;
+
+/* What a load (tlb_r) or a store (tlb_w) looks at: its tag and the addend, 16 bytes, so a 128-byte
+   cache line holds eight neighbouring pages'. */
+typedef struct HvTlbHalf {
+    uint64_t tag;
+    int64_t addend;
+} HvTlbHalf;
 
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
    the mapping is what it was with one comparison. Given the addend it gives the VA back. */
@@ -35,6 +43,11 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves */
 #define HV_TLB_BITS 14 /* 16384 entries per EL: 256 MB of 16 KB pages (xnu's working set overflowed 64 MB) */
 #define HV_TLB_SIZE (1u << HV_TLB_BITS)
+/* An entry's code: table << HV_TLB_BITS | slot (tables: 0 EL0, 1 EL1, 2 EL1 with PAN). */
+#define HV_TLB_CODES (3u << HV_TLB_BITS)
+#define HV_TLB_W_OFF (HV_TLB_CODES * 16u) /* from tlb_r to tlb_w */
+#define HV_TLB_X_OFF (HV_TLB_CODES * 32u) /* from tlb_r to tlb_x */
+#define HV_TLB_BYTES (HV_TLB_CODES * 40u)
 #define HV_IJC_TABLES 16
 #define HV_RET_BITS 13 /* entries in a return table */
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
@@ -112,14 +125,19 @@ typedef struct HvCpu {
     uint64_t amair_el1;      /* 0x568 */
     uint64_t mpidr;          /* 0x570 */
     uint64_t cntv_cval;      /* 0x578 */
-    /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
-       so toggling PAN (the kernel does it around every user copy) flushes nothing.
-       [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
-    HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(128))); /* four tables; where an entry is: hv_tlb_code */
+    /* 0x580: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
+       so toggling PAN (the kernel does it around every user copy) flushes nothing. Each entry (by its code,
+       hv_tlb_code) is in three arrays, each table-major: loads read only tlb_r, stores only tlb_w, so the
+       lines a stream of loads pulls in hold eight pages each and nothing loads never use. The addend is in
+       both; the exec tag (hv_exec_key, read by C and by cross-page chains) is apart in tlb_x, and C takes
+       its addend from tlb_r (every fill and clear writes all three: see hv_tlb_set). */
+    HvTlbHalf tlb_r[HV_TLB_CODES] __attribute__((aligned(128)));
+    HvTlbHalf tlb_w[HV_TLB_CODES];
+    uint64_t tlb_x[HV_TLB_CODES];
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x580 - (HV_TLB_SIZE * 4 * 32)];
+    char ret_pad[HV_CPU_RET_TAB - 0x580 - HV_TLB_BYTES];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -247,7 +265,6 @@ typedef struct HvCpu {
 #define HV_IJC_BITS 18
 #define HV_UCODE_BITS 18
 #define HV_IJC_TABLE_BYTES ((1u << HV_IJC_BITS) * 16)
-#define HV_CPU_TLB_EL      32 /* between a slot's tables */
 
 _Static_assert(offsetof(HvCpu, sp) == HV_CPU_SP, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, pc) == HV_CPU_PC, "HvCpu layout");
@@ -260,7 +277,9 @@ _Static_assert(offsetof(HvCpu, fpcr) == HV_CPU_FPCR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, fpsr) == HV_CPU_FPSR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_routine) == HV_CPU_HELPER, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, tlb) == HV_CPU_TLB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tlb_r) == HV_CPU_TLB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tlb_w) == HV_CPU_TLB + HV_TLB_W_OFF, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tlb_x) == HV_CPU_TLB + HV_TLB_X_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tcr_el1) == HV_CPU_TCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntvoff) == HV_CPU_CNTVOFF, "HvCpu layout");
@@ -299,7 +318,7 @@ _Static_assert(offsetof(HvCpu, spsel) == HV_CPU_SPSEL, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sp_el1) == HV_CPU_SP_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ijc_tab) == HV_CPU_IJC_TAB, "HvCpu layout");
 _Static_assert(HV_IJC_TABLES == 16, "ijc_tab has one pointer per table");
-_Static_assert(sizeof(HvTlbEntry) == 32, "TLB entries are indexed with lsl #5");
+_Static_assert(sizeof(HvTlbHalf) == 16, "TLB loads and stores index tlb_r and tlb_w with lsl #4");
 
 /* Why the last block returned to the dispatcher. */
 enum {
@@ -327,14 +346,32 @@ static inline int hv_tlb_table(const HvCpu *cpu, int el) {
     return el == 0 ? 0 : (cpu->pstate_extra & HV_PSTATE_PAN) ? 2 : 1;
 }
 
-/* Where slot `slot` of TLB table `table` is in cpu->tlb. The old layout keeps a slot's four tables side by side, so a
-   lookup's 128-byte cache line holds one useful entry; table-major (HV_TLBT) keeps each table's entries together, so
-   the line holds those of four neighbouring pages. Changed only during a stop-the-world flush, which empties every TLB
-   (dispatch.c), and translated code is emitted for the layout in force (put_tlb_slot). */
-extern int hv_tlb_tmajor;
-static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
-    return hv_tlb_tmajor ? (uint32_t)table << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;
+/* An entry's code (as user_fills, kernel_fills and the stashes keep it): which of the three arrays' elements are its. */
+static inline uint32_t hv_tlb_code(uint32_t slot, int table) { return (uint32_t)table << HV_TLB_BITS | slot; }
+
+/* The entry at code, whole. */
+static inline HvTlbEntry hv_tlb_get(const HvCpu *cpu, uint32_t code) {
+    return (HvTlbEntry){cpu->tlb_r[code].tag, cpu->tlb_w[code].tag, cpu->tlb_x[code], cpu->tlb_r[code].addend};
 }
-static inline HvTlbEntry *hv_tlb_ent(HvCpu *cpu, uint32_t slot, int table) { return &cpu->tlb[hv_tlb_code(slot, table)]; }
+static inline HvTlbEntry hv_tlb_at(const HvCpu *cpu, uint32_t slot, int table) { return hv_tlb_get(cpu, hv_tlb_code(slot, table)); }
+
+/* Put a whole entry at code: the addend into both halves, whatever the tags (C reads tlb_r's). */
+static inline void hv_tlb_set(HvCpu *cpu, uint32_t code, HvTlbEntry v) {
+    cpu->tlb_r[code] = (HvTlbHalf){v.read_tag, v.addend};
+    cpu->tlb_w[code] = (HvTlbHalf){v.write_tag, v.addend};
+    cpu->tlb_x[code] = v.exec_tag;
+}
+
+/* Empty the entry at code (what memset(0x80) left in the old single array: every word HV_TLB_INVALID). */
+static inline void hv_tlb_clear(HvCpu *cpu, uint32_t code) {
+    hv_tlb_set(cpu, code, (HvTlbEntry){HV_TLB_INVALID, HV_TLB_INVALID, HV_TLB_INVALID, (int64_t)HV_TLB_INVALID});
+}
+
+/* Another CPU dropping the entry at code (racing its owner's reads): just the tags, each one atomic. */
+static inline void hv_tlb_drop_tags(HvCpu *cpu, uint32_t code) {
+    __atomic_store_n(&cpu->tlb_r[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+    __atomic_store_n(&cpu->tlb_w[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+    __atomic_store_n(&cpu->tlb_x[code], HV_TLB_INVALID, __ATOMIC_RELAXED);
+}
 
 #endif
