@@ -1,0 +1,342 @@
+/* Real programs through the JIT without a Mac around them: the system's own libperl, libz, sqlite and Objective-C
+   runtime, called natively and then as an EL0 guest whose memory is this process (guest VA = PA = host address, MMU
+   off). System calls are passed on to the host. So the same instructions run both ways, and their time is counted in
+   CPU cycles, which a busy host hardly changes. Not part of `make test`: run build/test_userbench by hand.
+
+     build/test_userbench [WORK ...]                     each work's cycles and instructions, native and JIT
+     HV_AB="NAME=A,B NAME=A,B" build/test_userbench ...  the knobs flipped live between rounds, A,B,A,B...
+     ROUNDS=n: rounds per setting (5). details: HV_DUMP=file writes every translated block. */
+#include <dlfcn.h>
+#include <libproc.h>
+#include <mach/mach_time.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <zlib.h>
+
+#include "dispatch.h"
+#include "exception.h"
+#include "machine.h"
+
+/* ---- the works: ordinary code, run natively and as the guest ---- */
+
+static void *perl;
+static int (*p_call_argv)(void *, const char *, int32_t, char **);
+static const char perl_text[] =
+    "sub loop{my $s=0;for my $i(1..400000){$s+=$i*2}$s}"
+    "sub gloop{$s=0;for$i(1..400000){$s+=$i*2}$s}"
+    "sub hash{my %h;for my $i(1..40000){$h{\"k\".($i%3000)}.=chr(65+$i%26)}my $n=0;for(sort keys %h){$n+=length $h{$_}}$n}"
+    "sub regex{my $n=0;for my $i(1..15000){my $l=\"user$i\\@host\".($i%17).\".example.com\";$n++ if $l=~/^(\\w+)\\@host(\\d+)\\./&&$2>5}$n}"
+    "sub calls{my $r=0;$r=add($r,$_)for 1..100000;$r}sub add{my($a,$b)=@_;($a*3+$b)%65521}";
+static void perl_open(void) {
+    void *l = dlopen("/System/Library/Perl/5.34/darwin-thread-multi-2level/CORE/libperl.dylib", RTLD_NOW);
+    if (!l) { fprintf(stderr, "%s\n", dlerror()); exit(1); }
+#define SYM(t, n) t = (__typeof__(t))dlsym(l, n)
+    void *(*alloc)(void); void (*construct)(void *); int (*parse)(void *, void *, int, char **, char **); int (*run)(void *);
+    void (*init3)(int *, char ***, char ***);
+    SYM(alloc, "perl_alloc"); SYM(construct, "perl_construct"); SYM(parse, "perl_parse"); SYM(run, "perl_run");
+    SYM(init3, "Perl_sys_init3"); SYM(p_call_argv, "Perl_call_argv");
+    static char *argv[] = {"perl", "-e", (char *)perl_text, NULL}, *env[] = {NULL};
+    char **av = argv, **ev = env;
+    int ac = 3;
+    init3(&ac, &av, &ev);
+    perl = alloc();
+    construct(perl);
+    if (parse(perl, NULL, ac, av, ev) || run(perl)) { fprintf(stderr, "perl did not start\n"); exit(1); }
+}
+static char *no_args[] = {NULL};
+static void perl_sub(const char *name) { p_call_argv(perl, name, 2 /* G_SCALAR */ | 4 /* G_DISCARD */ | 0x10 /* G_NOARGS */, no_args); }
+static void w_perl(void) { perl_sub("gloop"); }
+static void w_perlmy(void) { perl_sub("loop"); }
+static void w_perlhash(void) { perl_sub("hash"); }
+static void w_perlre(void) { perl_sub("regex"); }
+static void w_perlcall(void) { perl_sub("calls"); }
+
+static uint8_t *words, *packed;
+static size_t nwords;
+static void gzip_open(void) {
+    FILE *f = fopen("/usr/share/dict/words", "rb");
+    words = malloc(4 << 20), packed = malloc(4 << 20);
+    nwords = fread(words, 1, 600000, f);
+    fclose(f);
+}
+static void w_gzip(void) {
+    uLongf n = 4 << 20;
+    compress2(packed, &n, words, nwords, 9);
+}
+static void w_gunzip(void) {
+    static uint8_t out[1 << 20];
+    static uLongf pn;
+    if (!pn) pn = 4 << 20, compress2(packed, &pn, words, nwords, 9);
+    for (int i = 0; i < 6; i++) {
+        uLongf n = sizeof out;
+        uncompress(out, &n, packed, pn);
+    }
+}
+
+static int (*s_exec)(void *, const char *, void *, void *, char **);
+static void *db;
+static void sql_open(void) {
+    void *l = dlopen("/usr/lib/libsqlite3.dylib", RTLD_NOW);
+    int (*open)(const char *, void **);
+    SYM(open, "sqlite3_open"); SYM(s_exec, "sqlite3_exec");
+    if (!l || open(":memory:", &db)) { fprintf(stderr, "no sqlite\n"); exit(1); }
+}
+static void w_sql(void) {
+    static const char q[] = "drop table if exists t;create table t(a integer primary key,b text,c int);"
+        "with recursive n(i) as(select 1 union all select i+1 from n where i<8000)insert into t select i,'name'||(i*7919%10007),i%97 from n;"
+        "create index ib on t(b);select count(*) from t x join t y on x.b=y.b where x.c<50;"
+        "select c,sum(a),max(b) from t group by c order by 2 desc;";
+    char *err = NULL;
+    if (s_exec(db, q, NULL, NULL, &err)) fprintf(stderr, "sqlite: %s\n", err);
+}
+
+/* Objective-C: messages, retain and release, dictionaries and strings, as an app's own code uses them. */
+#define MSG(r, ...) ((r(*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
+static id s_dict, s_keys[512], s_string;
+static SEL set_sel, get_sel, len_sel, retain_sel, release_sel, append_sel, new_sel;
+static void objc_open(void) {
+    dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_NOW);
+    set_sel = sel_registerName("setObject:forKey:"), get_sel = sel_registerName("objectForKey:"), len_sel = sel_registerName("length");
+    retain_sel = sel_registerName("retain"), release_sel = sel_registerName("release"), append_sel = sel_registerName("appendString:");
+    new_sel = sel_registerName("new"), s_string = (id)objc_getClass("NSMutableString");
+    s_dict = MSG(id)((id)objc_getClass("NSMutableDictionary"), sel_registerName("new"));
+    for (int i = 0; i < 512; i++) {
+        char b[32];
+        snprintf(b, sizeof b, "a longer key number %d", i);
+        s_keys[i] = MSG(id, const char *)(MSG(id)((id)objc_getClass("NSString"), sel_registerName("alloc")), sel_registerName("initWithUTF8String:"), b);
+    }
+}
+static void w_objc(void) {
+    unsigned long n = 0;
+    for (int k = 0; k < 40; k++) {
+        id str = MSG(id)(s_string, new_sel);
+        for (int i = 0; i < 512; i++) {
+            id key = s_keys[(i * 7 + k) & 511];
+            MSG(id)(key, retain_sel);
+            MSG(void, id, id)(s_dict, set_sel, key, key);
+            id v = MSG(id, id)(s_dict, get_sel, s_keys[i]);
+            n += MSG(unsigned long)(v ? v : key, len_sel);
+            if (i % 8 == 0) MSG(void, id)(str, append_sel, key);
+            MSG(void)(key, release_sel);
+        }
+        MSG(void)(str, release_sel);
+    }
+    if (!n) abort();
+}
+
+static const struct { const char *name; void (*open)(void), (*run)(void); } works[] = {
+    {"perl", perl_open, w_perl}, {"perlmy", perl_open, w_perlmy}, {"perlhash", perl_open, w_perlhash}, {"perlre", perl_open, w_perlre},
+    {"perlcall", perl_open, w_perlcall}, {"gzip", gzip_open, w_gzip}, {"gunzip", gzip_open, w_gunzip}, {"sqlite", sql_open, w_sql}, {"objc", objc_open, w_objc},
+};
+#define NWORKS (sizeof works / sizeof *works)
+
+/* ---- the guest ---- */
+
+static HvMachine m;
+static HvCpu cpu;
+#define WINDOW_BITS 32
+static int nwindows;
+
+/* Each 4 GB of this process the guest touches is a RAM region of its own. All are made at the start and only placed
+   here: the guest may be inside malloc. */
+static int add_window(uint64_t va) {
+    uint64_t base = va >> WINDOW_BITS << WINDOW_BITS;
+    for (int i = 0; i < nwindows; i++)
+        if (m.ram[i].pa == base) return 0;
+    if (nwindows == HV_MAX_RAM) return 0;
+    m.ram[nwindows].host = (uint8_t *)(uintptr_t)base;
+    m.ram[nwindows++].pa = base;
+    return 1;
+}
+
+/* svc #0x80 with the guest's registers; its carry flag comes back in *carry. */
+static void pass_on(uint64_t *x, uint64_t *carry) {
+    register uint64_t x0 __asm__("x0") = x[0], x1 __asm__("x1") = x[1], x2 __asm__("x2") = x[2], x3 __asm__("x3") = x[3],
+        x4 __asm__("x4") = x[4], x5 __asm__("x5") = x[5], x6 __asm__("x6") = x[6], x7 __asm__("x7") = x[7], x16 __asm__("x16") = x[16];
+    uint64_t c;
+    __asm__ volatile("svc #0x80\n cset %0, cs" : "=r"(c), "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6), "r"(x7), "r"(x16) : "cc", "memory");
+    x[0] = x0, x[1] = x1, *carry = c;
+}
+
+static void on_exception(HvCpu *c) {
+    uint32_t ec = (uint32_t)(c->esr_el1 >> 26) & 63, insn = 0;
+    if (ec == HV_EC_SVC64) {
+        uint64_t carry;
+        if (c->x[16] == 328 || c->x[16] == 37 || c->x[16] == 521) { /* it is giving up: say where */
+            uint64_t *fp = (uint64_t *)(uintptr_t)c->x[29], pc = c->elr_el1;
+            for (int i = 0; i < 30; i++) {
+                Dl_info d;
+                fprintf(stderr, "  %llx %s\n", (unsigned long long)pc, dladdr((void *)(uintptr_t)pc, &d) && d.dli_sname ? d.dli_sname : "?");
+                if (!fp) break;
+                pc = fp[1], fp = (uint64_t *)(uintptr_t)fp[0];
+            }
+        }
+        pass_on(c->x, &carry);
+        c->spsr_el1 = (c->spsr_el1 & ~(1ull << 29)) | carry << 29;
+    } else if ((ec == HV_EC_DABT_LOWER || ec == HV_EC_IABT_LOWER) && add_window(c->far_el1)) {
+        /* memory seen for the first time */
+    } else if (ec == HV_EC_UNKNOWN && ((insn = *(uint32_t *)(uintptr_t)c->elr_el1) & 0xfff00000u) == 0xd5300000u) { /* Apple's own counters */
+        if ((insn & 31) != 31) c->x[insn & 31] = mach_absolute_time();
+        c->elr_el1 += 4;
+    } else {
+        Dl_info d;
+        int known = dladdr((void *)(uintptr_t)c->elr_el1, &d);
+        fprintf(stderr, "guest exception: esr %llx far %llx pc %llx (%s) insn %08x\n", (unsigned long long)c->esr_el1, (unsigned long long)c->far_el1,
+                (unsigned long long)c->elr_el1, known && d.dli_sname ? d.dli_sname : "?", *(uint32_t *)(uintptr_t)c->elr_el1);
+        exit(1);
+    }
+    hv_eret(c);
+}
+
+static uint8_t *vectors, *stack;
+#define STACK (16u << 20)
+#define DONE_PC ((uint64_t)(uintptr_t)vectors + 0x2000)
+
+static void guest_open(void) {
+    if (hv_machine_init(&m, 256 << 20) != 0) exit(1);
+    m.stats_interval = getenv("HV_USER_STATS") != NULL;
+    /* The guest may hold malloc's locks when a block ends: nothing the dispatcher does then may need them. */
+    for (int i = 0; i < HV_JIT_MAX_SEGS; i++) m.seg_slots_cap[i] = 1 << 20, m.seg_slots[i] = calloc(1 << 20, 4);
+    vectors = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    stack = mmap(NULL, STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    m.chain = 1;
+    m.stop_pc = (uint64_t)(uintptr_t)vectors + 0x400;
+    m.stop_pc2 = DONE_PC;
+    for (uint64_t i = 0; i < HV_MAX_RAM; i++) hv_machine_add_ram(&m, ~0ull << 48 | i << WINDOW_BITS, 1ull << WINDOW_BITS, NULL, 0);
+    int on_stack;
+    add_window((uint64_t)(uintptr_t)guest_open), add_window((uint64_t)(uintptr_t)&on_stack), add_window((uint64_t)(uintptr_t)malloc);
+    hv_cpu_reset(&cpu, &m);
+    cpu.sctlr_el1 |= 1u << 14 | 1u << 15 | 1u << 26; /* DC ZVA, CTR_EL0, cache maintenance at EL0 */
+    cpu.cntkctl_el1 = 3, cpu.el0_cnt = 3;
+}
+
+static void hook(HvCpu *c) {
+    if (c->pc == DONE_PC) { c->halted = HV_HALT_HOST; return; }
+    on_exception(c);
+}
+
+static void guest_run(void (*fn)(void)) {
+    cpu.halted = 0;
+    cpu.el = 0, cpu.spsel = 0;
+    cpu.cpacr_el1 = 3u << 20;
+    cpu.vbar_el1 = (uint64_t)(uintptr_t)vectors;
+    cpu.sp = (uint64_t)(uintptr_t)stack + STACK - 256;
+    cpu.x[29] = 0, cpu.x[30] = DONE_PC;
+    cpu.pc = (uint64_t)(uintptr_t)fn;
+    uint64_t tp;
+    __asm__("mrs %0, tpidrro_el0" : "=r"(tp));
+    cpu.tpidrro_el0 = tp;
+    m.stop_hook = hook;
+    int r = hv_run(&cpu);
+    if (r != HV_EXIT_HALT) { fprintf(stderr, "dispatcher returned %d at %llx\n", r, (unsigned long long)cpu.pc); exit(1); }
+}
+
+typedef struct { double cyc, ins; } Count;
+static Count now(void) {
+    struct rusage_info_v4 r;
+    proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r);
+    return (Count){(double)r.ri_cycles, (double)r.ri_instructions};
+}
+static int cmp(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+/* Median cycles and instructions of n runs. */
+static Count measure(void (*fn)(void), int guest, int n) {
+    double c[64], i[64];
+    for (int k = 0; k < n; k++) {
+        Count a = now();
+        if (guest) guest_run(fn);
+        else fn();
+        Count b = now();
+        c[k] = b.cyc - a.cyc, i[k] = b.ins - a.ins;
+    }
+    qsort(c, (size_t)n, 8, cmp), qsort(i, (size_t)n, 8, cmp);
+    return (Count){c[n / 2], i[n / 2]};
+}
+
+static void set_knobs(const char *ab, int arm) {
+    char s[512];
+    snprintf(s, sizeof s, "%s", ab);
+    for (char *l = NULL, *t = strtok_r(s, " ", &l); t; t = strtok_r(NULL, " ", &l)) {
+        char *eq = strchr(t, '=');
+        *eq++ = 0;
+        char *comma = strchr(eq, ',');
+        if (!hv_knob_set(&m, t, atoi(arm && comma ? comma + 1 : eq))) { fprintf(stderr, "no knob %s\n", t); exit(1); }
+    }
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); /* a performance core */
+    int rounds = getenv("ROUNDS") ? atoi(getenv("ROUNDS")) : 5;
+    if (rounds > 32) rounds = 32;
+    const char *ab = getenv("HV_AB");
+    guest_open();
+    void (*opened[NWORKS])(void);
+    int nopen = 0;
+    for (size_t w = 0; w < NWORKS; w++) {
+        int wanted = argc < 2;
+        for (int i = 1; i < argc; i++) wanted |= !strcmp(argv[i], works[w].name);
+        if (!wanted) continue;
+        int seen = 0;
+        for (int i = 0; i < nopen; i++) seen |= opened[i] == works[w].open;
+        /* The native runs are a child's, so that the guest finds the program as it was opened. */
+        Count n;
+        int fd[2];
+        if (pipe(fd)) return 1;
+        if (!fork()) {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            works[w].open();
+            measure(works[w].run, 0, 2);
+            n = measure(works[w].run, 0, rounds);
+            _exit(write(fd[1], &n, sizeof n) != sizeof n);
+        }
+        close(fd[1]);
+        if (read(fd[0], &n, sizeof n) != sizeof n) return 1;
+        close(fd[0]);
+        /* Once here as well: what is looked up the first time (Objective-C methods) asks dyld, which the guest cannot run. */
+        if (!seen) works[w].open(), works[w].run(), opened[nopen++] = works[w].open;
+        printf("%-9s native %7.1fM cyc %7.1fM ins |", works[w].name, n.cyc / 1e6, n.ins / 1e6);
+        if (!ab) {
+            measure(works[w].run, 1, 3);
+            Count j = measure(works[w].run, 1, rounds);
+            printf(" jit %7.1fM cyc (%.2fx) %7.1fM ins (%.2fx)\n", j.cyc / 1e6, j.cyc / n.cyc, j.ins / 1e6, j.ins / n.ins);
+            continue;
+        }
+        double c[2][8], in[2][8];
+        int reps = 4;
+        for (int k = 0; k < reps; k++)
+            for (int arm = 0; arm < 2; arm++) {
+                set_knobs(ab, arm);
+                measure(works[w].run, 1, 3); /* translate, chain, fill the caches */
+                Count j = measure(works[w].run, 1, rounds);
+                c[arm][k] = j.cyc, in[arm][k] = j.ins;
+            }
+        double d[8], lo, hi;
+        for (int k = 0; k < reps; k++) d[k] = c[1][k] / c[0][k] - 1;
+        for (int arm = 0; arm < 2; arm++) qsort(c[arm], (size_t)reps, 8, cmp), qsort(in[arm], (size_t)reps, 8, cmp);
+        qsort(d, (size_t)reps, 8, cmp), lo = d[0], hi = d[reps - 1];
+        double a = (c[0][1] + c[0][2]) / 2, b = (c[1][1] + c[1][2]) / 2;
+        printf(" A %.2fx %7.1fM ins  B %.2fx %7.1fM ins | B/A cyc %+.1f%% (pairs %+.1f..%+.1f) ins %+.1f%%\n", a / n.cyc, in[0][1] / 1e6, b / n.cyc, in[1][1] / 1e6,
+               100 * (b / a - 1), 100 * lo, 100 * hi, 100 * (in[1][1] / in[0][1] - 1));
+    }
+    if (getenv("HV_DUMP")) { /* every translated block: VA, guest words, hot host words */
+        FILE *f = fopen(getenv("HV_DUMP"), "wb");
+        for (uint32_t ch = 0; f && ch < m.nblock_chunks; ch++)
+            for (uint32_t i = 0; i < m.chunk_len[ch]; i++) {
+                HvBlock *b = &m.blocks[(size_t)ch * m.block_chunk + i];
+                uint64_t hdr[3] = {b->pa, b->ninsns, (uint64_t)(uintptr_t)b->code};
+                fwrite(hdr, sizeof hdr, 1, f);
+                fwrite((const void *)(uintptr_t)b->pa, 4, b->ninsns, f);
+            }
+        if (f) fclose(f);
+    }
+    return 0;
+}

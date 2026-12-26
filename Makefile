@@ -12,7 +12,7 @@ ENGINE = $(CORE) $(HOST)
 METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
-        $(B)/test_mmu $(B)/test_exc $(B)/test_fastexc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash $(B)/test_wake $(B)/test_anyva \
+        $(B)/test_mmu $(B)/test_exc $(B)/test_fastexc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash $(B)/test_wake $(B)/test_anyva $(B)/test_regions \
         $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
@@ -89,6 +89,9 @@ $(B)/test_operands: tests/test_operands.c tests/operand_cases.s $(B)/operands.o
 $(B)/test_anyva: tests/test_anyva.c tests/anyva_programs.S $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_anyva.c tests/anyva_programs.S $(ENGINE) -o $@
 
+$(B)/test_regions: tests/test_regions.c $(ENGINE)
+	$(CC) $(CFLAGS) tests/test_regions.c $(ENGINE) -o $@
+
 $(B)/test_mmu: tests/test_mmu.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_mmu.c $(ENGINE) -o $@
 
@@ -104,6 +107,10 @@ $(B)/test_dns_lifecycle: tests/test_dns_lifecycle.c $(B)/dns_proxy.o
 
 $(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(ENGINE) $(DEV) $(B)/vm.o $(B)/snapshot.o $(B)/audio_mac.o $(B)/net_slirp.o $(B)/dns_proxy.o $(B)/share.o $(B)/usb_host.o $(B)/dt_fixup.o
 	$(CC) $(CFLAGS) -Iios/Henge/Native $^ $(SLIRP_LIBS) $(METAL_LIBS) -framework AudioToolbox -lcompression -o $@
+
+# By hand: libperl, libz, sqlite and Objective-C natively against the JIT, in cycles (see the file).
+$(B)/test_userbench: tests/test_userbench.c $(ENGINE)
+	$(CC) $(CFLAGS) $^ -lz -lobjc -o $@
 
 test-vm-lifecycle: $(B)/test_vm_lifecycle
 	$(B)/test_vm_lifecycle

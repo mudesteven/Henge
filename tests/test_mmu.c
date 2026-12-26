@@ -474,6 +474,31 @@ int main(void) {
         hv_knob[HV_K_WALKLOG] = 1;
     }
 
+    /* HV_REGIONS: a CPU that may still rely on a check of the page (gaddend: the host addresses it checked) must do the
+       drop itself, after leaving its block; one that checked another page need not. */
+    {
+        static HvCpu cpu4;
+        hv_cpu_reset_index(&cpu4, &m, 1);
+        const uint64_t P = 0x100004000ull, H = 0x700000000ull; /* the page after P is at host page H */
+        for (int c = 0; c < 10; c++) {
+            int range = c & 1, on = c < 8, holds = c >> 1 & 1, write = c >> 2 & 1;
+            hv_tlb_flush(&cpu4);
+            uint32_t code = hv_tlb_code((uint32_t)((P >> 14) + 1) & (HV_TLB_SIZE - 1), 0);
+            HvTlbHalf *e = write ? &cpu4.tlb_w[code] : &cpu4.tlb_r[code];
+            e->tag = P + 16384 - HV_TLB_ADJ;
+            e->addend = (__typeof__(e->addend))(H - (P + 16384));
+            memset(cpu4.gaddend, 0, sizeof cpu4.gaddend);
+            cpu4.gaddend[c & 3] = (holds ? H : H + 16384) + 0x123;
+            m.regions = on ? 64 : 0;
+            int want = on && holds ? -1 : 1;
+            int r = range ? hv_tlbi_drop_remote_range(&cpu4, P, 2, 5) : hv_tlbi_drop_remote_va(&cpu4, P + 16384, 5);
+            checks += 2;
+            if (r != want) printf("  FAIL remote drop %d of a page a check %s: %d\n", c, holds ? "holds" : "does not hold", r), failures++;
+            if (e->tag != HV_TLB_INVALID) printf("  FAIL remote drop %d left the entry\n", c), failures++;
+        }
+        m.regions = 0;
+    }
+
     /* HV_REVAL: a TLBI of everything keeps what the page tables still say and nothing else: live entries, entries put
        aside for another address space, and cached branch targets of the running and of the other one. */
     {

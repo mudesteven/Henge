@@ -61,6 +61,7 @@ static int why_translated(const HvBlock *b, const uint32_t *code) {
 void hv_flush_blocks(HvMachine *m) {
     m->stats.block_flushes++;
     m->anyva = hv_knob[HV_K_ANYVA];
+    m->regions = hv_knob[HV_K_REGIONS];
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
@@ -422,6 +423,20 @@ static HvBlock *alloc_block_in_seg(HvMachine *m, uint32_t seg) {
     return &m->blocks[(size_t)c * m->block_chunk + m->chunk_len[c]++];
 }
 
+/* HV_REGIONS: a CPU in a cluster that checked this page before it was protected may still write to it, unnoticed. Have it
+   leave its block before the page's code is read: the dispatcher clears exit_req. One that does not within 20 us is not
+   running translated code (clusters hold no helpers), or its thread is off its core. */
+static void wait_writers(HvCpu *cpu, const uint8_t *host_page) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (int i = 0; i < cpu->m->ncpus; i++) {
+        HvCpu *c = cpu->m->cpus[i];
+        if (!c || c == cpu || !hv_tlb_holds(c, host_page)) continue;
+        hv_cpu_kick(c);
+        uint64_t t0 = mach_absolute_time();
+        while (__atomic_load_n(&c->exit_req, __ATOMIC_ACQUIRE) && mach_absolute_time() - t0 < 480) __asm__ volatile("yield");
+    }
+}
+
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
     int failed = 0;
@@ -451,6 +466,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         m->stats.code_protects++;
         for (int i = 0; i < m->ncpus; i++) /* in every CPU's TLB, or a write from another CPU goes unnoticed */
             if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
+        if (m->regions > 0) wait_writers(cpu, ram->host + (pg << HV_TLB_PAGE_BITS));
         gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     }
     /* Translate without the lock, into this thread's buffer... */

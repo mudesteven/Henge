@@ -983,6 +983,27 @@ static int walks_elsewhere(HvCpu *target, uint32_t s1, uint32_t s2, uint64_t va,
     return 1;
 }
 
+/* HV_REGIONS: may target be in the middle of accesses that rely on a check made through one of slot idx's entries for va?
+   They go on after the entry is gone, to the end of their cluster at most, so a TLBI of the page must have it leave its
+   block first. By the host pages it checked last (gaddend, never cleared: a page it is done with only costs the wait).
+   After the tags were dropped and a full fence: one that has yet to load a tag finds it gone. One between the tag and
+   the store to gaddend is missed, as a plain access between its check and its load or store always was. */
+int hv_tlb_holds(const HvCpu *target, const uint8_t *host_page) {
+    for (int s = 0; s < 4; s++)
+        if (((__atomic_load_n(&target->gaddend[s], __ATOMIC_RELAXED) ^ (uint64_t)(uintptr_t)host_page) & 0x00ffffffffffc000ull) == 0) return 1;
+    return 0;
+}
+
+static int hv_tlb_held(const HvCpu *target, uint64_t va, uint32_t idx) {
+    if (target->m->regions <= 0) return 0;
+    for (int t = 0; t < 3; t++) { /* dropping leaves the addends */
+        uint32_t code = hv_tlb_code(idx, t);
+        if (hv_tlb_holds(target, (const uint8_t *)(uintptr_t)(va + (uint64_t)target->tlb_r[code].addend)) ||
+            hv_tlb_holds(target, (const uint8_t *)(uintptr_t)(va + (uint64_t)target->tlb_w[code].addend))) return 1;
+    }
+    return 0;
+}
+
 int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     HvPerCpu *p = target->pc_state;
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
@@ -1000,6 +1021,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
         hv_tlb_drop_tags(target, code);
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (hv_tlb_held(target, va, idx)) return -1;
     /* Its cached branch targets in the page too: a cache fill checks the TLB
        entry first (hv_ijc_fill_checked), so one after this sees it gone, and one
        during it changed ijc_seq. */
@@ -1042,6 +1064,8 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
         }
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (uint64_t i = 0; i < npages && target->m->regions > 0; i++)
+        if (hv_tlb_held(target, va + (i << HV_TLB_PAGE_BITS), (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1))) return -1;
     for (uint64_t i = 0; i < npages; i++)
         if (!ijc_drop_va(target, va + (i << HV_TLB_PAGE_BITS), asid, 1)) return -1;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
