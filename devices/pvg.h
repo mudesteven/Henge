@@ -17,6 +17,10 @@ int hv_pvg_attach(HvVmapple *b, const char *screenshot);
    host keyboard and mouse going to the guest's virtio-input devices. Does not return. */
 void hv_pvg_window_run(void);
 
+/* Where the guest's pointer is on its display, from the framework (any thread).
+   Returns -1 while there is no display or the guest has not placed the pointer. */
+int hv_pvg_cursor(int *x, int *y);
+
 /* Called from the CPU thread: delivers interrupts the framework raised. */
 void hv_pvg_poll(void);
 

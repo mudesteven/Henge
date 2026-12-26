@@ -258,11 +258,21 @@ static void prof_dump(const char *path) {
 
 /* Walks the pointer to a spot on the screen, watching where the display says
    it is, in small steps as a hand makes: macOS accelerates big ones past the target. */
-static void pointer_to(int x, int y) {
+/* The pointer's place: from Henge's display page (pvg-lite), or else from
+   ParavirtualizedGraphics, which drives the display on the Mac and keeps no such page. */
+static int pointer_at(int *x, int *y) {
     const uint8_t *page = hv_pvg_lite_display_page(board.pvg);
-    for (int i = 0; page && i < 1500; i++) {
-        uint32_t at = *(const volatile uint32_t *)(page + 0xe00);
-        int dx = x - (int)(at & 0xffff), dy = y - (int)(at >> 16);
+    if (!page) return hv_pvg_cursor(x, y);
+    uint32_t at = *(const volatile uint32_t *)(page + 0xe00);
+    if (at == 0xffffffff) return -1;
+    *x = (int)(at & 0xffff), *y = (int)(at >> 16);
+    return 0;
+}
+
+static void pointer_to(int x, int y) {
+    int px, py;
+    for (int i = 0; i < 1500 && pointer_at(&px, &py) == 0; i++) {
+        int dx = x - px, dy = y - py;
         if (abs(dx) < 3 && abs(dy) < 3) break;
         int sx = dx > 16 ? 16 : dx < -16 ? -16 : dx, sy = dy > 16 ? 16 : dy < -16 ? -16 : dy;
         hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_X, sx);
@@ -565,7 +575,7 @@ static void *input_thread(void *unused) {
         }
         else if (!strncmp(line, "pointer", 7)) {
             int px = -1, py = -1;
-            int rc = hv_vm_pointer(&px, &py);
+            int rc = pointer_at(&px, &py);
             fprintf(stderr, "hengevm: pointer %d: %d, %d\n", rc, px, py);
         }
         else if (!strncmp(line, "snapshot ", 9)) { /* FILE, a 32-bit BMP of what hv_vm_snapshot gives the app */
