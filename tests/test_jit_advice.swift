@@ -79,6 +79,30 @@ struct JITAdviceTests {
         let retrying = JITRetryPolicy.statusText(nextAttempt: 2)
         precondition(retrying.hasPrefix("Retrying") && retrying.contains("2 of 3") && !retrying.contains("!"))
         precondition(JITRetryPolicy.statusText(nextAttempt: 3).contains("3 of 3"))
+        // Download: the helper's message for a failed Developer Disk Image fetch, even one that timed out.
+        for message in ["Failed to download Developer Disk Image: HTTP 503",
+                        "Failed to download Developer Disk Image: The request timed out."] {
+            precondition(JITConnectionProblem(helperMessage: message) == .download, message)
+            for situation in [NetworkSituation.wifi, .cellularOnly, .wired] {
+                let advice = JITNetworkAdvice.advice(forHelperMessage: message, situation: situation)
+                precondition(advice?.message.contains("GitHub") == true && advice?.actions == [])
+                precondition(advice?.message.contains("Cellular Data") == false)
+            }
+        }
+
+        // Download: retried on any network that is up, waiting longer each time, and given up after the third try.
+        for situation in [NetworkSituation.wifi, .cellularOnly, .wired] {
+            guard case .retry(let first) = JITRetryPolicy.decision(situation: situation, problem: .download, attempt: 1),
+                  case .retry(let second) = JITRetryPolicy.decision(situation: situation, problem: .download, attempt: 2)
+            else { preconditionFailure("a failed download should be retried on \(situation)") }
+            precondition(first > 0 && second > first && second <= 15)
+            precondition(JITRetryPolicy.decision(situation: situation, problem: .download, attempt: 3) == .giveUp)
+        }
+        precondition(JITRetryPolicy.decision(situation: .offline, problem: .download, attempt: 1) == .giveUp)
+        let downloading = JITRetryPolicy.statusText(nextAttempt: 2, problem: .download)
+        precondition(downloading.contains("Developer Disk Image") && downloading.contains("2 of 3"))
+        precondition(!downloading.contains("LocalDevVPN"))
+
         print("JIT advice: all checks passed")
     }
 }
