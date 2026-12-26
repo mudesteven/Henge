@@ -2474,8 +2474,10 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
                 } else {
                     // A monitor can connect before its first drawable is available.
                     // Retry even if the guest is idle, but never poll a hidden target forever.
+                    // 16 ms, a frame (from #176): a busy GPU that had no drawable free cost up to 100 ms of a
+                    // frozen screen; the 2 s deadline above still bounds the polling.
                     drawable_retry_pending = YES;
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), presenter, ^{
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC), presenter, ^{
                         os_unfair_lock_lock(&self->screen_lock);
                         if (self->layer_generation == generation) {
                             self->drawable_retry_pending = NO;
