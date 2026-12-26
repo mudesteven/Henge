@@ -8,7 +8,6 @@
    reach libc runs: what would need it (a line that changes, logging) is refused before anything is written, and the
    full helper does the instruction instead. */
 #include <mach/mach_time.h>
-#include <stdlib.h>
 
 #include "dispatch.h"
 #include "exception.h"
@@ -21,12 +20,10 @@
    block in this CPU's indirect-branch cache for the new state. The helper then
    resumes there instead of leaving (a hundred thousand round trips a second). */
 void *hv_fast_resume(HvCpu *cpu) {
-    static int off = -1; /* HV_NO_FAST_RESUME: every exception and return goes through the dispatcher */
-    if (off < 0) off = getenv("HV_NO_FAST_RESUME") != NULL;
     HvMachine *m = cpu->m;
     HvPerCpu *p = cpu->pc_state;
     int knob = hv_knob[HV_K_FASTEXC];
-    if (off || !m->chain || m->trace || m->log >= 2 || !p || cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2 || cpu->halted || cpu->off) { if (m->stats_interval && p) p->hot.fr_fail[0]++; return NULL; }
+    if (hv_no_fast_resume || !m->chain || m->trace || m->log >= 2 || !p || cpu->pc == m->stop_pc || cpu->pc == m->stop_pc2 || cpu->halted || cpu->off) { if (m->stats_interval && p) p->hot.fr_fail[0]++; return NULL; }
     if (__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) || __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
         __atomic_load_n(&m->stw_active, __ATOMIC_RELAXED)) {
         if (m->stats_interval) p->hot.fr_fail[1]++;
