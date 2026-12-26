@@ -102,6 +102,10 @@ void hv_evict_blocks(HvMachine *m) {
         HvBlock *arr = &m->blocks[(size_t)c * m->block_chunk];
         for (uint32_t i = 0; i < len; i++) {
             HvBlock *b = &arr[i];
+            if (i + 8 < len) { /* buckets are random: start the miss 8 blocks ahead */
+                const HvBlock *nb = &arr[i + 8];
+                __builtin_prefetch(&m->hash[hv_block_hash(nb->va, nb->pa, nb->flags)], 1);
+            }
             uint32_t h = hv_block_hash(b->va, b->pa, b->flags);
             if (!((m->hash_seen[h >> 5] >> (h & 31)) & 1u)) {
                 m->hash_seen[h >> 5] |= 1u << (h & 31);
@@ -145,7 +149,37 @@ void hv_evict_blocks(HvMachine *m) {
     m->slot_trash_head = 0;
     uint32_t *ss = m->seg_slots[seg];
     uint32_t nss = m->seg_slots_len[seg];
+    /* Every slot touches ~10 arrays at a random index, and unlinking touches its list neighbours: on the phone this
+       loop and the next were ~70 ms of each ~96 ms eviction, all CPUs stopped (iPad Pro M2, 2026-12-26). Start the
+       misses ahead: a slot's own entries 16 slots ahead, its neighbours' 8 ahead (by then its links are in cache). */
     for (uint32_t i = 0; i < nss; i++) {
+        if (i + 16 < nss) {
+            uint32_t j = ss[i + 16];
+            __builtin_prefetch(&m->slot_tseg[j], 1);
+            __builtin_prefetch(&m->slot_tprev[j], 1);
+            __builtin_prefetch(&m->slot_tnext[j], 1);
+            __builtin_prefetch(&m->slot_xpa[j], 1);
+            __builtin_prefetch(&m->slot_xprev[j], 1);
+            __builtin_prefetch(&m->slot_xnext[j], 1);
+            __builtin_prefetch(&m->slots[j], 1);
+            __builtin_prefetch(&m->slot_site[j], 1);
+            __builtin_prefetch(&m->slot_stub[j], 1);
+            __builtin_prefetch(&m->slot_cond[j], 1);
+            __builtin_prefetch(&m->slot_xa[j], 1);
+        }
+        if (i + 8 < nss) {
+            uint32_t j = ss[i + 8];
+            if (m->slot_tseg[j]) {
+                uint32_t pv = m->slot_tprev[j], nx = m->slot_tnext[j];
+                if (pv) __builtin_prefetch(&m->slot_tnext[pv - 1], 1);
+                if (nx) __builtin_prefetch(&m->slot_tprev[nx - 1], 1);
+            }
+            if (m->slot_xpa[j]) {
+                uint32_t pv = m->slot_xprev[j], nx = m->slot_xnext[j];
+                if (pv) __builtin_prefetch(&m->slot_xnext[pv - 1], 1);
+                if (nx) __builtin_prefetch(&m->slot_xprev[nx - 1], 1);
+            }
+        }
         uint32_t idx = ss[i];
         if (m->slot_tseg[idx]) hv_slot_tlist_unlink(m, idx);
         if (m->slot_xpa[idx]) hv_slot_xlist_unlink(m, idx);
@@ -157,9 +191,64 @@ void hv_evict_blocks(HvMachine *m) {
         m->slot_free[nfree++] = idx;
     }
     m->seg_slots_len[seg] = 0;
-    for (uint32_t k = m->tseg_head[seg]; k;) {
-        uint32_t idx = k - 1u;
-        k = m->slot_tnext[idx];
+    /* The exits elsewhere chained into the segment: the slots tagged with it, which are exactly those on its incoming
+       list (only hv_slot_tlist_insert/unlink and this loop change a tag). Walking the list waited out one cache miss
+       after another, ~115K of them an eviction on the phone; scanning the tags is one pass through memory, and the
+       slots it finds can be fetched ahead. */
+    static uint32_t *in;
+    static size_t in_cap;
+    size_t nin = 0;
+    {
+        const uint8_t want = (uint8_t)(seg + 1u);
+        const uint64_t ones = 0x0101010101010101ull, want8 = ones * want;
+        uint32_t top = m->nslots < m->max_slots ? m->nslots : m->max_slots;
+        const uint8_t *tag = m->slot_tseg;
+        uint32_t i = 0;
+        for (; i + 8 <= top; i += 8) {
+            uint64_t w;
+            memcpy(&w, tag + i, 8);
+            uint64_t x = w ^ want8; /* a byte is 0 where the tag matches */
+            if (!((x - ones) & ~x & (ones << 7))) continue;
+            for (uint32_t b2 = 0; b2 < 8; b2++)
+                if (tag[i + b2] == want) {
+                    if (nin == in_cap) {
+                        size_t cap = in_cap ? in_cap * 2 : 65536;
+                        uint32_t *t = realloc(in, cap * sizeof *t);
+                        if (!t) abort();
+                        in = t, in_cap = cap;
+                    }
+                    in[nin++] = i + b2;
+                }
+        }
+        for (; i < top; i++)
+            if (tag[i] == want) {
+                if (nin == in_cap) {
+                    size_t cap = in_cap ? in_cap * 2 : 65536;
+                    uint32_t *t = realloc(in, cap * sizeof *t);
+                    if (!t) abort();
+                    in = t, in_cap = cap;
+                }
+                in[nin++] = i;
+            }
+    }
+    for (size_t q = 0; q < nin; q++) {
+        if (q + 16 < nin) {
+            uint32_t j = in[q + 16];
+            __builtin_prefetch(&m->slots[j], 1);
+            __builtin_prefetch(&m->slot_tnext[j], 1);
+            __builtin_prefetch(&m->slot_tprev[j], 1);
+            __builtin_prefetch(&m->slot_xpa[j], 1);
+            __builtin_prefetch(&m->slot_site[j], 0);
+            __builtin_prefetch(&m->slot_stub[j], 0);
+            __builtin_prefetch(&m->slot_cond[j], 0);
+        }
+        if (q + 8 < nin) { /* the words rewritten: their slot entries are in cache by now */
+            uint32_t j = in[q + 8];
+            uint32_t *site = hv_slot_dec(m, m->slot_site[j]), *cond = hv_slot_dec(m, m->slot_cond[j]);
+            if (site) __builtin_prefetch((uint8_t *)site + r->rw_diff, 1);
+            if (cond) __builtin_prefetch((uint8_t *)cond + r->rw_diff, 1);
+        }
+        uint32_t idx = in[q];
         m->slot_tnext[idx] = 0;
         m->slot_tprev[idx] = 0;
         m->slot_tseg[idx] = 0;
