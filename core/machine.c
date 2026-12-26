@@ -22,7 +22,7 @@ static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT], hv_no_fast_resume;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC", "HV_REGIONS",
-    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA"};
+    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK"};
 
 /* Waiting and waking (dispatch.c, wait_for_interrupt): what the environment does not set. */
 static void wait_knobs_init(void) {
@@ -45,6 +45,7 @@ static void knobs_init(void) {
     if (!getenv("HV_IJC_PAGES")) hv_knob[HV_K_IJCPAGES] = 1;
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
     if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
+    if (!getenv("HV_TLBI_ACK")) hv_knob[HV_K_TLBIACK] = 1;
     if (!getenv("HV_SYNC_WAIT")) hv_knob[HV_K_SYNCWAIT] = 1;
     hv_no_fast_resume = getenv("HV_NO_FAST_RESUME") != NULL; /* here: hv_fast_resume may not call libc */
     if (!getenv("HV_FAST_EXC")) hv_knob[HV_K_FASTEXC] = 7;

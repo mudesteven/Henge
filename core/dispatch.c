@@ -1089,6 +1089,7 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(code_ijc[0]), RATE(code_ijc[1]), RATE(code_ijc[2]));
         fprintf(stderr, "  TLBIs left to other CPUs/s: raced %.0f, every address space's cached targets %.0f, big range %.0f, ASID or all %.0f\n",
                 RATE(posted_kind[0]), RATE(posted_kind[3]), RATE(posted_kind[1]), RATE(posted_kind[2]));
+        fprintf(stderr, "  a page's TLBI for another CPU/s: it had to leave its block first %.0f, it did not %.0f\n", RATE(tlbi_acks), RATE(tlbi_free));
         fprintf(stderr, "  remote drop races/s: walking %.0f, filling %.0f, during %.0f; walks of other pages let through %.0f\n", RATE(race_kind[0]), RATE(race_kind[1]), RATE(race_kind[2]),
                 RATE(race_other_page));
         {

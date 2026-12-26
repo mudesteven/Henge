@@ -201,6 +201,7 @@ static int user_entry(const HvCpu *cpu, uint32_t code) {
 }
 
 void hv_tlb_flush(HvCpu *cpu) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* what this CPU did through the entries comes before they go, for others that look (drop_remote_slot) */
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     if (cpu->m) cpu->m->stats.reset_why[0]++;
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
@@ -530,6 +531,7 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
 /* TTBR0 changed or an ASID was dropped: only user-half (TTBR0) translations go;
    the kernel's TTBR1 entries stay. */
 void hv_tlb_flush_user(HvCpu *cpu) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* what this CPU did through the entries comes before they go, for others that look (drop_remote_slot) */
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
@@ -985,28 +987,57 @@ static int walks_elsewhere(HvCpu *target, uint32_t s1, uint32_t s2, uint64_t va,
     return 1;
 }
 
-/* HV_REGIONS: may target be in the middle of accesses that rely on a check made through one of slot idx's entries for va?
-   They go on after the entry is gone, to the end of their cluster at most, so a TLBI of the page must have it leave its
-   block first. By the host pages it checked last (gaddend, never cleared: a page it is done with only costs the wait).
-   After the tags were dropped and a full fence: one that has yet to load a tag finds it gone. One between the tag and
-   the store to gaddend is missed, as a plain access between its check and its load or store always was. */
-static int hv_tlb_holds(const HvCpu *target, const uint8_t *host_page) {
-    for (int s = 0; s < 4; s++)
-        if (((__atomic_load_n(&target->gaddend[s], __ATOMIC_RELAXED) ^ (uint64_t)(uintptr_t)host_page) & 0x00ffffffffffc000ull) == 0) return 1;
-    return 0;
+/* A CPU past its check of an entry (or of a walk, in C) may still be about to load or store there, however long it is off
+   its core, and the TLBI is not over before it has: it must be seen to leave its block (hv_cpu_post, hv_cpu_sync). Only a CPU
+   that has an entry for the page can be there, or had one until
+   - it put something else in the entry's place itself: it was done with the old one by then, and the walk's walk_seq orders
+     the two for a CPU that sees the new one;
+   - another CPU dropped it, for a TLBI of its own. That one waits; drops_open, up before the tags go, says so until it is over.
+   An access that fills no entry (not RAM, a small guest page) is found by the log of walks.
+   *wait: 0, or HV_DROP_WAIT once target must be waited for, | HV_DROP_OPEN once this CPU counts in drops_open: both stay
+   over a drop tried again, which finds the entries gone. HV_TLBI_ACK: 1, this; 2, always wait; 0, never (wrong: to compare). */
+static void drop_tag(HvPerCpu *p, uint64_t *tag, uint64_t have, int *wait) {
+    if (!(*wait & HV_DROP_OPEN)) __atomic_add_fetch(&p->drops_open, 1, __ATOMIC_SEQ_CST);
+    *wait |= HV_DROP_OPEN | HV_DROP_WAIT;
+    __atomic_compare_exchange_n(tag, &have, HV_TLB_INVALID, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED); /* else target just put another there: a walk of its */
 }
 
-static int hv_tlb_held(const HvCpu *target, uint64_t va, uint32_t idx) {
-    if (target->m->regions <= 0) return 0;
-    for (int t = 0; t < 3; t++) { /* dropping leaves the addends */
+/* target's entries in slot idx for pages that lie in the span from va (by the low 56 bits). Returns whether one was for execution. */
+static int drop_remote_slot(HvCpu *target, uint32_t idx, uint64_t va, uint64_t span, int *wait) {
+    HvPerCpu *p = target->pc_state;
+    const uint64_t low = 0x00ffffffffffc000ull;
+    int fetched = 0;
+    for (int t = 0; t < 3; t++) {
         uint32_t code = hv_tlb_code(idx, t);
-        if (hv_tlb_holds(target, (const uint8_t *)(uintptr_t)(va + (uint64_t)target->tlb_r[code].addend)) ||
-            hv_tlb_holds(target, (const uint8_t *)(uintptr_t)(va + (uint64_t)target->tlb_w[code].addend))) return 1;
+        uint64_t *tag[3] = {&target->tlb_r[code].tag, &target->tlb_w[code].tag, &target->tlb_x[code]};
+        for (int k = 0; k < 3; k++) {
+            uint64_t have = __atomic_load_n(tag[k], __ATOMIC_RELAXED);
+            if (have == HV_TLB_INVALID) continue;
+            uint64_t page = k < 2 ? have + HV_TLB_ADJ : hv_exec_key(have, __atomic_load_n(&target->tlb_r[code].addend, __ATOMIC_RELAXED));
+            if ((((page & low) - (va & low)) & 0x00ffffffffffffffull) >= span) continue;
+            drop_tag(p, tag[k], have, wait);
+            fetched |= k == 2;
+        }
     }
-    return 0;
+    return fetched;
 }
 
-int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
+/* After the drops and a full fence. */
+static void drop_others(HvCpu *target, uint64_t va, uint64_t span, int *wait) {
+    HvPerCpu *p = target->pc_state;
+    if (__atomic_load_n(&p->drops_open, __ATOMIC_SEQ_CST) > (*wait & HV_DROP_OPEN ? 1u : 0u)) *wait |= HV_DROP_WAIT;
+    for (int k = 0; k < WALK_LOG; k++) {
+        uint64_t pg = __atomic_load_n(&p->walk_page[k], __ATOMIC_RELAXED);
+        if (pg != HV_WALK_ANY && ((pg - (va & WALK_PAGE_BITS)) & 0x00ffffffffffffffull) < span) *wait |= HV_DROP_WAIT;
+    }
+}
+
+/* The TLBI that *wait is about is over for target (it was waited for, if it had to be). */
+void hv_tlbi_drop_over(HvCpu *target, int wait) {
+    if (wait & HV_DROP_OPEN) __atomic_sub_fetch(&target->pc_state->drops_open, 1, __ATOMIC_SEQ_CST);
+}
+
+int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid, int *wait) {
     HvPerCpu *p = target->pc_state;
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
     /* mid-walk: it may be about to fill from the old table, unless the walk is of another page (and not a switch's) */
@@ -1015,15 +1046,10 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     if (c1 & 1) { if (target->m->stats_interval) target->m->stats.race_kind[1]++; return 0; } /* caching a block it may have looked up through the old mapping */
     if (!((va >> 55) & 1)) stash_drop_va(p, va, asid);
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
-    int fetched = 0; /* the target may be running code from the page: it must leave and look again */
-    for (int t = 0; t < 3; t++) { /* the slot whatever its tag byte, as hv_tlb_flush_va_asid does */
-        uint32_t code = hv_tlb_code(idx, t);
-        uint64_t x = __atomic_load_n(&target->tlb_x[code], __ATOMIC_RELAXED);
-        if (x != HV_TLB_INVALID && ((hv_exec_key(x, target->tlb_r[code].addend) ^ va) & 0x00ffffffffffc000ull) == 0) fetched = 1;
-        hv_tlb_drop_tags(target, code);
-    }
+    /* fetched: the target may be running code from the page: it must leave and look again */
+    int fetched = drop_remote_slot(target, idx, va, 1ull << HV_TLB_PAGE_BITS, wait);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (hv_tlb_held(target, va, idx)) return -1;
+    drop_others(target, va, 1ull << HV_TLB_PAGE_BITS, wait);
     /* Its cached branch targets in the page too: a cache fill checks the TLB
        entry first (hv_ijc_fill_checked), so one after this sees it gone, and one
        during it changed ijc_seq. */
@@ -1044,7 +1070,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
    walk_seq/ijc_seq window. Same answers: 1 done, 0 raced (try again), -1 only the target can do it. */
 static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid);
 
-int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid) {
+int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid, int *wait) {
     HvPerCpu *p = target->pc_state;
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
     if ((s1 & 1) && !walks_elsewhere(target, s1, s1, va, npages)) { if (target->m->stats_interval) target->m->stats.race_kind[0]++; return 0; }
@@ -1052,22 +1078,10 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
     if (c1 & 1) { if (target->m->stats_interval) target->m->stats.race_kind[1]++; return 0; }
     if (!((va >> 55) & 1)) stash_drop_range(p, va, npages, asid);
     int fetched = 0;
-    for (uint64_t i = 0; i < npages && i < HV_TLB_SIZE; i++) { /* past HV_TLB_SIZE pages the slots come round again */
-        uint32_t idx = (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1);
-        for (int t = 0; t < 3; t++) {
-            uint32_t code = hv_tlb_code(idx, t);
-            uint64_t x = __atomic_load_n(&target->tlb_x[code], __ATOMIC_RELAXED);
-            /* the slot whatever its tag, as for one page; fetched if it holds code from the range */
-            if (x != HV_TLB_INVALID) {
-                uint64_t off = ((hv_exec_key(x, target->tlb_r[code].addend) & 0x00ffffffffffc000ull) - (va & 0x00ffffffffffc000ull)) & 0x00ffffffffffffffull;
-                if (off < (npages << HV_TLB_PAGE_BITS)) fetched = 1;
-            }
-            hv_tlb_drop_tags(target, code);
-        }
-    }
+    for (uint64_t i = 0; i < npages && i < HV_TLB_SIZE; i++) /* past HV_TLB_SIZE pages the slots come round again */
+        fetched |= drop_remote_slot(target, (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1), va, npages << HV_TLB_PAGE_BITS, wait);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    for (uint64_t i = 0; i < npages && target->m->regions > 0; i++)
-        if (hv_tlb_held(target, va + (i << HV_TLB_PAGE_BITS), (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1))) return -1;
+    drop_others(target, va, npages << HV_TLB_PAGE_BITS, wait);
     for (uint64_t i = 0; i < npages; i++)
         if (!ijc_drop_va(target, va + (i << HV_TLB_PAGE_BITS), asid, 1)) return -1;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);

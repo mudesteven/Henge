@@ -439,7 +439,7 @@ int main(void) {
         p2->walk_page[(p2->walk_seq >> 1) & 7] = base + (3ull << 14);
         __atomic_store_n(&p2->walk_seq, p2->walk_seq | 1, __ATOMIC_SEQ_CST);
         checks++;
-        if (hv_tlbi_drop_remote_range(&cpu2, base, 64, 5) != 0) printf("  FAIL remote range ignored a page walk in progress\n"), failures++;
+        if (hv_tlbi_drop_remote_range(&cpu2, base, 64, 5, &(int){0}) != 0) printf("  FAIL remote range ignored a page walk in progress\n"), failures++;
         __atomic_store_n(&p2->walk_seq, p2->walk_seq + 1, __ATOMIC_SEQ_CST);
     }
 
@@ -463,7 +463,7 @@ int main(void) {
             uint64_t pg = cases[c].walked == ~0ull ? ~0ull : cases[c].walked & 0x00ffffffffffc000ull;
             p3->walk_page[(seq >> 1) & 7] = pg;
             __atomic_store_n(&p3->walk_seq, seq + 1, __ATOMIC_SEQ_CST);
-            int r = cases[c].range ? hv_tlbi_drop_remote_range(&cpu3, P, 2, 5) : hv_tlbi_drop_remote_va(&cpu3, P, 5);
+            int r = cases[c].range ? hv_tlbi_drop_remote_range(&cpu3, P, 2, 5, &(int){0}) : hv_tlbi_drop_remote_va(&cpu3, P, 5, &(int){0});
             __atomic_store_n(&p3->walk_seq, seq + 2, __ATOMIC_SEQ_CST);
             checks++;
             if ((r == 1) != cases[c].want) {
@@ -474,29 +474,32 @@ int main(void) {
         hv_knob[HV_K_WALKLOG] = 1;
     }
 
-    /* HV_REGIONS: a CPU that may still rely on a check of the page (gaddend: the host addresses it checked) must do the
-       drop itself, after leaving its block; one that checked another page need not. */
+    /* A page dropped from another CPU's TLB: that CPU must be waited for if it had an entry of any kind for it, or if another
+       CPU dropped one and is not done waiting; not for another page's entry in the slot, which stays. */
     {
         static HvCpu cpu4;
         hv_cpu_reset_index(&cpu4, &m, 1);
-        const uint64_t P = 0x100004000ull, H = 0x700000000ull; /* the page after P is at host page H */
-        for (int c = 0; c < 10; c++) {
-            int range = c & 1, on = c < 8, holds = c >> 1 & 1, write = c >> 2 & 1;
+        const uint64_t P = 0x100004000ull, V = P + 16384, H = 0x700000000ull; /* V, the page after P, is at host page H */
+        for (int c = 0; c < 24; c++) {
+            int range = c & 1, kind = (c >> 1) % 3, alias = c / 6 & 1, tagged = c / 12;
+            uint32_t code = hv_tlb_code((uint32_t)(V >> 14) & (HV_TLB_SIZE - 1), c % 3);
+            uint64_t page = (alias ? V + ((uint64_t)HV_TLB_SIZE << 14) : V) | (tagged ? 0x5aull << 56 : 0);
+            memset(cpu4.pc_state->walk_page, 0, sizeof cpu4.pc_state->walk_page);
             hv_tlb_flush(&cpu4);
-            uint32_t code = hv_tlb_code((uint32_t)((P >> 14) + 1) & (HV_TLB_SIZE - 1), 0);
-            HvTlbHalf *e = write ? &cpu4.tlb_w[code] : &cpu4.tlb_r[code];
-            e->tag = P + 16384 - HV_TLB_ADJ;
-            e->addend = (__typeof__(e->addend))(H - (P + 16384));
-            memset(cpu4.gaddend, 0, sizeof cpu4.gaddend);
-            cpu4.gaddend[c & 3] = (holds ? H : H + 16384) + 0x123;
-            m.regions = on ? 64 : 0;
-            int want = on && holds ? -1 : 1;
-            int r = range ? hv_tlbi_drop_remote_range(&cpu4, P, 2, 5) : hv_tlbi_drop_remote_va(&cpu4, P + 16384, 5);
+            cpu4.tlb_r[code].addend = cpu4.tlb_w[code].addend = (int64_t)(H - page);
+            uint64_t *tag = kind == 0 ? &cpu4.tlb_r[code].tag : kind == 1 ? &cpu4.tlb_w[code].tag : &cpu4.tlb_x[code];
+            uint64_t was = *tag = kind < 2 ? page - HV_TLB_ADJ : hv_exec_key(page, (int64_t)(H - page));
+            int w[3] = {0}, r[3], ok = 1;
+            for (int k = 0; k < 3; k++) { /* one CPU; another before that one is done; one after both are */
+                r[k] = range ? hv_tlbi_drop_remote_range(&cpu4, P, 2, 5, &w[k]) : hv_tlbi_drop_remote_va(&cpu4, V, 5, &w[k]);
+                if (k == 1) hv_tlbi_drop_over(&cpu4, w[0]), hv_tlbi_drop_over(&cpu4, w[1]);
+                ok &= r[k] == 1 && !!(w[k] & HV_DROP_WAIT) == (!alias && k < 2);
+            }
+            hv_tlbi_drop_over(&cpu4, w[2]);
             checks += 2;
-            if (r != want) printf("  FAIL remote drop %d of a page a check %s: %d\n", c, holds ? "holds" : "does not hold", r), failures++;
-            if (e->tag != HV_TLB_INVALID) printf("  FAIL remote drop %d left the entry\n", c), failures++;
+            if (!ok) printf("  FAIL remote drop %d: returned %d %d %d, wait %d %d %d\n", c, r[0], r[1], r[2], w[0], w[1], w[2]), failures++;
+            if (*tag != (alias ? was : HV_TLB_INVALID) || cpu4.pc_state->drops_open) printf("  FAIL remote drop %d: the entry or the count is not right\n", c), failures++;
         }
-        m.regions = 0;
     }
 
     /* HV_REVAL: a TLBI of everything keeps what the page tables still say and nothing else: live entries, entries put
