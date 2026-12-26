@@ -266,11 +266,13 @@ void hv_ijc_switch(HvCpu *cpu) {
     int asid = current_asid(cpu);
     ret_new(cpu, 0); /* a switch forgets the old process's returns: its frames miss once at worst */
     if (asid < 0) { /* no ASIDs to tell processes apart: a switch forgets the old one */
+        if (cpu->m && cpu->m->stats_interval) cpu->m->stats.cid_why[2]++;
         cpu->ijc_salt[0] = (uint64_t)fresh_cid(cpu) << 48;
         return;
     }
     uint64_t base = cpu->ttbr0_el1 & OA_MASK & ~1ull;
     if (!cpu->asid_cid[asid] || cpu->asid_base[asid] != base) {
+        if (cpu->m && cpu->m->stats_interval) cpu->m->stats.cid_why[cpu->asid_cid[asid] ? 1 : 0]++;
         cpu->asid_cid[asid] = fresh_cid(cpu);
         cpu->asid_base[asid] = base;
         cpu->cid_asid[cpu->asid_cid[asid]] = (uint16_t)asid;
@@ -1213,12 +1215,14 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             s = &p->stash[0];
             for (int i = 1; i < HV_STASHES; i++)
                 if (p->stash[i].used < s->used) s = &p->stash[i];
+            if (m->stats_interval) m->stats.stash_why[1]++;
         }
         __atomic_store_n(&s->ttbr0, old, __ATOMIC_SEQ_CST);
         s->saved_gen = __atomic_load_n(&s->gen, __ATOMIC_SEQ_CST);
         s->used = ++p->stash_clock;
         if (m->stats_interval) m->stats.stash_saves++;
     }
+    if (!s && m->stats_interval) m->stats.stash_why[0]++;
     uint32_t k = 0;
     if (n <= HV_USER_FILLS) {
         for (uint32_t i = 0; i < n; i++) {
@@ -1235,10 +1239,13 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             if (user_entry(cpu, c)) hv_tlb_clear(cpu, c);
     }
     if (s) s->n = k;
+    if (m->stats_interval) m->stats.stash_why[3] += k;
 
+    int kept = 0;
     for (int i = 0; i < HV_STASHES; i++) {
         HvTlbStash *r = &p->stash[i];
         if (r->ttbr0 != now) continue;
+        kept = 1;
         int fresh = __atomic_load_n(&r->gen, __ATOMIC_SEQ_CST) == r->saved_gen;
         __atomic_store_n(&r->ttbr0, 0, __ATOMIC_SEQ_CST); /* used up either way: the live TLB has them now */
         if (!fresh) {
@@ -1275,5 +1282,6 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
         if (m->stats_interval) m->stats.stash_entries += r->n;
         break;
     }
+    if (!kept && m->stats_interval) m->stats.stash_why[2]++;
     walk_end(cpu);
 }

@@ -23,8 +23,40 @@ static int poison_on(void) {
 
 /* Was this code translated before? (hashed, approximate). Cleared on a full flush or eviction so the diagnostic
    counts retranslations in the current cache window rather than saturating. */
-static uint64_t seen_va[1 << 18], seen_vapa[1 << 18];
-static void reset_retrans(void) { memset(seen_va, 0, sizeof seen_va); memset(seen_vapa, 0, sizeof seen_vapa); }
+static uint64_t seen_va[1 << 18], seen_vapa[1 << 18], seen_pa[1 << 18];
+static void reset_retrans(void) { memset(seen_va, 0, sizeof seen_va); memset(seen_vapa, 0, sizeof seen_vapa); memset(seen_pa, 0, sizeof seen_pa); }
+
+/* HV_SEEN_STATS=1 (measuring, 160 MB): why each block was translated, over the whole run: unlike the counters above,
+   never cleared, so blocks that were evicted and are wanted again show as such. Filters of 2^28 bits (hashed: a few in
+   a hundred too many "seen" after ten million blocks). Called under the translation lock. */
+enum { WHY_EVICTED, WHY_GEN, WHY_FLAGS, WHY_PA, WHY_VA, WHY_NEW, WHY_COUNT };
+static uint64_t *seen_ever[5];
+static int seen_ever_hit(int f, uint64_t key) {
+    key ^= key >> 29;
+    uint32_t h = (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 36);
+    int hit = seen_ever[f][h >> 6] >> (h & 63) & 1;
+    seen_ever[f][h >> 6] |= 1ull << (h & 63);
+    return hit;
+}
+static int why_translated(const HvBlock *b, const uint32_t *code) {
+    static int on = -1;
+    if (on < 0) {
+        on = getenv("HV_SEEN_STATS") && atoi(getenv("HV_SEEN_STATS"));
+        for (int f = 0; f < 5 && on; f++)
+            if (!(seen_ever[f] = calloc(1u << 22, 8))) on = 0;
+    }
+    if (!on) return -1;
+    const uint64_t K = 0xc2b2ae3d27d4eb4full, L = 0x165667b19e3779f9ull;
+    uint64_t text = b->ninsns; /* the guest instructions themselves */
+    for (uint32_t i = 0; i < b->ninsns; i++) text = (text ^ code[i]) * K, text ^= text >> 31;
+    uint64_t at = (b->va >> 2) * K ^ (b->pa >> 2) * L;
+    int same = seen_ever_hit(0, (at ^ b->flags) * K ^ b->gen);
+    int gen = seen_ever_hit(1, (at ^ b->flags) * L);
+    int flags = seen_ever_hit(2, at);
+    int pa = seen_ever_hit(3, (text ^ b->flags) * L ^ (b->va >> 2) * K);
+    int va = seen_ever_hit(4, (text ^ b->flags) * L ^ ((b->va >> 2) & 4095) * K); /* the same place in some 16 KB page */
+    return same ? WHY_EVICTED : gen ? WHY_GEN : flags ? WHY_FLAGS : pa ? WHY_PA : va ? WHY_VA : WHY_NEW;
+}
 
 void hv_flush_blocks(HvMachine *m) {
     m->stats.block_flushes++;
@@ -474,6 +506,16 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         uint32_t hp = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
         if (seen_va[hv >> 6] >> (hv & 63) & 1) m->stats.retrans_va++;
         if (seen_vapa[hp >> 6] >> (hp & 63) & 1) m->stats.retrans_vapa++;
+        uint32_t hq = (uint32_t)(((pa >> 2) ^ (uint64_t)flags << 50 ^ (uint64_t)gen * 0xc2b2ae3d27d4eb4full) * 0x9e3779b97f4a7c15ull >> 40);
+        int again_pa = seen_pa[hq >> 6] >> (hq & 63) & 1, again_va = seen_va[hv >> 6] >> (hv & 63) & 1;
+        int reg = (va >> 55) & 1 ? 0 : va - 0x180000000ull < 0x180000000ull ? 1 : 2; /* kernel, shared region, elsewhere */
+        if (again_pa) m->stats.retrans_pa++;
+        m->stats.tr_region[reg][0]++;
+        int why = why_translated(b, code);
+        if (why >= 0) m->stats.tr_why[reg][why]++;
+        if (again_pa && !again_va) m->stats.tr_region[reg][1]++; /* the same physical code, at another address */
+        if (again_va && !again_pa) m->stats.tr_region[reg][2]++; /* the same address, other physical code */
+        seen_pa[hq >> 6] |= 1ull << (hq & 63);
         seen_va[hv >> 6] |= 1ull << (hv & 63);
         seen_vapa[hp >> 6] |= 1ull << (hp & 63);
     }
@@ -918,9 +960,9 @@ static void print_stats(HvCpu *cpu, int force) {
     hv_stats_collect(m); /* the counters each CPU keeps to itself (HvPerCpu.blocks, .hot) */
 #define RATE(f) ((double)(s->f - last.f) / dt)
     fprintf(stderr,
-            "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
+            "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%% pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
             "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (blocks %.0f, exits %.0f, icache %.0f), %.0fK blocks dropped, %.0fK exits unchained), chained %.0f/s (%.0f/s to the next block, %.0f/s out of reach) ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
-            (double)(now - start_t) / 24e6, RATE(blocks) / 1e6, RATE(translations), 100.0 * RATE(retrans_va) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_vapa) / (RATE(translations) + 1e-9), 100.0 * (double)(s->translate_ticks - last.translate_ticks) / (double)(now - last_t), RATE(translated_insns) / (RATE(translations) + 1e-9), RATE(translated_words) / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
+            (double)(now - start_t) / 24e6, RATE(blocks) / 1e6, RATE(translations), 100.0 * RATE(retrans_va) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_vapa) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_pa) / (RATE(translations) + 1e-9), 100.0 * (double)(s->translate_ticks - last.translate_ticks) / (double)(now - last_t), RATE(translated_insns) / (RATE(translations) + 1e-9), RATE(translated_words) / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3,
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
             100.0 * (double)(s->wfi_ticks - last.wfi_ticks) / (double)(now - last_t), RATE(block_flushes), RATE(flush_smc),
@@ -1003,6 +1045,13 @@ static void print_stats(HvCpu *cpu, int force) {
                     RATE(sync_phase[0]), RATE(sync_phase[1]), RATE(sync_phase[2]), RATE(sync_phase[3]), RATE(sync_phase[4]), RATE(sync_phase[5]));
             (void)l;
         }
+        fprintf(stderr, "  translated/s by VA (same physical code seen at another VA; same VA, other code): kernel %.0f (%.0f; %.0f), shared region %.0f (%.0f; %.0f), other user %.0f (%.0f; %.0f)\n",
+                RATE(tr_region[0][0]), RATE(tr_region[0][1]), RATE(tr_region[0][2]), RATE(tr_region[1][0]), RATE(tr_region[1][1]), RATE(tr_region[1][2]),
+                RATE(tr_region[2][0]), RATE(tr_region[2][1]), RATE(tr_region[2][2]));
+        if (seen_ever[0])
+            for (int r = 0; r < 3; r++)
+                fprintf(stderr, "  why translated/s, %s: evicted before %.0f, page changed %.0f, other flags %.0f, same code at another PA %.0f, at another VA %.0f, new %.0f\n",
+                        r == 0 ? "kernel" : r == 1 ? "shared region" : "other user", RATE(tr_why[r][0]), RATE(tr_why[r][1]), RATE(tr_why[r][2]), RATE(tr_why[r][3]), RATE(tr_why[r][4]), RATE(tr_why[r][5]));
         fprintf(stderr, "  light lookups failed/s: odd %.0f, filters full %.0f, no mapping %.0f, no block yet %.0f; walked %.0fK/s\n",
                 RATE(light_fail[0]), RATE(light_fail[1]), RATE(light_fail[2]), RATE(light_fail[3]), RATE(light_walks) / 1e3);
         fprintf(stderr, "  big user-range TLBIs/s: %.0f TLB only in the range, %.0f with no cached targets to drop; big kernel ranges %.0f\n",
@@ -1055,6 +1104,8 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(ijc_light) / 1e3, RATE(xchained));
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
                 s->stash_hits - last.stash_hits ? (double)(s->stash_entries - last.stash_entries) / (s->stash_hits - last.stash_hits) : 0.0);
+        fprintf(stderr, "  switches that saved nothing %.0f/s, saved over a kept one %.0f/s, found none kept %.0f/s; %.0f entries saved each; fresh branch-cache ids: none yet %.0f/s, another table base %.0f/s, no ASID %.0f/s\n",
+                RATE(stash_why[0]), RATE(stash_why[1]), RATE(stash_why[2]), RATE(stash_saves) > 0 ? RATE(stash_why[3]) / RATE(stash_saves) : 0.0, RATE(cid_why[0]), RATE(cid_why[1]), RATE(cid_why[2]));
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
                 RATE(tlb_miss_kind[0]) / 1e3, RATE(tlb_miss_kind[1]) / 1e3, RATE(tlb_miss_kind[2]) / 1e3, RATE(tlb_miss_kind[3]) / 1e3);
         fprintf(stderr, "  slow mem causes K/s: mmio %.0f code-page write %.0f page end %.0f tlb miss %.0f other %.0f entry-but-tag %.0f\n",

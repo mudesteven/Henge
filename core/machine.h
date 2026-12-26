@@ -89,6 +89,8 @@ typedef struct HvStats {
     uint64_t refills;
     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
     uint64_t stash_saves, stash_hits, stash_entries; /* user TLB entries kept across process switches */
+    uint64_t cid_why[3];      /* fresh branch-cache ids given at a process switch: the ASID had none (new, dropped or reset), its table base changed, no ASIDs */
+    uint64_t stash_why[4];    /* switches that saved nothing (too many entries), saved over a kept one, found none kept; user entries saved */
     uint64_t code_protects;   /* pages that became code (every CPU's TLB scanned for writable entries) */
     uint64_t tlb_miss_kind[4]; /* TLB misses: EL0 empty, EL0 other page there, EL1 empty, EL1 other page there */
     uint64_t stash_stale;     /* process switches that found the stash dropped by a TLBI meanwhile */
@@ -127,7 +129,8 @@ typedef struct HvStats {
     uint64_t why[6];          /* dispatcher entries by cause: chain fill, kick, exception/sysreg, interrupt, cached target, cache miss */
     uint64_t miss_kind[7];    /* cache misses by the branch that missed: RET, BR/BLR, B/BL, conditional, MSR, other, unknown */
     uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
-    uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
+    uint64_t retrans_va, retrans_vapa, retrans_pa, tr_region[3][3]; /* translations of a VA (and VA+PA) translated before: diagnostics */
+    uint64_t tr_why[3][6];   /* HV_SEEN_STATS: by the same regions, why (WHY_ in dispatch.c) */
     uint64_t helper[12];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
