@@ -375,8 +375,17 @@ void hv_vm_destroy(void) {
 
 static void *kicker_thread(void *unused) {
     (void)unused;
+    int quiet = 0; /* rounds in a row without a CPU running */
     while (!atomic_load(&kicker_stopped)) {
         usleep(1000);
+        int busy = 0;
+        for (int i = 0; i < m.ncpus; i++) busy |= __atomic_load_n(&m.percpu[i].active, __ATOMIC_RELAXED);
+        quiet = busy ? 0 : quiet + 1;
+        if (quiet >= 3 && hv_knob[HV_K_KICK_REST]) {
+            hv_kicker_rest(&m, &kicker_stopped);
+            quiet = 0;
+            continue;
+        }
         hv_machine_kick_all(&m);
     }
     return NULL;
@@ -494,6 +503,7 @@ static int all_saving(void) {
 
 int hv_vm_finish_pause(void) {
     atomic_store(&kicker_stopped, 1);
+    hv_kicker_go(&m);
     for (int i = 1; i < ncpus; i++)
         if (secondary_started[i]) pthread_join(secondary_threads[i], NULL);
     if (kicker_started) pthread_join(kicker, NULL);
@@ -604,6 +614,7 @@ static void *cpu0_thread(void *unused) {
        CPU 0 can also leave for a fatal execution error. */
     hv_machine_halt(&m, HV_HALT_HOST);
     atomic_store(&kicker_stopped, 1);
+    hv_kicker_go(&m);
     for (int i = 1; i < ncpus; i++)
         if (secondary_started[i]) pthread_join(secondary_threads[i], NULL);
     if (kicker_started) pthread_join(kicker, NULL);
@@ -650,6 +661,7 @@ failed:
     pthread_attr_destroy(&attr);
     hv_machine_halt(&m, HV_HALT_HOST);
     atomic_store(&kicker_stopped, 1);
+    hv_kicker_go(&m);
     for (int i = 1; i < ncpus; i++)
         if (secondary_started[i]) pthread_join(secondary_threads[i], NULL);
     memset(secondary_started, 0, sizeof secondary_started);

@@ -1,5 +1,5 @@
 /* Wakeups between CPUs: tokens go round a ring of CPUs as IPIs, each CPU asleep in WFI until one arrives. A wakeup
-   lost anywhere (hv_cpu_wake against wait_for_interrupt, the GIC) stops a token: the CPUs of the
+   lost anywhere (hv_cpu_wake against wait_for_interrupt, the GIC, the kicker's rest) stops a token: the CPUs of the
    ring sleep 20 s at a time here, so nothing but the wakeup gets it going again. */
 #include "dispatch.h"
 #include "exception.h"
@@ -39,11 +39,14 @@ static void *device(void *unused) { /* wakes CPU 0 and pokes the others at odd m
     return NULL;
 }
 
+static _Atomic uint64_t kicks, rests;
 static void *kicker(void *unused) { /* as host/vm.c's, impatient */
     (void)unused;
     while (!atomic_load(&stop_all)) {
         usleep(50);
+        if (hv_knob[HV_K_KICK_REST]) hv_kicker_rest(&m, &stop_all), rests++;
         hv_machine_kick_all(&m);
+        kicks++;
     }
     return NULL;
 }
@@ -55,7 +58,7 @@ static void round_trip(const char *name, int exact, int futex, int adapt, int na
     memcpy(ram, wake_program, (size_t)(wake_program_end - wake_program));
     if (hv_machine_init(&m, 4 << 20)) exit(1);
     hv_knob[HV_K_WFI_EXACT] = exact, hv_knob[HV_K_WFI_FUTEX] = futex, hv_knob[HV_K_WFI_ADAPT] = adapt;
-    hv_knob[HV_K_GIC_NARROW] = narrow, hv_knob[HV_K_WFI_CAP] = 20000;
+    hv_knob[HV_K_GIC_NARROW] = narrow, hv_knob[HV_K_WFI_CAP] = 20000, hv_knob[HV_K_KICK_REST] = 1;
     hv_machine_add_ram(&m, CODE, 32768, ram, 0);
     gic = hv_gicv3_create(&m, 0x10000000, 0x10010000);
     m.tick = m.timer_tick = tick;
@@ -103,6 +106,7 @@ static void round_trip(const char *name, int exact, int futex, int adapt, int na
     }
     if (exact && !noise && m.stats.wfi_end[4] > 100) printf("  FAIL: wakeups without an interrupt\n"), failures++;
     atomic_store(&stop_all, 1);
+    hv_kicker_go(&m);
     pthread_join(kick, NULL);
     if (noise) pthread_join(dev, NULL);
     hv_machine_halt(&m, HV_HALT_HOST);
@@ -111,6 +115,40 @@ static void round_trip(const char *name, int exact, int futex, int adapt, int na
     if (mach_absolute_time() - h0 > 24000000ull * 3) printf("  FAIL: a CPU slept through the halt\n"), failures++;
     hv_machine_free(&m);
     free(gic);
+}
+
+/* A CPU that runs without ever leaving its block must still be kicked: the kicker's rest ends when it starts. */
+static void kicker_wakes(void) {
+    static uint32_t *code;
+    code = aligned_alloc(16384, 16384);
+    code[0] = 0x14000000; /* b . */
+    int bad = 0;
+    for (int round = 0; round < 300 && !bad; round++) {
+        if (hv_machine_init(&m, 4 << 20)) exit(1);
+        hv_machine_add_ram(&m, CODE, 16384, code, 1);
+        hv_cpu_reset_index(&cpus[0], &m, 0);
+        cpus[0].pc = CODE;
+        atomic_store(&stop_all, 0);
+        kicks = rests = 0;
+        pthread_t kick, t;
+        pthread_create(&kick, NULL, kicker, NULL);
+        usleep((useconds_t)(round * 7 % 300));
+        pthread_create(&t, NULL, run_cpu, &cpus[0]);
+        uint64_t t0 = mach_absolute_time();
+        while (!m.percpu[0].active && mach_absolute_time() - t0 < 24000000) usleep(20);
+        uint64_t k0 = kicks;
+        t0 = mach_absolute_time();
+        while (kicks < k0 + 3 && mach_absolute_time() - t0 < 12000000) usleep(50); /* its rest is 1 s at most */
+        bad = kicks < k0 + 3;
+        atomic_store(&stop_all, 1);
+        hv_kicker_go(&m);
+        pthread_join(kick, NULL);
+        hv_machine_halt(&m, HV_HALT_HOST);
+        pthread_join(t, NULL);
+        hv_machine_free(&m);
+    }
+    if (bad) printf("  FAIL: the kicker rested while a CPU ran\n"), failures++;
+    free(code);
 }
 
 int main(void) {
@@ -124,6 +162,7 @@ int main(void) {
                          set[k][3] ? "narrow " : "", timers ? "timers " : "", noise ? "noise" : "");
                 round_trip(name, set[k][0], set[k][1], set[k][2], set[k][3], timers, noise, secs);
             }
+    kicker_wakes();
     printf("Wakeups: %d failures\n", failures);
     return failures != 0;
 }

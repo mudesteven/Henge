@@ -345,6 +345,7 @@ typedef struct HvMachine {
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
     int ncpus;
     int watchers;            /* CPUs watching for a wakeup instead of sleeping (HV_WFI_ADAPT) */
+    int kicker_resting;      /* the 1 ms kicker sleeps until a CPU runs again (HV_KICK_REST) */
     HvPerCpu percpu[HV_MAX_CPUS];
     /* With more than one CPU, only the holder of this runs guest code (a fair
        ticket lock, handed over at every kick and while a CPU sleeps). */
@@ -479,7 +480,7 @@ int hv_ic_ivau_drops(void);
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
 enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_JITSEGS, HV_K_FASTEXC,
-    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_COUNT };
+    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_COUNT };
 /* HV_FAST_EXC, a sum of: SVC and ERET through the light helper; the virtual timer's registers too; a timer found due
    at an exception or return raised at once. */
 enum { HV_FASTEXC_EXC = 1, HV_FASTEXC_TIMER = 2, HV_FASTEXC_DUE = 4 };
@@ -532,6 +533,9 @@ void hv_cpu_wake(HvCpu *cpu);
 /* The kernel's compare-and-wait on a 32-bit word: sleep while *addr == value, at most timeout_us (0: no limit). */
 void hv_word_wait(void *addr, uint32_t value, uint32_t timeout_us);
 void hv_word_wake(void *addr);
+/* The 1 ms kicker: sleep until a CPU runs, if none does. */
+void hv_kicker_rest(HvMachine *m, const _Atomic int *stop);
+void hv_kicker_go(HvMachine *m);
 /* Make it leave its block at the next checked exit, without waking it from WFI. */
 void hv_cpu_kick(HvCpu *cpu);
 
