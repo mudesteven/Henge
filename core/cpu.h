@@ -37,7 +37,7 @@ typedef struct HvTlbHalf {
    - when an entry of that table goes or changes, by whatever makes it do so (hv_tlb_set, hv_site_drop);
    - when another CPU dropped one from outside: it asks (HV_REQ_SITES) and waits, as it must for the entry (hv_tlbi_drop_remote_va);
    - an entry that only gave way to another page's in its slot leaves its copies, which are still right. From then on
-     (sites_loose) any TLBI may be about one of them. */
+     sites_loose has the page's bit (hv_site_bits), and a TLBI of a page with that bit may be about one of them. */
 typedef struct HvSite { uint64_t page; int64_t addend; } HvSite;
 #define HV_SITES 1024
 
@@ -140,7 +140,7 @@ typedef struct HvCpu {
     uint64_t stack_page __attribute__((aligned(128))); /* 0x580 */
     int64_t stack_addend;    /* 0x588 */
     uint64_t sites_used;     /* 0x590: not 0 once translated code has put something in sites */
-    uint32_t sites_loose;    /* 0x598 */
+    uint64_t sites_loose;    /* 0x598 */
     HvSite sites[HV_SITES] __attribute__((aligned(128))); /* 0x600 */
     /* 0x4600: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing. Each entry (by its code,
@@ -389,6 +389,14 @@ static inline void hv_stack_drop(HvCpu *cpu) {
     __atomic_store_n(&cpu->stack_page, HV_TLB_INVALID, __ATOMIC_RELAXED);
 }
 
+/* The bits of sites_loose for the pages in the span from va (by the low 56 bits: tagged addresses). */
+static inline uint64_t hv_site_bits(uint64_t va, uint64_t span) {
+    uint64_t first = (va & 0x00ffffffffffffffull) >> HV_TLB_PAGE_BITS, last = ((va & 0x00ffffffffffffffull) + span - 1) >> HV_TLB_PAGE_BITS, bits = 0;
+    if (last - first >= 64) return ~0ull;
+    for (uint64_t p = first; p <= last; p++) bits |= 1ull << ((p ^ p >> 6 ^ p >> 14 ^ p >> 20) & 63); /* p >> 14: pages of one slot differ from there on */
+    return bits;
+}
+
 static inline void hv_site_drop(HvCpu *cpu) {
     if (!cpu->sites_used) return;
     for (int i = 0; i < HV_SITES; i++) cpu->sites[i].page = HV_TLB_INVALID;
@@ -402,7 +410,7 @@ static inline void hv_tlb_set(HvCpu *cpu, uint32_t code, HvTlbEntry v) {
         uint64_t other = v.read_tag != HV_TLB_INVALID ? v.read_tag : v.write_tag; /* neither: cleared, or now for execution only */
         if (other == HV_TLB_INVALID || other == cpu->tlb_r[code].tag) hv_site_drop(cpu);
         else {
-            cpu->sites_loose = 1;
+            __atomic_store_n(&cpu->sites_loose, cpu->sites_loose | hv_site_bits(cpu->tlb_r[code].tag + HV_TLB_ADJ, 1), __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_RELEASE); /* seen by whoever sees the entry replaced (drop_others) */
         }
     }

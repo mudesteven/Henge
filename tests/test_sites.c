@@ -74,8 +74,9 @@ int main(void) {
     const uint64_t P = VA + 2 * PAGE;
     static const char *const how[] = {"hv_tlb_flush", "hv_tlb_flush_all", "hv_tlb_flush_va", "hv_tlb_flush_va_page", "hv_tlb_flush_user", "hv_tlb_flush_user_range",
                                       "a remote drop of the page", "a remote drop of a range", "hv_tlb_switch_user", "TLBI VAE1", "TLBI RVAE1", "TLBI ASIDE1", "TLBI VMALLE1"};
-    for (int reval = 0; reval < 2; reval++) for (int k = 0; k < 13; k++) for (int loose = 0; loose < 2; loose++) for (int gone = 0; gone < 2; gone++) {
-        int n = reval << 3 | loose << 1 | gone;
+    for (int exact = 0; exact < 2; exact++) for (int reval = 0; reval < 2; reval++) for (int k = 0; k < 13; k++) for (int loose = 0; loose < 2; loose++) for (int gone = 0; gone < 2; gone++) {
+        int n = exact << 4 | reval << 3 | loose << 1 | gone;
+        hv_knob[HV_K_TLBIEXACT] = exact;
         hv_knob[HV_K_REVAL] = reval;
         tables(pt, PT), tables(pt2, PT2);
         cpu.ttbr0_el1 = PT;
@@ -88,6 +89,10 @@ int main(void) {
             *t = desc(5); /* no TLBI: a load that remembers its page may go on with it, and this one does */
             check(go(0, P, 64) == 0x15 && cpu.x[3] == word(1, 64), "a page remembered beyond its entry", n);
             *t = was;
+            /* TLBIs of pages that are not the one remembered beyond its entry leave the sites, and nobody waits for them */
+            int w = 0;
+            hv_tlb_flush_va(&cpu, P + PAGE), hv_tlb_flush_va(&cpu, 0xfffffe0000000000ull + 2 * PAGE); /* the second: of its slot, too */
+            check(hv_tlbi_drop_remote_va(&cpu, P + 3 * PAGE, 0, &w) == 1 && !w && cpu.sites_used, "another page's TLBI", n);
         }
         uint64_t *t = leaf(k == 8 ? pt2 : pt, P);
         *t = gone ? 0 : desc(3);
