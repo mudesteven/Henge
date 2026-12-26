@@ -8,6 +8,7 @@ import UIKit
 /// Documents/henge-autopilot-once.txt is renamed to henge-autopilot.txt and followed, so the next
 /// launch runs nothing. Put the files there with devicectl device copy to. One command per line,
 /// picking up lines added later while it runs:
+///   pref KEY VALUE     set an app setting (true/false, a number, or text)
 ///   jit                turn JIT on with built-in StikJIT, as Turn On JIT does, and wait for it
 ///   mac [NAME]         start that Mac (the one used last without a name) once JIT is on
 ///   wait SECONDS
@@ -63,6 +64,12 @@ enum Autopilot {
         let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
         let arg = parts.count > 1 ? parts[1] : ""
         switch parts[0] {
+        case "pref": // "pref henge.instantResume true": a Bool, Int or String setting, as the app reads it
+            let kv = arg.split(separator: " ", maxSplits: 1).map(String.init)
+            guard kv.count == 2 else { HengeLog.log("autopilot", "pref KEY VALUE"); break }
+            let value: Any = kv[1] == "true" ? true : kv[1] == "false" ? false : Int(kv[1]).map { $0 as Any } ?? kv[1]
+            UserDefaults.standard.set(value, forKey: kv[0])
+            HengeLog.log("autopilot", "pref \(kv[0]) = \(value)")
         case "jit":
             // Turn JIT on as Turn On JIT does, then wait for it (up to 2 minutes).
             if !JITBootstrap.ready {
