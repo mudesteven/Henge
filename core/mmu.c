@@ -215,6 +215,7 @@ void hv_tlb_flush(HvCpu *cpu) {
         memset(cpu->tlb_w, 0x80, sizeof cpu->tlb_w);
         memset(cpu->tlb_x, 0x80, sizeof cpu->tlb_x);
     }
+    hv_stack_drop(cpu);
     cpu->nuser_fills = 0;
     cpu->nkernel_fills = 0;
     hv_tlb_stash_drop(cpu, -1);
@@ -393,7 +394,10 @@ static int reval_live(HvCpu *cpu, uint32_t code, WalkCache *wc) {
     }
     /* Only ever "invalid" is stored: another CPU may be dropping a tag this very moment, which must not come back. */
     if (now.read_tag != e.read_tag) __atomic_store_n(&cpu->tlb_r[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
-    if (now.write_tag != e.write_tag) __atomic_store_n(&cpu->tlb_w[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+    if (now.write_tag != e.write_tag) {
+        __atomic_store_n(&cpu->tlb_w[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+        hv_stack_drop(cpu);
+    }
     if (now.exec_tag != e.exec_tag) __atomic_store_n(&cpu->tlb_x[code], HV_TLB_INVALID, __ATOMIC_RELAXED);
     return 1;
 }
@@ -609,12 +613,18 @@ int hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
         HvTlbHalf *w = &cpu->tlb_w[c - 1];
         if (maps_writable(w, host_page)) w->tag = HV_TLB_INVALID;
     }
+    if (h) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        hv_stack_drop(cpu);
+    }
     return h != 0;
 }
 
 void hv_tlb_protect_code(HvCpu *cpu, const uint8_t *host_page) {
     for (uint32_t c = 0; c < HV_TLB_CODES; c++)
         if (maps_writable(&cpu->tlb_w[c], host_page)) cpu->tlb_w[c].tag = HV_TLB_INVALID;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    hv_stack_drop(cpu);
 }
 
 /* Forget one salt's cached targets in one 16 KB page. A page's 4096 possible
@@ -843,7 +853,10 @@ static void write_hint(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
 static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
     write_hint(cpu, ram, pg, code);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) cpu->tlb_w[code].tag = HV_TLB_INVALID;
+    if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
+        cpu->tlb_w[code].tag = HV_TLB_INVALID;
+        hv_stack_drop(cpu);
+    }
 }
 
 /* HV_KVA_HIST (measuring, for a kernel fastmem window): which kernel VAs get TLB fills, per GB from the bottom of xnu's
@@ -1023,6 +1036,8 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
         hv_tlb_drop_tags(target, code);
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    hv_stack_drop(target);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (hv_tlb_held(target, va, idx)) return -1;
     /* Its cached branch targets in the page too: a cache fill checks the TLB
        entry first (hv_ijc_fill_checked), so one after this sees it gone, and one
@@ -1065,6 +1080,8 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
             hv_tlb_drop_tags(target, code);
         }
     }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    hv_stack_drop(target);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     for (uint64_t i = 0; i < npages && target->m->regions > 0; i++)
         if (hv_tlb_held(target, va + (i << HV_TLB_PAGE_BITS), (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1))) return -1;

@@ -62,6 +62,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->stats.block_flushes++;
     m->anyva = hv_knob[HV_K_ANYVA];
     m->regions = hv_knob[HV_K_REGIONS];
+    m->stack = hv_knob[HV_K_STACK];
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     reset_retrans();
     for (int i = 0; i < m->ncpus; i++)

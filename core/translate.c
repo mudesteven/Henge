@@ -1103,7 +1103,47 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
    and stand-ins for guest registers kept in the HvCpu. */
 static void translate_grouped(Emit *e, const HvMemOp *op, const Group *g, int role) {
     uint32_t held = HV_CPU_GADDEND + 8 * g->slot;
-    if (role == 1) {
+    if (role == 1 && op->rn == 31 && e->m->stack && !(e->flags & HV_BLOCK_EL1)) {
+        /* HV_STACK: the page the stack was last in, no TLB lookup. Both ends must be in it: there is no slot here to tell the
+           page below from this one, as a lookup's does. As a write entry's, which the guest may read through too. */
+        int64_t len = g->hi - g->lo;
+        int at = 6;
+        if (g->lo) put_add_imm(e, 6, 31, g->lo);
+        else at = 31;
+        put(e, LDR_X(7, 28, HV_CPU_STACK_PAGE));
+        put(e, LDR_X(15, 28, HV_CPU_STACK_ADDEND));
+        put(e, at == 31 ? 0xcb206000u | 7 << 16 | 31 << 5 | 7 : SUB_X(7, 6, 7));               /* x7 = the offset in the page */
+        put(e, at == 31 ? 0x8b206000u | 15 << 16 | 31 << 5 | 15 : ADD_LSL(15, 6, 15, 0));
+        put_add_imm(e, 6, 7, len - 1);
+        put(e, 0xaa000000u | 7 << 16 | 6 << 5 | 6);                                            /* orr x6, x6, x7 */
+        put(e, UBFM_X(6, 6, HV_TLB_PAGE_BITS, 63));
+        uint32_t to_miss = e->n;
+        put(e, CBNZ_X(6));
+        put(e, STR_X(15, 28, held));
+        /* A miss fills it for the next time and does these accesses one by one. An entry that is not valid, or another page's,
+           is no harm: it will not match. */
+        int p0 = e->in_cold;
+        if (!p0) cold_on(e);
+        link_here(e, to_miss, p0);
+        if (g->lo) put_add_imm(e, 6, 31, g->lo);
+        else put(e, ADD_SP_TO(6));
+        uint32_t tlb = put_tlb_slot(e, 7, 6, 0, 1);
+        put(e, LDR_X(6, 7, tlb));
+        put(e, LDR_X(15, 7, tlb + 8));
+        put(e, STR_X(15, 28, HV_CPU_STACK_ADDEND));
+        put_add_imm(e, 15, 6, HV_TLB_ADJ);
+        put(e, STR_X(15, 28, HV_CPU_STACK_PAGE));
+        put(e, 0xd5033bbf);                                                                    /* dmb ish: see hv_stack_drop */
+        put(e, LDR_X(15, 7, tlb));
+        put(e, 0xca000000u | 15 << 16 | 6 << 5 | 6);                                           /* eor x6, x6, x15 */
+        uint32_t to_same = e->n;
+        put(e, 0xb4000000u | 6);                                                               /* cbz x6 */
+        put(e, STR_X(15, 28, HV_CPU_STACK_PAGE));                                              /* dropped meanwhile: x15 is HV_TLB_INVALID */
+        patch_branch(&e->w[to_same], (int64_t)e->n - to_same);
+        put(e, B_OP);
+        put_ool(e, (Ool){.kind = OOL_COPY, .pc = e->cur_i});
+        if (!p0) cold_off(e);
+    } else if (role == 1) {
         int64_t len = g->hi - g->lo;
         int at = 6; /* the register with the range's first address */
         if (g->lo) put_add_imm(e, 6, op->rn, g->lo); /* ADD and SUB (immediate) read SP as register 31 */
@@ -2180,8 +2220,9 @@ static void link_cold(Emit *e, uint32_t at, uint32_t target) {
 static void emit_ool(Emit *e) {
     for (uint32_t i = 0; i < e->nool; i++) {
         Ool *o = &e->ool[i];
-        if (o->kind == OOL_COPY) { /* always from the hot part */
-            plink(e, o->at, 0, e->cl_at[o->pc], !e->flat);
+        if (o->kind == OOL_COPY) {
+            if (o->cold) /* a stack check's miss */ link_cold(e, o->at, e->cl_at[o->pc]);
+            else plink(e, o->at, 0, e->cl_at[o->pc], !e->flat);
             continue;
         }
         o->start = e->n;

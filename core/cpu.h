@@ -125,7 +125,12 @@ typedef struct HvCpu {
     uint64_t amair_el1;      /* 0x568 */
     uint64_t mpidr;          /* 0x570 */
     uint64_t cntv_cval;      /* 0x578 */
-    /* 0x580: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
+    /* HV_STACK: the page the EL0 stack was last seen in, for one check without a TLB lookup: its VA and addend. Always a copy
+       of a live write entry of TLB table 0: whatever drops, narrows or replaces one of those drops this (hv_stack_drop). Only
+       this CPU fills it, in translated code (translate_grouped); others only ever store HV_TLB_INVALID in stack_page. */
+    uint64_t stack_page __attribute__((aligned(128))); /* 0x580 */
+    int64_t stack_addend;    /* 0x588 */
+    /* 0x600: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing. Each entry (by its code,
        hv_tlb_code) is in three arrays, each table-major: loads read only tlb_r, stores only tlb_w, so the
        lines a stream of loads pulls in hold eight pages each and nothing loads never use. The addend is in
@@ -137,7 +142,7 @@ typedef struct HvCpu {
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x580 - HV_TLB_BYTES];
+    char ret_pad[HV_CPU_RET_TAB - 0x600 - HV_TLB_BYTES];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -240,7 +245,9 @@ typedef struct HvCpu {
 #define HV_CPU_SPSEL       0x3fc
 #define HV_CPU_SP_EL1      0x398
 #define HV_CPU_IJC_TAB     0x440
-#define HV_CPU_TLB         0x580
+#define HV_CPU_STACK_PAGE  0x580
+#define HV_CPU_STACK_ADDEND 0x588
+#define HV_CPU_TLB         0x600
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
@@ -278,6 +285,8 @@ _Static_assert(offsetof(HvCpu, fpcr) == HV_CPU_FPCR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, fpsr) == HV_CPU_FPSR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_routine) == HV_CPU_HELPER, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, stack_page) == HV_CPU_STACK_PAGE, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, stack_addend) == HV_CPU_STACK_ADDEND, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_r) == HV_CPU_TLB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_w) == HV_CPU_TLB + HV_TLB_W_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_x) == HV_CPU_TLB + HV_TLB_X_OFF, "HvCpu layout");
@@ -357,11 +366,19 @@ static inline HvTlbEntry hv_tlb_get(const HvCpu *cpu, uint32_t code) {
 }
 static inline HvTlbEntry hv_tlb_at(const HvCpu *cpu, uint32_t slot, int table) { return hv_tlb_get(cpu, hv_tlb_code(slot, table)); }
 
+/* After dropping or changing a TLB write entry (whichever: it costs its owner one refill). From another CPU there must be a full
+   fence between the two, against the refill's: store stack_page, fence, look at the entry again. Either that look sees the
+   entry gone, or this store comes after the refill's. */
+static inline void hv_stack_drop(HvCpu *cpu) {
+    __atomic_store_n(&cpu->stack_page, HV_TLB_INVALID, __ATOMIC_RELAXED);
+}
+
 /* Put a whole entry at code: the addend into both halves, whatever the tags (C reads tlb_r's). */
 static inline void hv_tlb_set(HvCpu *cpu, uint32_t code, HvTlbEntry v) {
     cpu->tlb_r[code] = (HvTlbHalf){v.read_tag, v.addend};
     cpu->tlb_w[code] = (HvTlbHalf){v.write_tag, v.addend};
     cpu->tlb_x[code] = v.exec_tag;
+    hv_stack_drop(cpu);
 }
 
 /* Empty the entry at code (what memset(0x80) left in the old single array: every word HV_TLB_INVALID). */
@@ -369,7 +386,8 @@ static inline void hv_tlb_clear(HvCpu *cpu, uint32_t code) {
     hv_tlb_set(cpu, code, (HvTlbEntry){HV_TLB_INVALID, HV_TLB_INVALID, HV_TLB_INVALID, (int64_t)HV_TLB_INVALID});
 }
 
-/* Another CPU dropping the entry at code (racing its owner's reads): just the tags, each one atomic. */
+/* Another CPU dropping the entry at code (racing its owner's reads): just the tags, each one atomic. A full fence and
+   hv_stack_drop must follow. */
 static inline void hv_tlb_drop_tags(HvCpu *cpu, uint32_t code) {
     __atomic_store_n(&cpu->tlb_r[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
     __atomic_store_n(&cpu->tlb_w[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
