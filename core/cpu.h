@@ -204,7 +204,7 @@ typedef struct HvCpu {
        its ASID a fresh id. Ids only grow until they run out, then the tables
        are cleared. */
     uint16_t asid_cid[65536];
-    uint16_t cid_asid[65536]; /* --stats: the ASID a user id was given to (to tell live tags from dead ones) */
+    uint16_t cid_asid[65536]; /* the ASID a user id was given to: it is live while asid_cid there still names it */
     /* The translation table base asid_cid[ASID] was given under: an ASID back with another table (xnu gives one hardware
        ASID to more than one address space, and may follow a switch between them with a whole-TLB flush rather than one
        by ASID) gets a fresh id, as the TLB stashes are keyed by the whole TTBR0. */
@@ -300,6 +300,7 @@ typedef struct HvCpu {
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
 #define HV_IJC_BITS 18
 #define HV_UCODE_BITS 18
+#define HV_PAGE_IDS_BITS 16
 #define HV_IJC_TABLE_BYTES ((1u << HV_IJC_BITS) * 16)
 
 _Static_assert(offsetof(HvCpu, sp) == HV_CPU_SP, "HvCpu layout");

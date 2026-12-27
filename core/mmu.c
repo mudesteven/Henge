@@ -202,12 +202,19 @@ static int user_entry(const HvCpu *cpu, uint32_t code) {
     return !((entry_va(&e) >> 55) & 1);
 }
 
+static void tlb_empty(HvCpu *cpu);
+
 void hv_tlb_flush(HvCpu *cpu) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST); /* what this CPU did through the entries comes before they go, for others that look (drop_remote_slot) */
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     if (cpu->m) cpu->m->stats.reset_why[0]++;
     hv_ijc_reset(cpu, 0); /* mappings changed: branch targets cached by VA are no longer trusted */
     hv_ijc_reset(cpu, 1);
+    tlb_empty(cpu);
+    hv_tlb_stash_drop(cpu, -1);
+}
+
+static void tlb_empty(HvCpu *cpu) {
     /* Only the entries filled since the last flush can be valid (both logs, unless one ran over). */
     uint32_t nu = cpu->nuser_fills, nk = cpu->nkernel_fills;
     if (!hv_knob[HV_K_FLUSHALL] && nu <= HV_USER_FILLS && nk <= HV_KERNEL_FILLS) {
@@ -222,7 +229,6 @@ void hv_tlb_flush(HvCpu *cpu) {
     hv_site_drop(cpu);
     cpu->nuser_fills = 0;
     cpu->nkernel_fills = 0;
-    hv_tlb_stash_drop(cpu, -1);
 }
 
 /* Clear the tables of one half (user tables are the even flags values, kernel ones odd). */
@@ -258,6 +264,7 @@ static void ucode_clear(HvPerCpu *m) {
     if (m) m->last_fill[0] = 0;
     if (m && m->ucode) memset(m->ucode, 0, (sizeof *m->ucode) << HV_UCODE_BITS);
     if (m && m->cid_head) memset(m->cid_head, 0, 65536 * sizeof *m->cid_head);
+    if (m && m->page_head) memset(m->page_head, 0, (1u << HV_PAGE_IDS_BITS) * sizeof *m->page_head);
     if (m) m->ucode_count = 0;
 }
 
@@ -267,6 +274,10 @@ static int ucode_has(HvPerCpu *m, uint32_t cid, uint64_t va) {
         if (m->ucode[i] == key) return 1;
         if (!m->ucode[i]) return 0;
     }
+}
+
+static uint32_t *page_chain(HvPerCpu *m, uint64_t va) {
+    return &m->page_head[(((va >> HV_TLB_PAGE_BITS) & 0xffffffffffull) * 0x9e3779b97f4a7c15ull) >> (64 - HV_PAGE_IDS_BITS)];
 }
 
 /* A target in va's page (user: of the current user id; kernel: id 0) is about to be cached, the page being at host now.
@@ -297,6 +308,11 @@ void hv_ucode_add(HvCpu *cpu, uint64_t va, uint64_t host) {
         m->ucode_host[i] = host;
         m->ucode_next[i] = m->cid_head[cid];
         m->cid_head[cid] = i + 1;
+        if (!kernel) {
+            uint32_t *head = page_chain(m, va);
+            m->page_next[i] = *head;
+            *head = i + 1;
+        }
         __atomic_store_n(&m->ucode[i], key, __ATOMIC_RELEASE);
         m->ucode_count++;
         return;
@@ -376,6 +392,18 @@ static int ran_page(HvPerCpu *p, uint64_t va) {
     return !p || (__atomic_load_n(w, __ATOMIC_RELAXED) & bit) != 0;
 }
 
+static int page_global(HvPerCpu *p, uint64_t va, uint64_t npages);
+
+/* What is kept because the page tables still have it (HV_REVAL) may be of a page that was the process's own when it was filled and
+   is global now: a TLBI naming another ASID must find that out, as after a fill. Returns 1 if it was not known: the caller walks
+   again, since such a TLBI may have come in between and not seen the note. */
+static int global_now(HvPerCpu *p, uint64_t va, const HvWalk *w) {
+    if ((w->fsc && (w->fsc & ~3u) != HV_FSC_PERMISSION(0)) || w->ng || (va >> 55) & 1 || page_global(p, va, 1)) return 0;
+    global_note(p, va);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return 1;
+}
+
 /* May one of the npages user pages from va be one? */
 static int page_global(HvPerCpu *p, uint64_t va, uint64_t npages) {
     if (!npages) return 0;
@@ -428,6 +456,7 @@ static HvTlbEntry reval_entry(HvCpu *cpu, HvTlbEntry e, int table, WalkCache *wc
     int data = e.read_tag != HV_TLB_INVALID || e.write_tag != HV_TLB_INVALID;
     HvWalk w;
     walk_cached(cpu, va, data ? HV_ACC_READ : HV_ACC_EXEC, table ? 1 : 0, table == 2, &w, wc);
+    if (global_now(cpu->pc_state, va, &w)) walk(cpu, va, data ? HV_ACC_READ : HV_ACC_EXEC, table ? 1 : 0, table == 2, &w, NULL);
     if (w.fsc && (w.fsc & ~3u) != HV_FSC_PERMISSION(0)) return none; /* a permission fault: r, w and x say what is left */
     if (w.block_size < (1ull << HV_TLB_PAGE_BITS)) return none;
     HvRam *ram = ram_of(cpu->m, w.pa);
@@ -476,6 +505,7 @@ static void ijc_reval(HvCpu *cpu, uint32_t cid) {
         if (!cid) va |= 0xffc0000000000000ull; /* the key keeps bits 53..14 */
         HvWalk w;
         walk_cached(cpu, va, HV_ACC_EXEC, cid ? 0 : 1, 0, &w, &wc);
+        if (global_now(p, va, &w)) walk(cpu, va, HV_ACC_EXEC, 0, 0, &w, NULL);
         n++;
         if (!w.fsc && w.block_size >= (1ull << HV_TLB_PAGE_BITS)) {
             HvRam *ram = ram_of(cpu->m, w.pa);
@@ -509,7 +539,9 @@ void hv_tlb_flush_all(HvCpu *cpu) {
     WalkCache wc;
     walk_cache_init(&wc);
     uint32_t nu = cpu->nuser_fills, nk = cpu->nkernel_fills, ku = 0, kk = 0;
-    if (nu <= HV_USER_FILLS && nk <= HV_KERNEL_FILLS) {
+    if (hv_knob[HV_K_REVAL] == 2) {
+        tlb_empty(cpu); /* what is used again is walked for then */
+    } else if (nu <= HV_USER_FILLS && nk <= HV_KERNEL_FILLS) {
         /* The logs, written over as they are read, with each code once: a slot filled again is in them again, in the
            kernel's too if it went from a user page to a kernel one or back. */
         uint64_t seen[HV_TLB_CODES / 64];
@@ -720,7 +752,31 @@ static void ijc_clear_page(HvCpu *cpu, uint64_t page, int kernel, uint64_t salt,
 
 /* One user page in every address space (TLBI VAAE1, a page's code changing): each live user id's targets in it, as the
    (id, page) set has them. HV_ALLASID=0, or ids given out that are not all known: the whole user half starts over. */
+/* The same by the page's chain (HV_PAGE_IDS), whether or not the ids given out are all known. An id that is no process's any more
+   never is again until the set is emptied (fresh_cid): it leaves the chain here. */
+static void ijc_clear_page_ids(HvCpu *cpu, uint64_t page) {
+    HvPerCpu *p = cpu->pc_state;
+    uint64_t want = (page >> HV_TLB_PAGE_BITS) & 0xffffffffffull, n = 0;
+    for (uint32_t *at = page_chain(p, page); *at;) {
+        uint32_t i = *at - 1;
+        uint64_t key = p->ucode[i] - 1;
+        uint32_t cid = (uint32_t)(key >> 40);
+        n++;
+        if (cpu->asid_cid[cpu->cid_asid[cid]] != cid) {
+            *at = p->page_next[i];
+            continue;
+        }
+        if ((key & 0xffffffffffull) == want) ijc_clear_page(cpu, page, 0, (uint64_t)cid << 48, 1);
+        at = &p->page_next[i];
+    }
+    if (cpu->m && cpu->m->stats_interval) cpu->m->stats.page_drops++, cpu->m->stats.page_ids += n;
+}
+
 static void ijc_clear_page_all(HvCpu *cpu, uint64_t page) {
+    if (hv_knob[HV_K_PAGEIDS]) {
+        ijc_clear_page_ids(cpu, page);
+        return;
+    }
     if (!hv_knob[HV_K_ALLASID] || cpu->nasid_log > HV_ASID_LOG) {
         if (cpu->m) cpu->m->stats.reset_why[5]++;
         hv_ijc_reset(cpu, 0);
@@ -1403,6 +1459,10 @@ void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v) {
     }
     if (current_asid(cpu) < 0) {
         ijc_clear_page(cpu, page, 0, cpu->ijc_salt[0], 1);
+        return;
+    }
+    if (hv_knob[HV_K_PAGEIDS]) {
+        ijc_clear_page_ids(cpu, page);
         return;
     }
     if (cpu->nasid_log > HV_ASID_LOG) { /* the ids given out are not all known: start the user half over */
