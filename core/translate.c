@@ -72,6 +72,7 @@ typedef struct {
 #define MAX_GROUPS 8
 #define GROUP_SLOTS 4
 #define GROUP_SPAN 4096   /* bytes one group may cover */
+_Static_assert(GROUP_SPAN <= HV_TLB_REACH, "no address may hit an empty TLB entry (hv_tlb_empty)");
 #define GROUP_INSNS 48    /* and instructions */
 typedef struct {
     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
