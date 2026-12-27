@@ -255,6 +255,9 @@ typedef struct HvPerCpu {
        flush barrier). tlb_live: active and not itself waiting for acks, i.e. it
        may be using TLB entries right now. */
     int active, tlb_live;
+    /* The global user pages (nG clear: macOS's shared region) it ever mapped, by the low 18 bits of the page number, and
+       the lowest and highest. A TLBI that names an ASID drops them for every one (page_global). */
+    uint64_t global_pages[1 << 12], global_lo, global_hi;
     uint32_t drops_open;         /* CPUs that dropped entries of its TLB from outside and have not seen it leave its block since (hv_tlbi_drop_remote_va) */
     uint32_t ack_waiters;        /* CPUs asleep in hv_cpu_sync waiting for ack_seq to move (HV_SYNC_WAIT) */
     uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */

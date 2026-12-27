@@ -64,6 +64,7 @@ static inline __attribute__((always_inline)) void leaf(const HvCpu *cpu, uint64_
         out->fsc = HV_FSC_ACCESS(level);
         return;
     }
+    out->ng = desc >> 11 & 1;
     int ap = (desc >> 6) & 3;
     int uxn = ((desc >> 54) & 1) | uxn_table;
     int pxn = ((desc >> 53) & 1) | pxn_table;
@@ -91,7 +92,7 @@ static inline __attribute__((always_inline)) void walk(HvCpu *cpu, uint64_t va, 
     if (!(sctlr & 1)) {
         /* MMU off: flat, everything allowed. Data is Device-nGnRnE, fetches Normal. */
         out->pa = va;
-        out->r = out->w = out->x = 1;
+        out->r = out->w = out->x = out->ng = 1; /* not global: no TLB entry outlives the MMU coming on */
         out->block_size = 1ull << 30;
         out->attr = acc == HV_ACC_EXEC ? 0xff : 0x00;
         return;
@@ -337,6 +338,36 @@ static int ret_new_remote(HvCpu *cpu, int kernel) {
 }
 
 static void ijc_reval(HvCpu *cpu, uint32_t cid);
+
+/* ---- global user pages ----
+   A TLBI by VA or range that names an ASID drops a global page's translation too, whatever the ASID. But what is kept per
+   process (entries put aside, cached branch targets) is dropped for the ASID named only: enough for a page of its own. So
+   note the global pages mapped, and drop those for every process. */
+static uint64_t page_number(uint64_t va) { return (va & 0x00ffffffffffffffull) >> HV_TLB_PAGE_BITS; } /* tagged addresses: by the low 56 bits */
+
+static void global_note(HvPerCpu *p, uint64_t va) { /* before the page's entry, inside its walk: a TLBI after sees it, one meanwhile races */
+    uint64_t n = page_number(va), *w = &p->global_pages[n >> 6 & 4095], bit = 1ull << (n & 63);
+    if (!(*w & bit)) __atomic_store_n(w, *w | bit, __ATOMIC_RELAXED);
+    if (n < p->global_lo) __atomic_store_n(&p->global_lo, n, __ATOMIC_RELAXED);
+    if (n > p->global_hi) __atomic_store_n(&p->global_hi, n, __ATOMIC_RELAXED);
+}
+
+/* May one of the npages user pages from va be one? */
+static int page_global(HvPerCpu *p, uint64_t va, uint64_t npages) {
+    if (!npages) return 0;
+    uint64_t first = page_number(va), last = first + npages - 1;
+    uint64_t lo = __atomic_load_n(&p->global_lo, __ATOMIC_RELAXED), hi = __atomic_load_n(&p->global_hi, __ATOMIC_RELAXED);
+    if (first < lo) first = lo;
+    if (last > hi) last = hi;
+    if (first > last) return 0;
+    if (last - first >= 1u << 18) return 1;
+    for (uint64_t n = first; n <= last; n = (n | 63) + 1) {
+        uint64_t bits = __atomic_load_n(&p->global_pages[n >> 6 & 4095], __ATOMIC_RELAXED) >> (n & 63);
+        if ((n | 63) > last) bits &= ~0ull >> (63 - (last - n));
+        if (bits) return 1;
+    }
+    return 0;
+}
 
 void hv_ijc_switch(HvCpu *cpu) {
     int asid = current_asid(cpu);
@@ -668,6 +699,12 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
     int kernel = (va >> 55) & 1;
     HvMachine *m = cpu->m;
     HvPerCpu *p = cpu->pc_state;
+    if (!kernel && asid >= 0 && m && p && page_global(p, va, 1)) { /* every process's, whichever is named */
+        if (remote) return 0; /* the target does all of it, what it put aside too */
+        m->stats.reset_why[2]++;
+        hv_ijc_drop_code_page(cpu, va & ~(uint64_t)PAGE_MASK);
+        return 1;
+    }
     {   /* A return may lead into the page. For the kernel only if it is code the CPU has run;
            xnu remaps data all the time and its code hardly ever. For a process only if it is the
            one running: a switch forgets the returns of the others anyway. */
@@ -739,7 +776,10 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
     /* Tagged addresses may sit in any slot's tag byte, so check by the low 56 bits. */
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     hv_ijc_drop_va(cpu, va, asid);
-    if (!((va >> 55) & 1)) hv_tlb_stash_drop(cpu, asid);
+    if (!((va >> 55) & 1)) {
+        hv_tlb_stash_drop(cpu, asid);
+        if (cpu->pc_state && asid >= 0 && page_global(cpu->pc_state, va, 1)) stash_drop_va(cpu->pc_state, va, -1);
+    }
     clear_va(cpu, va, idx);
 }
 
@@ -770,6 +810,16 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
         m->stats.reset_why[5]++;
         hv_ijc_reset(cpu, 0);
         return;
+    }
+    HvPerCpu *pcs = cpu->pc_state;
+    if (current_asid(cpu) >= 0 && page_global(pcs, va, ((va + len - 1) >> HV_TLB_PAGE_BITS) - (va >> HV_TLB_PAGE_BITS) + 1)) {
+        /* Other processes' too: xnu sends one for the whole shared region, naming a dead process, whose pages are nearly all
+           still mapped. So walk for what is cached (ijc_reval), the running process's now, the others' when they run next. */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST); /* the walks come after whatever led to the TLBI */
+        ret_new(cpu, 0);
+        pcs->ijc_epoch++;
+        uint32_t cid = (uint32_t)(cpu->ijc_salt[0] >> 48);
+        if (cid) ijc_reval(cpu, cid);
     }
     if (asid == current_asid(cpu) || current_asid(cpu) < 0) ret_new(cpu, 0);
     uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
@@ -889,6 +939,7 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     if (page_pa < ram->pa || page_pa + PAGE_MASK + 1 - ram->pa > ram->size) return;
     uint64_t pg = (page_pa - ram->pa) >> HV_TLB_PAGE_BITS;
     uint64_t page_va = va & ~PAGE_MASK;
+    if (!w->ng && !((va >> 55) & 1) && cpu->pc_state) global_note(cpu->pc_state, va);
     int table = hv_tlb_table(cpu, el);
     uint32_t slot = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     uint32_t code = hv_tlb_code(slot, table);
@@ -1384,6 +1435,7 @@ static void stash_drop(HvPerCpu *p, int asid) {
    the target's stashes too, under the same walk_seq check as stash_drop; they only ever write tags
    (never an addend), so a restore racing it reads each entry whole or with a tag gone. */
 static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid) {
+    if (asid >= 0 && page_global(p, va, 1)) asid = -1;
     if (asid < 0 && hv_knob[HV_K_REVAL]) { /* every address space: walked again when brought back, not searched now */
         stash_drop(p, -1);
         return;
@@ -1438,6 +1490,11 @@ static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid
 
 void hv_tlb_stash_drop(HvCpu *cpu, int asid) {
     if (cpu->pc_state) stash_drop(cpu->pc_state, asid);
+}
+
+void hv_tlb_stash_drop_global(HvCpu *cpu, uint64_t va, uint64_t len) {
+    uint64_t npages = ((va + len - 1) >> HV_TLB_PAGE_BITS) - (va >> HV_TLB_PAGE_BITS) + 1;
+    if (cpu->pc_state && page_global(cpu->pc_state, va, npages)) stash_drop_range(cpu->pc_state, va, npages, -1);
 }
 
 static HvRam *ram_of_host(HvMachine *m, const uint8_t *host) {
