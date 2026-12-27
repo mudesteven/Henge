@@ -1,6 +1,7 @@
 /* HV_MEMSTAT, see memstat.h. Built without SIMD, and the fill calls nothing: hv_tlb_refill runs with the guest's SIMD
    registers live. */
 #include "memstat.h"
+#include "mmu.h"
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -16,9 +17,14 @@ static const char *const names[HV_MR_COUNT] = {"mapped before counting", "shared
 
 typedef struct Rec { /* a page of one address space, from its first fill to the TLBI that ends it */
     uint64_t va, pa, n, told; /* n: accesses (told: at the last report) */
-    uint32_t next, anext, aprev, asid, fills;
+    uint32_t next, anext, aprev, asid, fills, proc;
     uint8_t region, w;
 } Rec;
+#define NPROC 8192u   /* processes, by where their page tables are: an ASID may be several's, and change */
+#define NPIECE 32768u /* (process, 512 MB of its addresses) pairs */
+#define PIECE_BITS 29
+typedef struct { uint64_t base, n[2]; } Proc;          /* accesses to its own pages: since the last report, before that */
+typedef struct { uint64_t key, n[2]; } Piece;          /* of them, to what a window would hold (windowed), by place: key = process << 32 | VA >> 29 */
 typedef struct { uint64_t n, seen; } Slot; /* n: only translated code writes it */
 typedef struct {
     Slot slot[2][HV_TLB_CODES]; /* loads, stores: as tlb_r and tlb_w lie (HV_TLB_W_OFF). Only table 0's are touched. */
@@ -30,7 +36,9 @@ _Static_assert(sizeof(Slot) == sizeof(HvTlbHalf) && sizeof(Slot) * HV_TLB_CODES 
 static struct {
     Rec rec[NREC];
     uint32_t hash[NHASH], asid_head[GLOBAL + 1];
-    uint64_t asid_n[GLOBAL + 1]; /* since the last report, of pages that ended */
+    Proc proc[NPROC];
+    Piece piece[NPIECE];
+    uint64_t begun_r[HV_MR_COUNT], all_ms;
     uint32_t free, used;
     int lock;
     uint64_t lost, ended[HV_MR_COUNT][NBUCKET], ended_n[HV_MR_COUNT][NBUCKET], ended_fills[HV_MR_COUNT], ended_now, begun_now, fills_now, restores_now, alls;
@@ -68,6 +76,38 @@ static uint32_t find(uint32_t asid, uint64_t va) { /* without the lock: records 
     return 0;
 }
 
+static int windowed(int region) { return region == HV_MR_HEAP || region == HV_MR_PROG_RW || region == HV_MR_STACK; }
+
+static uint32_t proc_of(uint64_t ttbr0) { /* locked. 0: too many */
+    uint64_t base = ttbr0 & 0x0000fffffffffffeull;
+    uint32_t h = (uint32_t)((base >> 6) * 0x9e3779b97f4a7c15ull >> 51);
+    for (int t = 0; t < 64; t++, h = (h + 1) % NPROC) {
+        if (!h) continue;
+        if (!S->proc[h].base) S->proc[h].base = base;
+        if (S->proc[h].base == base) return h;
+    }
+    S->lost++;
+    return 0;
+}
+
+/* What the page got since this was last asked goes to its process, and to the piece of addresses it is in. Locked. */
+static void credit(Rec *e) {
+    uint64_t n = __atomic_load_n(&e->n, __ATOMIC_RELAXED), d = n - e->told;
+    e->told = n;
+    if (!d || e->asid == GLOBAL || !e->proc) return;
+    S->proc[e->proc].n[0] += d;
+    if (!windowed(e->region)) return;
+    uint64_t key = (uint64_t)e->proc << 32 | e->va >> PIECE_BITS;
+    uint32_t h = (uint32_t)(key * 0x9e3779b97f4a7c15ull >> 49);
+    for (int t = 0; t < 256; t++, h = (h + 1) % NPIECE) {
+        if (!S->piece[h].key) S->piece[h].key = key;
+        if (S->piece[h].key != key) continue;
+        S->piece[h].n[0] += d;
+        return;
+    }
+    S->lost++;
+}
+
 static void end(HvMachine *m, uint32_t r) { /* locked */
     Rec *e = &S->rec[r];
     uint32_t code = (uint32_t)(e->va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
@@ -85,7 +125,7 @@ static void end(HvMachine *m, uint32_t r) { /* locked */
     uint64_t n = __atomic_load_n(&e->n, __ATOMIC_RELAXED);
     int b = bucket(n);
     S->ended[e->region][b]++, S->ended_n[e->region][b] += n, S->ended_fills[e->region] += e->fills;
-    S->asid_n[e->asid] += n - e->told;
+    credit(e);
     S->ended_now++;
     e->va = ~0ull;
     e->anext = S->free, S->free = r; /* next stays: a reader may be on it */
@@ -114,7 +154,10 @@ void hv_memstat_fill(HvCpu *cpu, uint32_t code, uint64_t va, uint64_t pa, int w,
         r = find(asid, va); /* another CPU may have been here meanwhile */
         if (r && (S->rec[r].pa != pa || (S->rec[r].w && !w))) end(cpu->m, r), r = 0; /* mapped anew */
         if (r) {
-            if (w && !S->rec[r].w) S->rec[r].w = 1, S->rec[r].region = (uint8_t)region; /* the same page, now writable too */
+            if (w && !S->rec[r].w) { /* the same page, now writable too */
+                credit(&S->rec[r]);
+                S->rec[r].w = 1, S->rec[r].region = (uint8_t)region;
+            }
         } else {
             r = S->free;
             if (r) S->free = S->rec[r].anext;
@@ -124,12 +167,13 @@ void hv_memstat_fill(HvCpu *cpu, uint32_t code, uint64_t va, uint64_t pa, int w,
                 Rec *e = &S->rec[r];
                 uint32_t h = hash_of(va);
                 e->va = va, e->pa = pa, e->n = e->told = 0, e->asid = asid, e->fills = 0, e->w = (uint8_t)w, e->region = (uint8_t)region;
+                e->proc = ng ? proc_of(cpu->ttbr0_el1) : 0;
                 e->aprev = 0, e->anext = S->asid_head[asid];
                 if (e->anext) S->rec[e->anext].aprev = r;
                 S->asid_head[asid] = r;
                 __atomic_store_n(&e->next, S->hash[h], __ATOMIC_RELEASE);
                 __atomic_store_n(&S->hash[h], r, __ATOMIC_RELEASE);
-                S->begun_now++;
+                S->begun_now++, S->begun_r[region]++;
             }
         }
         unlock();
@@ -204,6 +248,7 @@ void hv_memstat_cpu(HvCpu *cpu) {
 }
 
 void hv_memstat_setup(HvMachine *m) {
+    int was = m->memstat;
     m->memstat = 0;
     if (hv_knob[HV_K_MEMSTAT] <= 0) return;
     if (!S) {
@@ -217,7 +262,10 @@ void hv_memstat_setup(HvMachine *m) {
     m->memstat = 1;
     m->sites = m->gsites = m->stack = m->regions = 0;
     for (int i = 0; i < m->ncpus; i++)
-        if (m->cpus[i]) hv_memstat_cpu(m->cpus[i]);
+        if (m->cpus[i]) {
+            hv_memstat_cpu(m->cpus[i]);
+            if (!was) hv_tlb_flush(m->cpus[i]); /* turned on as the Mac runs: every page is filled again, and so known */
+        }
 }
 
 static void fold_all(HvMachine *m) {
@@ -236,6 +284,69 @@ void hv_memstat_get(HvMachine *m, int region, uint64_t *loads, uint64_t *stores,
     fold_all(m);
     *loads = total(m, region, 0), *stores = total(m, region, 1);
     for (int b = 0; b < NBUCKET; b++) *ended += S->ended[region][b];
+}
+
+/* The two processes with the most accesses to pages of their own (now: since the last report, else since counting began), and
+   where those to windowed regions went. Locked. */
+typedef struct { uint32_t proc; uint64_t n, own, at[2], got[2], at2[2], got2[2]; } Busy; /* n: all; own: windowed; the best two pieces of 512 MB, of 1 GB */
+static uint64_t since(const uint64_t n[2], int now) { return now ? n[0] : n[0] + n[1]; }
+static void best(uint64_t at[2], uint64_t got[2], uint64_t where, uint64_t n) {
+    if (n > got[0]) at[1] = at[0], got[1] = got[0], at[0] = where, got[0] = n;
+    else if (n > got[1]) at[1] = where, got[1] = n;
+}
+static uint64_t busiest(Busy b[2], int now) { /* and what every process had together */
+    uint64_t sum = 0;
+    for (int k = 0; k < 2; k++) b[k] = (Busy){0};
+    for (uint32_t p = 1; p < NPROC; p++) {
+        uint64_t n = since(S->proc[p].n, now);
+        sum += n;
+        if (n > b[0].n) b[1] = b[0], b[0].proc = p, b[0].n = n;
+        else if (n > b[1].n) b[1].proc = p, b[1].n = n;
+    }
+    for (int k = 0; k < 2 && b[k].proc; k++) {
+        static uint64_t at[1024], got[1024]; /* its pieces */
+        uint32_t c = 0;
+        for (uint32_t i = 0; i < NPIECE; i++)
+            if (S->piece[i].key >> 32 == b[k].proc) {
+                uint64_t n = since(S->piece[i].n, now), v = S->piece[i].key & 0xffffffffu;
+                b[k].own += n;
+                best(b[k].at, b[k].got, v, n);
+                if (n && c < 1024) at[c] = v, got[c++] = n;
+            }
+        for (uint32_t i = 0; i < c; i++) { /* the halves of 1 GB together, once */
+            uint64_t n = got[i];
+            int second = 0;
+            for (uint32_t j = 0; j < c; j++)
+                if (j != i && at[j] >> 1 == at[i] >> 1) n += got[j], second |= j < i;
+            if (!second) best(b[k].at2, b[k].got2, at[i] >> 1, n);
+        }
+    }
+    return sum;
+}
+int hv_memstat_cover(HvMachine *m, int which, int pieces, int gb) {
+    Busy b[2];
+    fold_all(m);
+    lock();
+    for (uint32_t i = 1; i <= S->used; i++)
+        if (S->rec[i].va != ~0ull) credit(&S->rec[i]);
+    busiest(b, 0);
+    unlock();
+    const uint64_t *got = gb ? b[which].got2 : b[which].got;
+    return b[which].own ? (int)((got[0] + (pieces > 1 ? got[1] : 0)) * 100 / b[which].own) : -1;
+}
+
+#define U(x) (unsigned long long)(x)
+#define PCT(a, b) U((b) ? (a) * 100 / (b) : 0)
+/* What decides on a window, on lines of their own: when is "last interval" or "TOTAL". */
+static void print_busy(const char *when, uint64_t all, uint64_t w, uint64_t begun, const Busy b[2], uint64_t own, uint64_t ms) {
+    fprintf(stderr, "memstat: %s, %llu s: %llu M accesses; heap + program writable + stack %llu%% of them, on %llu page mappings begun%s", when, U(ms / 1000), U(all / 1000000), PCT(w, all), U(begun),
+            begun ? "" : "\n");
+    if (begun) fprintf(stderr, ", %llu accesses a mapping\n", U(w / begun));
+    fprintf(stderr, "memstat: %s: the two busiest processes %llu%% of accesses to pages of one process\n", when, PCT(b[0].n + b[1].n, own));
+    for (int k = 0; k < 2 && b[k].proc; k++)
+        fprintf(stderr, "memstat: %s: process %d (tables at %llx, %llu%%): of its heap + program writable + stack accesses (%llu M), best 512 MB %llu%% (at %llx), best two %llu%% (and %llx); best 1 GB %llu%% (at %llx), best two %llu%% (and %llx)\n",
+                when, k + 1, U(S->proc[b[k].proc].base), PCT(b[k].n, own), U(b[k].own / 1000000), PCT(b[k].got[0], b[k].own), U(b[k].at[0] << PIECE_BITS), PCT(b[k].got[0] + b[k].got[1], b[k].own),
+                U(b[k].at[1] << PIECE_BITS), PCT(b[k].got2[0], b[k].own), U(b[k].at2[0] << (PIECE_BITS + 1)), PCT(b[k].got2[0] + b[k].got2[1], b[k].own), U(b[k].at2[1] << (PIECE_BITS + 1)));
 }
 
 /* Whole numbers only (see the top). */
@@ -260,30 +371,24 @@ void hv_memstat_report(HvMachine *m, uint64_t ms) {
         uint64_t n = __atomic_load_n(&e->n, __ATOMIC_RELAXED);
         int b = bucket(n);
         live[e->region]++, pages[e->region][b]++, got[e->region][b] += n, fills[e->region] += e->fills;
-        S->asid_n[e->asid] += n - e->told, e->told = n;
+        credit(e);
     }
     uint64_t begun = S->begun_now, ended = S->ended_now, lost = S->lost, refills = S->fills_now, restores = S->restores_now, alls = S->alls;
     S->begun_now = S->ended_now = S->fills_now = S->restores_now = S->alls = 0;
-    uint64_t top[4] = {0}, own = 0;
-    for (uint32_t a = 0; a < GLOBAL; a++) {
-        uint64_t n = S->asid_n[a];
-        S->asid_n[a] = 0;
-        own += n;
-        for (int k = 0; k < 4; k++)
-            if (n > top[k]) {
-                uint64_t t = top[k];
-                top[k] = n, n = t;
-            }
+    Busy now[2], ever[2];
+    uint64_t own_now = busiest(now, 1), own_ever = busiest(ever, 0), begun_w = 0;
+    for (uint32_t p = 0; p < NPROC; p++) S->proc[p].n[1] += S->proc[p].n[0], S->proc[p].n[0] = 0;
+    for (uint32_t p = 0; p < NPIECE; p++) S->piece[p].n[1] += S->piece[p].n[0], S->piece[p].n[0] = 0;
+    for (int r = 0; r < HV_MR_COUNT; r++) {
+        if (windowed(r)) begun_w += S->begun_r[r];
+        S->begun_r[r] = 0;
     }
-    S->asid_n[GLOBAL] = 0;
+    uint64_t total_ms = S->all_ms += ms;
     unlock();
     if (!all) all = 1;
     fprintf(stderr, "memstat: %llu K user accesses/s; pages/s begun %llu, ended by a TLBI or a new mapping %llu; TLB fills/s %llu, restored at a switch %llu; TLBIs of everything/s %llu%s\n",
             (unsigned long long)(all / ms), (unsigned long long)(begun * 1000 / ms), (unsigned long long)(ended * 1000 / ms), (unsigned long long)(refills * 1000 / ms),
             (unsigned long long)(restores * 1000 / ms), (unsigned long long)(alls * 1000 / ms), lost ? " (some pages NOT counted: too many)" : "");
-    if (!own) own = 1;
-    fprintf(stderr, "memstat: of accesses to pages of one process: the busiest process %llu%%, the next %llu%%, %llu%%, %llu%%\n", (unsigned long long)(top[0] * 100 / own),
-            (unsigned long long)(top[1] * 100 / own), (unsigned long long)(top[2] * 100 / own), (unsigned long long)(top[3] * 100 / own));
     for (int r = 0; r < HV_MR_COUNT; r++) {
         if (!d[r][0] && !d[r][1]) continue;
         uint64_t pm = (d[r][0] + d[r][1]) * 1000 / all;
@@ -300,4 +405,30 @@ void hv_memstat_report(HvMachine *m, uint64_t ms) {
         for (int b = 0; b < NBUCKET; b++) fprintf(stderr, " %llu/%llu", (unsigned long long)(pages[r][b] * 100 / np), (unsigned long long)(na ? got[r][b] * 100 / na : 0));
         fprintf(stderr, "\n");
     }
+    /* The same for the last interval and for all of it, so that a run's last lines are enough. */
+    uint64_t w_now = 0, w_all = 0, w_pages = 0, hp = 0, hp25 = 0, every = 0;
+    for (int r = 0; r < HV_MR_COUNT; r++) {
+        every += total(m, r, 0) + total(m, r, 1);
+        if (!windowed(r)) continue;
+        w_now += d[r][0] + d[r][1];
+        for (int b = 0; b < NBUCKET; b++) {
+            w_all += got[r][b], w_pages += pages[r][b];
+            if (r != HV_MR_STACK) hp += got[r][b], hp25 += b >= 4 ? got[r][b] : 0;
+        }
+    }
+    print_busy("last interval", all, w_now, begun_w, now, own_now, ms);
+    fprintf(stderr, "memstat: TOTAL by region:");
+    for (int r = 0; r < HV_MR_COUNT; r++) {
+        uint64_t t = total(m, r, 0) + total(m, r, 1);
+        if (t) fprintf(stderr, " %s %llu%%;", names[r], PCT(t, every));
+    }
+    fprintf(stderr, " heap + program writable accesses on pages with 25K and more: %llu%%\n", PCT(hp25, hp));
+    fprintf(stderr, "memstat: TOTAL accesses a page mapping (those still on count with what they got so far):");
+    for (int r = 0; r < HV_MR_COUNT; r++) {
+        uint64_t n = 0, np = 0;
+        for (int b = 0; b < NBUCKET; b++) n += got[r][b], np += pages[r][b];
+        if (windowed(r) && np) fprintf(stderr, " %s %llu (%llu mappings);", names[r], U(n / np), U(np));
+    }
+    fprintf(stderr, " places below are aligned to their size\n");
+    print_busy("TOTAL", every, w_all, w_pages, ever, own_ever, total_ms);
 }

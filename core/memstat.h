@@ -23,5 +23,8 @@ void hv_memstat_report(HvMachine *m, uint64_t ms); /* the stats line's part; ms:
 enum { HV_MR_NONE, HV_MR_SHARED_RO, HV_MR_SHARED_OWN, HV_MR_SHARED_RW, HV_MR_PROG_RO, HV_MR_PROG_RW, HV_MR_STACK, HV_MR_HEAP, HV_MR_OTHER_RO, HV_MR_JIT, HV_MR_COUNT };
 /* Tests: accesses counted so far in a region (loads, stores), and lives of its pages that ended. */
 void hv_memstat_get(HvMachine *m, int region, uint64_t *loads, uint64_t *stores, uint64_t *ended);
+/* Tests: % of a busy process's (which: 0 the busiest, 1 the next) heap, program-writable and stack accesses that went to its best
+   one or two pieces of 512 MB, or 1 GB, of addresses. */
+int hv_memstat_cover(HvMachine *m, int which, int pieces, int gb);
 
 #endif

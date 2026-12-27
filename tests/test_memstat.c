@@ -21,7 +21,7 @@
 #define PROG 0x100000000ull   /* code */
 #define SHARED 0x180000000ull /* page 0 global, page 1 one process's */
 #define HEAP 0x600000000ull   /* the TLB slot of PROG and SHARED too: they take it from each other all the time */
-#define STACK (HEAP + 0x1000000)
+#define STACK (HEAP + 0x41000000) /* another GB, another slot */
 #define VEC 0xf00000000ull
 #define NG (1ull << 11)
 
@@ -77,7 +77,7 @@ int main(void) {
         0xd4000001};
     static const uint32_t longer[] = {0xf9400024 /* ldr x4, [x1] */, 0xf9400065 /* ldr x5, [x3]: in the same TLB slot, so each misses */, 0xd1000400 /* sub x0, x0, #1 */, 0xb5ffffa0 /* cbnz x0, the first */, 0xd4000001};
     memcpy(ram, code, sizeof code), memcpy(ram + 256, longer, sizeof longer);
-    map(PROG, 1, 0, 0, NG), map(SHARED, 2, 1, 0, 0), map(SHARED + PAGE, 2, 2, 0, NG), map(HEAP, 3, 3, 1, NG), map(STACK, 3, 4, 1, NG);
+    map(PROG, 1, 0, 0, NG), map(SHARED, 2, 1, 0, 0), map(SHARED + PAGE, 2, 2, 0, NG), map(HEAP, 3, 3, 1, NG), map(STACK, 4, 4, 1, NG);
     hv_cpu_reset(&cpu, &m);
     cpu.tcr_el1 = 28 | 2ull << 14 | 28ull << 16 | 1ull << 30 | 5ull << 32;
     cpu.mair_el1 = 0xff, cpu.sctlr_el1 = 1 | 1u << 28, cpu.vbar_el1 = VEC, cpu.cpacr_el1 = 3u << 20;
@@ -110,14 +110,27 @@ int main(void) {
     cpu.ttbr0_el1 = was, hv_tlb_switch_user(&cpu, other, was), hv_ijc_switch(&cpu);
     go(80);
     want(HV_MR_HEAP, 120, 240, 1, "heap, after a switch");
+    /* 360 accesses to the heap, 239 to the stack: in one place each. The other process ran nothing. */
+    check(hv_memstat_cover(&m, 0, 1, 0) == 60 && hv_memstat_cover(&m, 0, 2, 0) == 100, "the best one and two pieces of 512 MB");
+    check(hv_memstat_cover(&m, 0, 1, 1) == 60 && hv_memstat_cover(&m, 0, 2, 1) == 100 && hv_memstat_cover(&m, 1, 2, 0) == -1, "of 1 GB, and no second process");
     m.stats_interval = 1;
+    hv_memstat_report(&m, 1000);
+    go(80);
+    check(hv_memstat_cover(&m, 0, 1, 0) == 60, "the same over two reports");
     hv_memstat_report(&m, 1000);
     /* Off again: the same program, uncounted. */
     hv_knob[HV_K_MEMSTAT] = 0;
     hv_flush_blocks(&m);
     check(!m.memstat && m.sites && m.stack && m.regions, "off again");
     go(80);
-    want(HV_MR_HEAP, 120, 240, 1, "nothing counted when off");
+    want(HV_MR_HEAP, 130, 260, 1, "nothing counted when off");
+    /* On again with the TLB full: nothing is taken for a page from before. */
+    hv_knob[HV_K_MEMSTAT] = 1;
+    hv_flush_blocks(&m);
+    go(80);
+    want(HV_MR_HEAP, 140, 280, 1, "on again");
+    want(HV_MR_NONE, 0, 0, 0, "every page is known");
+    hv_knob[HV_K_MEMSTAT] = 0;
 
     /* Where the time goes: a program that misses the TLB all the time. */
     check(hv_phases_kind_at((const void *)hv_tlb_refill) != NULL && hv_phases_kind_at((const void *)main) == NULL, "functions are told apart");
