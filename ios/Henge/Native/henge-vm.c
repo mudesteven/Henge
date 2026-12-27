@@ -388,6 +388,11 @@ int henge_vm_knob(const char *name, int value) {
     pthread_rwlock_unlock(&api_lock);
     return result;
 }
+void henge_vm_devstate(void) {
+    if (!lock_running()) return;
+    hv_vm_devstate(stderr);
+    pthread_rwlock_unlock(&api_lock);
+}
 uint64_t henge_vm_blocks(void) {
     pthread_rwlock_rdlock(&api_lock);
     uint64_t result = state == 1 ? hv_machine_blocks(hv_vm_machine()) : stopped_blocks;
