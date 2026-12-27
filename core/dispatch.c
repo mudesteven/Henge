@@ -62,6 +62,9 @@ void hv_flush_blocks(HvMachine *m) {
     m->stats.block_flushes++;
     m->anyva = hv_knob[HV_K_ANYVA];
     m->regions = hv_knob[HV_K_REGIONS];
+    m->stack = hv_knob[HV_K_STACK];
+    m->sites = hv_knob[HV_K_SITES];
+    m->gsites = hv_knob[HV_K_GSITES];
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
@@ -442,7 +445,10 @@ static void settle_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
     for (int i = 0; i < n; i++) {
         HvCpu *c = m->cpus[i];
         /* (With the big lock the others are between blocks.) */
-        if (c && hv_tlb_protect_code_page(c, ram, pg) && c != cpu && !m->big_lock_on) seq[i] = hv_cpu_post(c, 0);
+        if (!c || !hv_tlb_protect_code_page(c, ram, pg)) continue;
+        /* It has had a write entry for the page: a store may remember that yet, whatever became of the entry (HV_GSITES). */
+        if (c == cpu) hv_site_drop(c);
+        else if (!m->big_lock_on) seq[i] = hv_cpu_post(c, HV_REQ_SITES);
     }
     for (int i = 0; i < n; i++)
         if (seq[i]) hv_cpu_sync(cpu, m->cpus[i], seq[i]);
@@ -1109,6 +1115,15 @@ static void print_stats(HvCpu *cpu, int force) {
             }
         }
         fprintf(stderr, "  user light fills: shared region %.0fK/s, elsewhere %.0fK/s\n", RATE(light_region[0]) / 1e3, RATE(light_region[1]) / 1e3);
+        if (hv_knob[HV_K_SITESTAT]) {
+            static uint64_t was[3];
+            uint64_t n[3] = {0};
+            for (int i = 0; i < m->ncpus; i++)
+                if (m->cpus[i]) n[0] += m->cpus[i]->site_stat.misses, n[1] += m->cpus[i]->site_stat.taken, n[2] += m->cpus[i]->site_stat.drops;
+            fprintf(stderr, "  sites: made %u for %d entries; misses %.2fM/s, %.2fM/s of them for another site having the entry; all dropped %.0f/s\n", m->next_site[0] + m->next_site[1], HV_SITES,
+                    (double)(n[0] - was[0]) / dt / 1e6, (double)(n[1] - was[1]) / dt / 1e6, (double)(n[2] - was[2]) / dt);
+            memcpy(was, n, sizeof was);
+        }
         fprintf(stderr, "  code-page protects/s: none %.0f, one entry %.0f, whole-TLB scans %.0f\n", RATE(protect_kind[0]),
                 RATE(protect_kind[1]), RATE(protect_kind[2]));
         fprintf(stderr, "  fast resume refused/s: state %.0f, exit request %.0f, interrupt %.0f, timer %.0f, not cached %.0f\n", RATE(fr_fail[0]),

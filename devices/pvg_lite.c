@@ -90,6 +90,8 @@ struct HvPvgLite {
     int metal_tried;
     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
     uint64_t vblanks;        /* refresh events sent (HV_PVG_VBLANK) */
+    /* HV_PVG_STALL: what report_stall last saw, and when it changed. */
+    uint64_t stall_next, stall_since, stall_swaps, stall_said;
 };
 
 /* What the guest's GetDeviceInfo asks for: key, value pairs, as the framework
@@ -734,9 +736,30 @@ static uint64_t vblank(HvPvgLite *p) {
     return next;
 }
 
+/* The screen stood still for 30 minutes once with nothing in the log to say why. When no swap has come for
+   HV_PVG_STALL seconds (default 90: the menu bar's clock alone makes one a minute; 0: never), the log says once what
+   the guest has asked for and what it has been given back, and again when swaps go on. Looked at every 5 s. */
+static void report_stall(HvPvgLite *p) {
+    static int after = -1;
+    if (after < 0) after = getenv("HV_PVG_STALL") ? atoi(getenv("HV_PVG_STALL")) : 90;
+    uint64_t now = mach_absolute_time(), second = 24000000ull;
+    if (after <= 0 || now < p->stall_next || !p->swaps) return;
+    p->stall_next = now + 5 * second;
+    uint64_t swaps = __atomic_load_n(&p->swaps, __ATOMIC_RELAXED);
+    if (swaps != p->stall_swaps || !p->stall_since) {
+        if (p->stall_said) fprintf(stderr, "hengevm: pvg-lite: swaps go on after %llu s\n", (unsigned long long)((now - p->stall_since) / second));
+        p->stall_swaps = swaps, p->stall_since = now, p->stall_said = 0;
+    } else if (!p->stall_said && now - p->stall_since > (uint64_t)after * second) {
+        p->stall_said = 1;
+        fprintf(stderr, "hengevm: pvg-lite: no swap for %llu s (idle, or a stall):\n", (unsigned long long)((now - p->stall_since) / second));
+        hv_pvg_lite_debug(p, stderr);
+    }
+}
+
 uint64_t hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return 0;
     uint64_t due = vblank(p);
+    report_stall(p);
     uint32_t chans = p->chan_pending;
     if (chans) {
         p->chan_pending = 0;
@@ -901,6 +924,11 @@ void hv_pvg_lite_debug(HvPvgLite *p, FILE *f) {
     fprintf(f, "devstate pvg: status %x chan_pending %x draining %x stamps_pending %x root_rp %x metal %p swaps %llu\n",
             __atomic_load_n(&p->status, __ATOMIC_ACQUIRE), p->chan_pending, p->draining, p->stamps_pending, p->root_rp,
             (void *)atomic_load(&p->metal), (unsigned long long)p->swaps);
+    uint64_t rung = p->io_regs[0x18 / 8], taken = p->io_regs[0x20 / 8];
+    fprintf(f, "devstate pvg mapper: asked %llx done %llx; irq gfx: enabled %d pending %d active %d, iosfc: enabled %d pending %d active %d\n",
+            (unsigned long long)rung, (unsigned long long)taken, p->gic->enabled[p->gfx_irq], p->gic->latch[p->gfx_irq], p->gic->active[p->gfx_irq],
+            p->gic->enabled[p->iosfc_irq], p->gic->latch[p->iosfc_irq], p->gic->active[p->iosfc_irq]);
+    if (p->metal) hv_pvg_metal_debug(p->metal, f);
     for (uint32_t ch = 1; root && buf && ch < MAX_CHANNELS; ch++) {
         uint32_t *rec = hv_phys_ptr(p->m, root + 0x400 + 0x14 * (ch - 1), 0x14);
         uint32_t *stamp = guest32(p, buf + 4 * ch);

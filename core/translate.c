@@ -87,10 +87,11 @@ typedef struct {
    any slow path among the instructions that depend on one (a cluster: groups that overlap, first to last access) goes to
    a plain copy of the cluster, at the same instruction, and stays there to its end. So a check is never relied on across
    a helper, a TLB refill, a barrier or an exit, and a fault is always taken by a plain access, with its own PC and
-   address. Another CPU's TLBI looks at gaddend (hv_tlb_held). */
+   address. Another CPU's TLBI of the page waits until this one has left its block (hv_tlbi_drop_remote_va). */
 #define REGION_SPAN 256 /* bytes one group may cover: a range across a page end always runs the copy */
 
 typedef struct {
+    uint32_t site_round; /* of the site made last (HvSiteStat.by) */
     uint32_t hot[MAX_WORDS], cold[MAX_WORDS];
     uint32_t *w;        /* the part being written */
     uint32_t n;         /* its words so far */
@@ -1101,14 +1102,134 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
 
 /* An access of a live group in a region (HV_REGIONS): role 1 checks the whole range first. x15: H; x6, x7: the check's,
    and stand-ins for guest registers kept in the HvCpu. */
+/* A new site (HvCpu.sites): where it is. store: what it is for writes, if only in part. */
+static uint32_t site_new(Emit *e, int store) {
+    uint32_t n = __atomic_fetch_add(&e->m->next_site[store], 1, __ATOMIC_RELAXED), of = store ? HV_SITES - HV_SITES_READ : HV_SITES_READ;
+    e->site_round = n / of & 0xffff;
+    return HV_CPU_SITES + (n % of + (store ? HV_SITES_READ : 0)) * (uint32_t)sizeof(HvSite);
+}
+
+/* HV_SITE_STAT: counts a miss of the site made last (HvSiteStat). xP and xA are free; no flags. */
+static void put_site_stat(Emit *e, uint32_t site, int P, int A) {
+    uint32_t at = (uint32_t)offsetof(HvCpu, site_stat), lo = at & 0xfff, by = lo + (uint32_t)offsetof(HvSiteStat, by) + (site - HV_CPU_SITES) / (uint32_t)sizeof(HvSite) * 2, r = e->site_round;
+    put(e, 0x91400000u | (at >> 12) << 10 | 28 << 5 | (uint32_t)P);                      /* add xP, x28, #at & ~0xfff */
+    put(e, LDR_X(A, P, lo + offsetof(HvSiteStat, misses)));
+    put_add_imm(e, A, A, 1);
+    put(e, STR_X(A, P, lo + offsetof(HvSiteStat, misses)));
+    put(e, 0x79400000u | by / 2 << 10 | (uint32_t)P << 5 | (uint32_t)A);                 /* ldrh wA, [xP, #by]: whose it was */
+    put(e, 0xd1000000u | (r & 0xfff) << 10 | (uint32_t)A << 5 | (uint32_t)A);
+    put(e, 0xd1400000u | (r >> 12) << 10 | (uint32_t)A << 5 | (uint32_t)A);
+    uint32_t own = e->n;
+    put(e, CBZ_X(A));
+    put(e, 0xd2800000u | r << 5 | (uint32_t)A);                                           /* movz xA, #r */
+    put(e, 0x79000000u | by / 2 << 10 | (uint32_t)P << 5 | (uint32_t)A);                 /* strh */
+    put(e, LDR_X(A, 28, site));
+    uint32_t dropped = e->n;
+    put(e, 0xb7000000u | 31u << 19 | (uint32_t)A);                                        /* tbnz xA, #63: HV_TLB_INVALID, nobody's */
+    put(e, LDR_X(A, P, lo + offsetof(HvSiteStat, taken)));
+    put_add_imm(e, A, A, 1);
+    put(e, STR_X(A, P, lo + offsetof(HvSiteStat, taken)));
+    patch_branch(&e->w[own], (int64_t)e->n - own);
+    patch_branch(&e->w[dropped], (int64_t)e->n - dropped);
+}
+
+/* The site's check for the `bytes` bytes at the address in register addr: xA is their addend, unless it branches (the word returned) for
+   another page than the site's. xP is spoiled. */
+static uint32_t put_site_check(Emit *e, uint32_t site, int addr, int64_t bytes, int P, int A) {
+    put(e, LDR_X(P, 28, site));
+    put(e, LDR_X(A, 28, site + 8));
+    put(e, 0xca000000u | (uint32_t)addr << 16 | (uint32_t)P << 5 | (uint32_t)P); /* eor P, P, addr: the offset in the page, if it is that page */
+    put_add_imm(e, P, P, bytes - 1);
+    put(e, UBFM_X(P, P, HV_TLB_PAGE_BITS, 63));
+    put(e, CBNZ_X(P));
+    return e->n - 1;
+}
+
+/* Its miss, in the cold part: the lookup, with a branch to `slow` for what the TLB does not have, and the site gets what it finds. Goes on
+   to `hit` in the hot part. */
+static void put_site_miss(Emit *e, uint32_t site, int addr, int64_t bytes, int store, int P, int A, uint32_t hit, Ool slow) {
+    if (hv_knob[HV_K_SITESTAT]) put_site_stat(e, site, P, A);
+    uint32_t tlb = put_tlb_slot(e, P, addr, 0, store);
+    put(e, LDR_X(A, P, tlb));
+    put(e, SUB_X(A, addr, A));
+    put_add_imm(e, A, A, bytes - 1 - HV_TLB_ADJ); /* exactly: what is always in a page's last bytes must get its entry too */
+    put(e, UBFM_X(A, A, HV_TLB_PAGE_BITS, 63));
+    put(e, CBNZ_X(A));
+    slow.tag_off = tlb;
+    put_ool(e, slow);
+    put(e, LDR_X(A, P, tlb + 8));
+    put(e, 0x92000000u | 1u << 22 | 50u << 16 | 49u << 10 | (uint32_t)addr << 5 | (uint32_t)P); /* and P, addr, #~0x3fff */
+    put(e, STR_X(A, 28, site + 8));
+    put(e, STR_X(P, 28, site));
+    put(e, STR_X(28, 28, HV_CPU_SITES_USED)); /* anything but 0 */
+    put(e, B_OP);
+    plink(e, e->n - 1, 1, hit, 0);
+}
+
+static int sites_here(const Emit *e) {
+    return e->m->sites > 0 && !e->m->big_lock_on && !(e->flags & HV_BLOCK_EL1) && !e->in_cold && !e->flat && !e->slow_mem;
+}
+
 static void translate_grouped(Emit *e, const HvMemOp *op, const Group *g, int role) {
     uint32_t held = HV_CPU_GADDEND + 8 * g->slot;
-    if (role == 1) {
+    if (role == 1 && op->rn == 31 && e->m->stack && !(e->flags & HV_BLOCK_EL1)) {
+        /* HV_STACK: the page the stack was last in, no TLB lookup. Both ends must be in it: there is no slot here to tell the
+           page below from this one, as a lookup's does. As a write entry's, which the guest may read through too. */
+        int64_t len = g->hi - g->lo;
+        int at = 6;
+        if (g->lo) put_add_imm(e, 6, 31, g->lo);
+        else at = 31;
+        put(e, LDR_X(7, 28, HV_CPU_STACK_PAGE));
+        put(e, LDR_X(15, 28, HV_CPU_STACK_ADDEND));
+        put(e, at == 31 ? 0xcb206000u | 7 << 16 | 31 << 5 | 7 : SUB_X(7, 6, 7));               /* x7 = the offset in the page */
+        put(e, at == 31 ? 0x8b206000u | 15 << 16 | 31 << 5 | 15 : ADD_LSL(15, 6, 15, 0));
+        put_add_imm(e, 6, 7, len - 1);
+        put(e, 0xaa000000u | 7 << 16 | 6 << 5 | 6);                                            /* orr x6, x6, x7 */
+        put(e, UBFM_X(6, 6, HV_TLB_PAGE_BITS, 63));
+        uint32_t to_miss = e->n;
+        put(e, CBNZ_X(6));
+        put(e, STR_X(15, 28, held));
+        /* A miss fills it for the next time and does these accesses one by one. An entry that is not valid, or another page's,
+           is no harm: it will not match. */
+        int p0 = e->in_cold;
+        if (!p0) cold_on(e);
+        link_here(e, to_miss, p0);
+        if (g->lo) put_add_imm(e, 6, 31, g->lo);
+        else put(e, ADD_SP_TO(6));
+        uint32_t tlb = put_tlb_slot(e, 7, 6, 0, 1);
+        put(e, LDR_X(6, 7, tlb));
+        put(e, LDR_X(15, 7, tlb + 8));
+        put(e, STR_X(15, 28, HV_CPU_STACK_ADDEND));
+        put_add_imm(e, 15, 6, HV_TLB_ADJ);
+        put(e, STR_X(15, 28, HV_CPU_STACK_PAGE));
+        put(e, 0xd5033bbf);                                                                    /* dmb ish: see hv_stack_drop */
+        put(e, LDR_X(15, 7, tlb));
+        put(e, 0xca000000u | 15 << 16 | 6 << 5 | 6);                                           /* eor x6, x6, x15 */
+        uint32_t to_same = e->n;
+        put(e, 0xb4000000u | 6);                                                               /* cbz x6 */
+        put(e, STR_X(15, 28, HV_CPU_STACK_PAGE));                                              /* dropped meanwhile: x15 is HV_TLB_INVALID */
+        patch_branch(&e->w[to_same], (int64_t)e->n - to_same);
+        put(e, B_OP);
+        put_ool(e, (Ool){.kind = OOL_COPY, .pc = e->cur_i});
+        if (!p0) cold_off(e);
+    } else if (role == 1) {
         int64_t len = g->hi - g->lo;
         int at = 6; /* the register with the range's first address */
         if (g->lo) put_add_imm(e, 6, op->rn, g->lo); /* ADD and SUB (immediate) read SP as register 31 */
         else if (op->rn == 31) put(e, ADD_SP_TO(6));
         else at = op->rn;
+        if (sites_here(e) && e->m->gsites & (g->store ? HV_GSITES_STORE_GROUPS : HV_GSITES_LOAD_GROUPS)) {
+            /* HV_GSITES: the page this group was last in first, as a single load does (see translate_mem). */
+            uint32_t site = site_new(e, g->store ? 1 : 0);
+            uint32_t to_miss = put_site_check(e, site, at, len, 7, 15);
+            uint32_t hit = e->n;
+            put(e, ADD_LSL(15, at, 15, 0));
+            put(e, STR_X(15, 28, held));
+            cold_on(e);
+            link_here(e, to_miss, 0);
+            put_site_miss(e, site, at, len, g->store, 7, 15, hit, (Ool){.kind = OOL_COPY, .pc = e->cur_i});
+            cold_off(e);
+        } else {
         uint32_t tlb = put_tlb_slot(e, 7, at, !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1, g->store);
         put(e, LDR_X(15, 7, tlb));
         put(e, SUB_X(15, at, 15));
@@ -1119,6 +1240,7 @@ static void translate_grouped(Emit *e, const HvMemOp *op, const Group *g, int ro
         put(e, LDR_X(15, 7, tlb + 8));
         put(e, ADD_LSL(15, at, 15, 0));
         put(e, STR_X(15, 28, held));
+        }
     } else if (e->h_prev != g->slot + 1) {
         put(e, LDR_X(15, 28, held));
     }
@@ -1284,7 +1406,16 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
        makes an access that runs into the next page miss. Uses no flags. */
     int el_idx = g_el;
     uint32_t slow = ~0u;
-    if (!role) {
+    /* HV_SITES: the page this instruction found last time first (a register offset seldom leaves it: 93-100% of the time), so
+       that the access does not wait for the lookup; the lookup is out of line, and leaves the page for the next time. */
+    int site = sites_here(e) && !role && !op.unpriv && !op.align && ((op.kind == HV_MEM_SINGLE && op.load) || (e->m->gsites & HV_GSITES_STORES && op.kind == HV_MEM_SINGLE) || (e->m->gsites & HV_GSITES_PAIRS && op.kind == HV_MEM_PAIR)) &&
+               (op.mode == HV_ADDR_REG || e->m->sites > 1) && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST;
+    uint32_t site_miss = 0, site_hit = 0, site_no = 0;
+    if (site) {
+        site_no = site_new(e, op.store ? 1 : 0);
+        site_miss = put_site_check(e, site_no, addr, op.bytes, T, U);
+        site_hit = e->n;
+    } else if (!role) {
     uint32_t tlb = put_tlb_slot(e, T, addr, el_idx, op.store);
     put(e, LDR_X(U, T, tlb));
     put(e, SUB_X(U, addr, U));
@@ -1302,8 +1433,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* Writeback forms change their base, and the retry recomputes it: those
        (and RMW, exclusive and vector forms) go straight to the helper. */
     int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
-    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
-    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1, bit 10 it must be aligned */
+    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 | (uint32_t)(op.align ? 1 : 0) << 10 : 0;
     uint8_t none[4];
     if (e->region && !e->nogroup && e->cl_end[e->cur_i]) { /* between accesses that rely on a check: on in the plain copy */
         if (need_spill(s, 3, none)) e->overflow = 1;
@@ -1416,6 +1547,27 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     }
     unspill(e, s, 3);
     if (slow != ~0u) e->ool[slow].join = e->n;
+    if (site) {
+        uint32_t after = e->n;
+        cold_on(e);
+        link_here(e, site_miss, 0);
+        uint8_t none[4];
+        int copy = e->region && !e->nogroup && e->cl_end[e->cur_i];
+        if (copy && need_spill(s, 3, none)) e->overflow = 1;
+        uint32_t k = e->nool;
+        put_site_miss(e, site_no, addr, op.bytes, op.store, T, U, site_hit, copy ? (Ool){.kind = OOL_COPY, .pc = e->cur_i} :
+                                   (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}, .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U,
+                                         .bytes = (uint8_t)op.bytes, .rflags = 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (op.bytes - 1) << 3});
+        if (!copy) { /* a refilled miss, and the helper once it has done the access, come back through here */
+            e->ool[k].retry = e->n;
+            put(e, B_OP);
+            plink(e, e->n - 1, 1, retry, 0);
+            e->ool[k].join = e->n;
+            put(e, B_OP);
+            plink(e, e->n - 1, 1, after, 0);
+        }
+        cold_off(e);
+    }
     /* Stand-ins for x18/x28 and writeback may have used U. */
     if (role && U == 15 && !rt2_stolen && !(rt_stolen && rt == U) && op.mode == HV_ADDR_OFFSET) e->u_live = grp->slot + 1;
 }
@@ -2180,8 +2332,9 @@ static void link_cold(Emit *e, uint32_t at, uint32_t target) {
 static void emit_ool(Emit *e) {
     for (uint32_t i = 0; i < e->nool; i++) {
         Ool *o = &e->ool[i];
-        if (o->kind == OOL_COPY) { /* always from the hot part */
-            plink(e, o->at, 0, e->cl_at[o->pc], !e->flat);
+        if (o->kind == OOL_COPY) {
+            if (o->cold) /* a stack check's miss */ link_cold(e, o->at, e->cl_at[o->pc]);
+            else plink(e, o->at, 0, e->cl_at[o->pc], !e->flat);
             continue;
         }
         o->start = e->n;

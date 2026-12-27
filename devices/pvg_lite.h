@@ -2,6 +2,7 @@
 #define HENGEVM_PVG_LITE_H
 
 #include <stdint.h>
+#include <stdio.h>
 
 #include "gicv3.h"
 
@@ -36,6 +37,7 @@ int hv_pvg_lite_old_driver(HvPvgLite *p);
 /* A surface's descriptor (1 KB), or NULL if the mapper has none for it. */
 const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping);
 void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping);
+void hv_pvg_metal_debug(HvPvgMetal *m, FILE *f);
 void hv_pvg_metal_cursor_moved(HvPvgMetal *m);
 /* Frames go to this CAMetalLayer from now on, drawn by the GPU. Any thread. */
 void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer);
@@ -63,7 +65,6 @@ int hv_pvg_lite_set_state(HvPvgLite *p, const void *in, size_t len);
 void hv_pvg_lite_quiesce(HvPvgLite *p);
 size_t hv_pvg_lite_display_state(HvPvgLite *p, void *out, size_t cap);
 void hv_pvg_lite_set_display_state(HvPvgLite *p, const void *in, size_t len);
-#include <stdio.h>
 void hv_pvg_lite_debug(HvPvgLite *p, FILE *f);
 void hv_pvg_metal_quiesce(HvPvgMetal *m);
 size_t hv_pvg_metal_display_state(HvPvgMetal *m, void *out, size_t cap);

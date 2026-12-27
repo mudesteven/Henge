@@ -1,6 +1,7 @@
 #ifndef HENGEVM_VM_H
 #define HENGEVM_VM_H
 
+#include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -45,6 +46,7 @@ int hv_vm_create(const HvVmConfig *cfg, char *err, size_t errlen);
 void hv_vm_destroy(void);
 HvMachine *hv_vm_machine(void);
 HvVmapple *hv_vm_board(void);
+void hv_vm_devstate(FILE *f); /* debugging: the devices' and CPUs' state, as text */
 HvCpu *hv_vm_cpu(int index);
 extern void (*hv_prof_register)(void); /* debugging: each thread that will run guest code calls this */
 /* Frames go to this CAMetalLayer, drawn by the GPU, instead of hv_vm_boot_display. */

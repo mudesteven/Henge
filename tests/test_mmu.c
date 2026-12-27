@@ -410,7 +410,7 @@ int main(void) {
             cpu.el = 1;
             cpu.x[1] = 5ull << 48 | 2ull << 46 | 0ull << 44 | 31ull << 39 | ((base >> 14) & 0x1fffffffffull); /* (31+1) << 1 = 64 pages */
             hv_sysreg_sys(&cpu, 0xd5088221u, 0); /* tlbi rvae1is, x1 */
-            int queued = p2->nreq != 0 || p2->req_flags != 0;
+            int queued = p2->nreq != 0 || (p2->req_flags & ~HV_REQ_SITES) != 0;
             checks++;
             if (queued == knob) {
                 printf("  FAIL remote range, HV_RANGE_DROP %d: %s\n", knob ? 1024 : 0, queued ? "queued for the other CPU" : "not queued");
