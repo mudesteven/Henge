@@ -77,6 +77,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     pt = aligned_alloc(PAGE, 5 * PAGE), pt2 = aligned_alloc(PAGE, 5 * PAGE), ram = aligned_alloc(PAGE, 8 * PAGE);
     if (hv_machine_init(&m, 16 << 20)) return 1;
+    if (hv_knob[HV_K_HOT] > 0) hv_knob[HV_K_HOT] = -1; /* this is about what only hot code has: all of it at once */
     hv_knob[HV_K_SITES] = 2, hv_knob[HV_K_GSITES] = 15, hv_knob[HV_K_GROUPS] = 1, hv_knob[HV_K_REGIONS] = 64;
     hv_machine_add_ram(&m, PT, 5 * PAGE, pt, 0), hv_machine_add_ram(&m, PT2, 5 * PAGE, pt2, 0), hv_machine_add_ram(&m, RAM, 8 * PAGE, ram, 0);
     hv_flush_blocks(&m);
