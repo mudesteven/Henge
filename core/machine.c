@@ -838,6 +838,8 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     memset(p->ijc_pages, 0, sizeof p->ijc_pages);
     memset(p->ijc_hint, 0, sizeof p->ijc_hint);
     /* And so must the (id, page) set and its lists: a page found there under a reused id would not be listed again. */
+    memset(p->global_pages, 0, sizeof p->global_pages);
+    p->global_lo = ~0ull, p->global_hi = 0;
     memset(p->ucode, 0, sizeof *p->ucode << HV_UCODE_BITS);
     memset(p->cid_head, 0, 65536 * sizeof *p->cid_head);
     p->ucode_count = 0;
