@@ -148,6 +148,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     /* Work the GPU has not finished. Stamps are given back in the order they came: the
        GPU's completion handlers run in the order of commit. */
     _Atomic int inflight;
+    _Atomic uint64_t queued, finished; /* commands handed to the worker, and those it is done with (see hv_pvg_metal_debug) */
+    _Atomic uint32_t doing;            /* the one it is at: channel << 16 | op */
     _Atomic int stopping;
     dispatch_group_t completions;
     id<MTLCommandBuffer> last_cb;
@@ -2794,9 +2796,11 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
 
 void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *cmd, uint32_t len) {
     HvReplay *r = (__bridge HvReplay *)m;
+    atomic_fetch_add_explicit(&r->queued, 1, memory_order_relaxed);
     dispatch_async(r->worker, ^{
         @autoreleasepool {
             uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
+            atomic_store_explicit(&r->doing, ch << 16 | op, memory_order_relaxed);
             r->commands++;
             const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
             uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
@@ -2856,8 +2860,20 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
             }
             if (!gpu_completes) [r finishChannel:ch stamp:cmd[2]];
             free(cmd);
+            atomic_store_explicit(&r->doing, 0, memory_order_relaxed);
+            atomic_fetch_add_explicit(&r->finished, 1, memory_order_relaxed);
         }
     });
+}
+
+/* Is the worker stuck in a command, or is the GPU at work still? */
+void hv_pvg_metal_debug(HvPvgMetal *m, FILE *f) {
+    HvReplay *r = (__bridge HvReplay *)m;
+    uint32_t doing = atomic_load(&r->doing);
+    uint64_t done = atomic_load(&r->finished);
+    fprintf(f, "devstate pvg metal: %llu commands handed over, %llu waiting; at channel %u op %x; %d buffers at the GPU; %llu frames shown\n",
+            (unsigned long long)atomic_load(&r->queued), (unsigned long long)(atomic_load(&r->queued) - done), doing >> 16, doing & 0xffff,
+            atomic_load(&r->inflight), (unsigned long long)atomic_load(&r->gpu_frames));
 }
 
 void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer) {
