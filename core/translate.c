@@ -1302,8 +1302,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* Writeback forms change their base, and the retry recomputes it: those
        (and RMW, exclusive and vector forms) go straight to the helper. */
     int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
-    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
-    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1, bit 10 it must be aligned */
+    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 | (uint32_t)(op.align ? 1 : 0) << 10 : 0;
     uint8_t none[4];
     if (e->region && !e->nogroup && e->cl_end[e->cur_i]) { /* between accesses that rely on a check: on in the plain copy */
         if (need_spill(s, 3, none)) e->overflow = 1;
