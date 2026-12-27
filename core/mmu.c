@@ -373,6 +373,18 @@ static int ran_page(HvPerCpu *p, uint64_t va) {
     return !p || (__atomic_load_n(w, __ATOMIC_RELAXED) & bit) != 0;
 }
 
+static int page_global(HvPerCpu *p, uint64_t va, uint64_t npages);
+
+/* What is kept because the page tables still have it (ijc_reval, reval_entry) may be of a page that was the process's own when it
+   was filled and is global now: a TLBI naming another ASID must find that out, as after a fill. Returns 1 if it was not known: the
+   caller walks again, since such a TLBI may have come in between and not seen the note. */
+static int global_now(HvPerCpu *p, uint64_t va, const HvWalk *w) {
+    if ((w->fsc && (w->fsc & ~3u) != HV_FSC_PERMISSION(0)) || w->ng || (va >> 55) & 1 || page_global(p, va, 1)) return 0;
+    global_note(p, va);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return 1;
+}
+
 /* May one of the npages user pages from va be one? */
 static int page_global(HvPerCpu *p, uint64_t va, uint64_t npages) {
     if (!npages) return 0;
@@ -425,6 +437,7 @@ static HvTlbEntry reval_entry(HvCpu *cpu, HvTlbEntry e, int table, WalkCache *wc
     int data = e.read_tag != HV_TLB_INVALID || e.write_tag != HV_TLB_INVALID;
     HvWalk w;
     walk_cached(cpu, va, data ? HV_ACC_READ : HV_ACC_EXEC, table ? 1 : 0, table == 2, &w, wc);
+    if (global_now(cpu->pc_state, va, &w)) walk(cpu, va, data ? HV_ACC_READ : HV_ACC_EXEC, table ? 1 : 0, table == 2, &w, NULL);
     if (w.fsc && (w.fsc & ~3u) != HV_FSC_PERMISSION(0)) return none; /* a permission fault: r, w and x say what is left */
     if (w.block_size < (1ull << HV_TLB_PAGE_BITS)) return none;
     HvRam *ram = ram_of(cpu->m, w.pa);
@@ -466,6 +479,7 @@ static void ijc_reval(HvCpu *cpu, uint32_t cid) {
         if (!cid) va |= 0xffc0000000000000ull; /* the key keeps bits 53..14 */
         HvWalk w;
         walk_cached(cpu, va, HV_ACC_EXEC, cid ? 0 : 1, 0, &w, &wc);
+        if (global_now(p, va, &w)) walk(cpu, va, HV_ACC_EXEC, 0, 0, &w, NULL);
         n++;
         if (!w.fsc && w.block_size >= (1ull << HV_TLB_PAGE_BITS)) {
             HvRam *ram = ram_of(cpu->m, w.pa);
