@@ -540,7 +540,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                     /* It may be between its check of an entry and its access: then not before it has left its block. (With the big lock no other CPU is in one.) */
                     int ack = hv_knob[HV_K_TLBIACK] == 1 ? wait[i] & HV_DROP_WAIT : hv_knob[HV_K_TLBIACK];
                     if (m->stats_interval) __atomic_add_fetch(ack ? &m->stats.tlbi_acks : &m->stats.tlbi_free, 1, __ATOMIC_RELAXED);
-                    if (ack && !m->big_lock_on) seq[i] = hv_cpu_post(c, 0);
+                    if (ack && !m->big_lock_on) seq[i] = hv_cpu_post(c, wait[i] & HV_DROP_RET ? HV_REQ_RET : 0);
                     continue;
                 }
                 if (m->stats_interval) m->stats.posted_kind[why]++;

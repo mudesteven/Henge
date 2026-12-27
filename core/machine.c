@@ -300,6 +300,7 @@ void hv_cpu_process_requests(HvCpu *cpu) {
     } else {
         for (uint32_t i = 0; i < n; i++) hv_tlbi_apply(cpu, q[i].op1, q[i].crn, q[i].crm, q[i].op2, q[i].xt);
     }
+    if (flags & HV_REQ_RET) hv_ijc_drop_code_page(cpu, 1);
     if (flags & HV_REQ_IJC_RESET) {
         hv_ijc_reset(cpu, 0);
         hv_ijc_reset(cpu, 1);
@@ -839,6 +840,8 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     memset(p->ijc_hint, 0, sizeof p->ijc_hint);
     /* And so must the (id, page) set and its lists: a page found there under a reused id would not be listed again. */
     memset(p->global_pages, 0, sizeof p->global_pages);
+    memset(p->ran_user, 0, sizeof p->ran_user);
+    memset(p->ran_kernel, 0, sizeof p->ran_kernel);
     p->global_lo = ~0ull, p->global_hi = 0;
     memset(p->ucode, 0, sizeof *p->ucode << HV_UCODE_BITS);
     memset(p->cid_head, 0, 65536 * sizeof *p->cid_head);
