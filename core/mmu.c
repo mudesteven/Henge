@@ -1350,6 +1350,7 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     /* In the page, but where the fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small one in a
        page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. */
     if (bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
+    cpu->fill_seq++;
     HvWalk w;
     walk_begin(cpu, va);
     hv_mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
@@ -1360,6 +1361,28 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     uint64_t tag = write ? cpu->tlb_w[code].tag : cpu->tlb_r[code].tag;
     if (cpu->m->stats_interval) cpu->pc_state->hot.refills++;
     return tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK) ? 0 : 1;
+}
+
+/* HV_NO_COPIES: the check of a group failed at va, its first byte; the range is within a page (hv_group_thunk looked). Refills
+   the TLB for it, once: the check again with nothing else filled in between means that whatever took the entry away (it may
+   also have been good for a while, which nobody notes) may do so for ever (another CPU's TLBI, a page that is code by now), and
+   the block without groups has a way for every access. What refused the refill (a device, a code page, a fault) is remembered in
+   the key, for the thunk to see. Both are only hints: that block is right for any group at any time. SIMD registers are the
+   guest's, as in hv_tlb_refill. */
+int hv_group_refill(HvCpu *cpu, uint64_t va, const uint32_t *info) {
+    __typeof__(cpu->group_try[0]) *t = &cpu->group_try[((uintptr_t)info >> 4) & (HV_GROUP_TRIES - 1)];
+    uint64_t key = ((uint64_t)(uintptr_t)info ^ va >> HV_TLB_PAGE_BITS) & ~(1ull << 63);
+    if (t->key == key && t->seq == cpu->fill_seq) {
+        cpu->group_stat[1]++;
+        t->key = 0; /* the next failure is a new one */
+        return 1;
+    }
+    t->key = key;
+    int no = hv_tlb_refill(cpu, va, info[3] >> 8 & 0x7ff);
+    t->seq = cpu->fill_seq;
+    if (no) t->key |= 1ull << 63;
+    cpu->group_stat[no ? 2 : 0]++;
+    return no;
 }
 
 /* Put block b in this CPU's indirect-branch cache under its VA (b->va must be in

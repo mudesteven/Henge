@@ -112,6 +112,8 @@ typedef struct {
     Ool ool[MAX_OOL];
     uint32_t nool;
     struct { uint32_t slot, at, flags, stub, cond_at; uint64_t target; uint8_t cold, stub_cold, has_cond; } site[MAX_OOL]; /* chainable exits: their slot, the B chaining patches, its stub, where to; the hot part's conditional branch to it if chaining may patch that too */
+    int nocopy;         /* HV_NO_COPIES: groups have no plain copy; the exit a failed check leaves by goes to a HV_BLOCK_PLAIN block */
+    int to_plain;       /* writing that exit */
     int site_direct;    /* the exit just written needs nothing done before its B: no check, no restores */
     uint32_t nsite;
     uint32_t place_seg;
@@ -505,6 +507,10 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
             if (slot_index >= m->max_slots) slot_index = ~0u;
         } /* else out of slots until an eviction or flush: no chaining */
     }
+    if (slot_index == ~0u && e->to_plain) { /* no other way there: this block without groups, then */
+        e->overflow = 1;
+        return;
+    }
     if (slot_index == ~0u) {
         /* Another page may be remapped under us, so look it up by VA instead of chaining. */
         if (!same_page && use_xjump()) put_xjump(e, target, check);
@@ -571,7 +577,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     link_here(e, site_at, p0);
     if (e->nsite < MAX_OOL) {
         e->site[e->nsite].slot = slot_index;
-        e->site[e->nsite].flags = e->flags;
+        e->site[e->nsite].flags = e->flags | (e->to_plain ? HV_BLOCK_PLAIN : 0);
         e->site[e->nsite].target = target;
         e->site[e->nsite].at = site_at;
         e->site[e->nsite].cold = (uint8_t)(p0 && !e->flat);
@@ -618,6 +624,22 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
 /* Call hv_helper: guest x30 saved, a blr to hv_helper_thunk with x6 = its HvHelperInfo,
    and x0 reloaded when it comes back. Host x6 and x15 are clobbered. */
 static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op);
+
+/* A group's failed check (HV_NO_COPIES), x7 = the address of its first byte: hv_group_thunk, which goes back to `retry` or
+   comes back here. */
+static void put_group_refill(Emit *e, const Group *g, int table, uint32_t retry) {
+    uint32_t len = (uint32_t)(g->hi - g->lo), info = e->npool;
+    e->npool += 2;
+    put(e, STR_X(30, 28, HV_CPU_X(30)));
+    put(e, LDR_X(15, 28, HV_CPU_GROUP_THUNK));
+    e->fix[e->nfix++] = (LitFix){e->n, FIX_ADR, info, (uint8_t)(e->in_cold && !e->flat)};
+    put(e, 0x10000006u); /* adr x6, info */
+    put(e, BLR_X(15));
+    uint32_t back = e->n - retry, flags = 1u << 9 | g->store | (uint32_t)table << 1; /* hv_tlb_refill's, for one byte: the thunk checks the range */
+    if (back >= 1u << 13) e->overflow = 1;
+    e->pool[info] = (1u << HV_TLB_PAGE_BITS) - (len > HV_TLB_ADJ + 1 ? len : HV_TLB_ADJ + 1);
+    e->pool[info + 1] = (uint64_t)(flags << 8 | back << 19) << 32;
+}
 
 /* A memory slow path whose thunk may refill the TLB and resume at `retry`:
    the op word carries the refill flags (bits 18..8) and how far back retry is
@@ -1398,20 +1420,22 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         } else {
             ch = op.rn;
         }
+        Ool gslow = {.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}, .addr = (uint8_t)ch, .t = (uint8_t)g_el, .retry = retry};
         if (kstack_here(e, &op)) {
             uint32_t to_miss = put_site_check(e, HV_CPU_KSTACK + (uint32_t)sizeof(HvSite) * (uint32_t)(g_el - 1), ch, len, T, U), hit = e->n;
             cold_on(e);
             link_here(e, to_miss, 0);
-            put_kstack_miss(e, g_el, ch, len, grp->store, T, U, hit, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
+            put_kstack_miss(e, g_el, ch, len, grp->store, T, U, hit, gslow);
             cold_off(e);
         } else {
         uint32_t gtlb = put_tlb_slot(e, T, ch, g_el, grp->store);
+        gslow.tag_off = gtlb;
         put(e, LDR_X(U, T, gtlb));
         put(e, SUB_X(U, ch, U));
         if (len > HV_TLB_ADJ + 1) put_add_imm(e, U, U, len - 1 - HV_TLB_ADJ);
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
         put(e, CBNZ_X(U));
-        put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
+        put_ool(e, gslow);
         put(e, LDR_X(U, T, gtlb + 8));
         }
         put(e, STR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
@@ -2412,12 +2436,12 @@ static void emit_ool(Emit *e) {
             continue;
         }
         o->start = e->n;
-        int refill = o->kind == OOL_SLOW && o->rflags;
+        int refill = (o->kind == OOL_SLOW && o->rflags) || (o->kind == OOL_GROUP && e->nocopy);
         uint32_t retry = o->retry;
         if (refill && !e->flat) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
             put(e, B_OP);
-            plink(e, retry, 1, o->retry, o->cold);
+            plink(e, retry, 1, o->retry, o->kind == OOL_GROUP ? 0 : o->cold); /* a group starts in the hot part, wherever its check failed (put_kstack_miss) */
         }
         uint32_t site_at = o->at;
         if (o->cold) link_cold(e, o->at, e->n);
@@ -2429,6 +2453,17 @@ static void emit_ool(Emit *e) {
             put(e, UBFM_X(o->u, o->u, HV_TLB_PAGE_BITS, 63));
             put(e, CBZ_X(o->u));
             plink(e, e->n - 1, 1, o->at + 1, o->cold);
+        }
+        if (o->kind == OOL_GROUP && e->nocopy) { /* nothing of the group has run: back to its start, or on in a block that starts there */
+            const Group *g = &e->grp[o->pc];
+            put(e, MOV_X(7, o->addr));
+            unspill(e, o->restore, o->nrestore);
+            put_group_refill(e, g, o->t, retry);
+            e->cur_pc = o->site;
+            e->to_plain = 1;
+            put_branch_exit(e, o->site, 2);
+            e->to_plain = 0;
+            continue;
         }
         if (o->kind == OOL_GROUP) {
             unspill(e, o->restore, o->nrestore);
@@ -2698,7 +2733,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->in_cold = 0;
     e->flat = hv_knob[HV_K_TEST2];
     e->overflow = 0;
-    e->flags = b->flags;
+    nogroup |= (b->flags & HV_BLOCK_PLAIN) != 0;
+    e->flags = b->flags & ~HV_BLOCK_PLAIN; /* where it goes from here is as ever */
     e->slow_mem = m->slow_mem || hv_knob[HV_K_PREDSTAT]; /* HV_PREDSTAT (measuring): every access through hv_mem_emulate */
     e->page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     e->start = b->va;
@@ -2708,6 +2744,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->u_live = e->u_prev = 0;
     e->region = nogroup || e->regions < 0 ? 0 : e->regions > HV_MAX_BLOCK_INSNS ? HV_MAX_BLOCK_INSNS : e->regions;
     e->copying = e->h_live = e->h_prev = 0;
+    e->nocopy = hv_knob[HV_K_NOCOPIES] && m->chain && !e->region && !nogroup;
+    e->to_plain = 0;
     e->nalias = 0;
     memset(e->exit_ool, 0xff, sizeof e->exit_ool);
 
@@ -2744,7 +2782,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
     b->ninsns = (uint16_t)i;
     uint32_t inline_words = e->n;
-    if (!e->nogroup && e->ngrp && (e->region ? emit_region_copies(e, code, b->va, i) : emit_group_copies(e, code, b->va, i)) != 0) return -1;
+    if (!e->nogroup && !e->nocopy && e->ngrp && (e->region ? emit_region_copies(e, code, b->va, i) : emit_group_copies(e, code, b->va, i)) != 0) return -1;
     cold_on(e);
     emit_ool(e);
     if (m->stats_interval) {
@@ -2858,12 +2896,13 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     for (uint32_t k = 0; k < e->nsite && !m->trace; k++) { /* tracing logs every block entry */
         uint32_t slot = e->site[k].slot;
         uint64_t t = e->site[k].target;
-        if (m->slot_xa[slot] || e->site[k].flags != b->flags || t == m->stop_pc || t == m->stop_pc2) continue; /* the dispatcher stops there */
+        if (m->slot_xa[slot] || ((e->site[k].flags ^ b->flags) & ~HV_BLOCK_PLAIN) || t == m->stop_pc || t == m->stop_pc2) continue; /* the dispatcher stops there */
         const uint32_t *code = NULL;
-        if (t == b->va) code = dst + entry;
+        uint32_t to = e->site[k].flags; /* with HV_BLOCK_PLAIN: to that kind, from any */
+        if (t == b->va && to == b->flags) code = dst + entry;
         else {
             uint64_t pa = (b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | (t & ((1ull << HV_TLB_PAGE_BITS) - 1));
-            HvBlock *tb = hv_block_find(m, hv_block_hash(t, pa, b->flags), t, pa, b->flags, b->gen);
+            HvBlock *tb = hv_block_find(m, hv_block_hash(t, pa, to), t, pa, to, b->gen);
             /* Only to this CPU's own blocks: one another CPU just wrote must be
                entered through an isb first (the dispatcher, a light lookup). */
             if (tb && tb->maker == b->maker) code = tb->code;
@@ -2890,7 +2929,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         m->slot_site[e->site[k].slot] = hv_slot_enc(m, (e->site[k].cold ? cold : dst) + e->site[k].at);
         m->slot_stub[e->site[k].slot] = hv_slot_enc(m, (e->site[k].stub_cold ? cold : dst) + e->site[k].stub);
         m->slot_cond[e->site[k].slot] = e->site[k].has_cond ? hv_slot_enc(m, dst + e->site[k].cond_at) : 0u;
-        if (!m->slot_xa[e->site[k].slot]) m->slot_xa[e->site[k].slot] = (b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | 1; /* chain() */
+        if (!m->slot_xa[e->site[k].slot]) m->slot_xa[e->site[k].slot] = (b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | (e->site[k].flags & HV_BLOCK_PLAIN ? 3 : 1); /* chain() */
     }
     return 0;
 }

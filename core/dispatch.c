@@ -537,6 +537,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b = alloc_block_in_seg(m, seg);
     *b = nb;
     m->stats.translations++;
+    if (flags & HV_BLOCK_PLAIN) m->stats.plain_blocks++;
     if (m->stats_interval) {
         m->stats.translated_words += m->jit.used - used0;
         uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 40);
@@ -1166,6 +1167,13 @@ static void print_stats(HvCpu *cpu, int force) {
         }
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
                 RATE(ijc_light) / 1e3, RATE(xchained));
+        if (hv_knob[HV_K_NOCOPIES]) { /* every CPU's, since the start */
+            uint64_t g[4] = {0};
+            for (int i = 0; i < m->ncpus; i++)
+                if (m->cpus[i]) for (int k = 0; k < 4; k++) g[k] += k ? m->cpus[i]->group_stat[k - 1] : m->cpus[i]->group_skips;
+            fprintf(stderr, "  group checks failed so far (HV_NO_COPIES): %llu refilled, %llu failed again with no other refill since, %llu could not be, %llu passed on at once; blocks without groups made %llu\n",
+                    (unsigned long long)g[1], (unsigned long long)g[2], (unsigned long long)g[3], (unsigned long long)g[0], (unsigned long long)s->plain_blocks);
+        }
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
                 s->stash_hits - last.stash_hits ? (double)(s->stash_entries - last.stash_entries) / (s->stash_hits - last.stash_hits) : 0.0);
         fprintf(stderr, "  TLBIs of everything that checked instead (HV_REVAL): %.0f/s, %.0f entries kept each, %.1f us each; ids checked %.0f/s, %.0f pages each, %.0f pages/s dropped; pages dropped for every process (HV_PAGE_IDS) %.0f/s, %.1f ids looked at each\n",
@@ -1236,7 +1244,7 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     if (xa & 1) {
         /* Within a page: b must be in the exit's own. Its VA may have been mapped to another since the exit was left (a
            TLBI done on the way here), and nothing would ever check again. */
-        if (page_pa != (xa & ~1ull)) return;
+        if (page_pa != (xa & ~3ull)) return; /* bit 1: to a HV_BLOCK_PLAIN one */
         xa = 0;
     }
     if (xa) {
@@ -1486,7 +1494,9 @@ static int run_loop(HvCpu *cpu, int one) {
         }
         last_fault = ~0ull;
         uint64_t flushes = m->stats.block_flushes + m->stats.evictions;
-        HvBlock *b = lookup(cpu, cpu->pc, pa, hv_block_flags(cpu), code, avail);
+        /* A group whose check fails left for the block without groups that starts at it (HV_NO_COPIES). */
+        uint32_t plain = cpu->plain_pc == cpu->pc ? HV_BLOCK_PLAIN : 0;
+        HvBlock *b = lookup(cpu, cpu->pc, pa, hv_block_flags(cpu) | plain, code, avail);
         /* A flush or eviction while translating may have freed the slot the last exit came
            through, and new blocks may have it now: chaining it would rewrite one of theirs. */
         if (m->stats.block_flushes + m->stats.evictions != flushes) pending_chain = NULL;
@@ -1499,6 +1509,7 @@ static int run_loop(HvCpu *cpu, int one) {
             park(cpu);
             return HV_EXIT_UNSUPPORTED;
         }
+        cpu->plain_pc = ~0ull;
         if (m->hot && (m->hot < 0 || (kicked && __atomic_load_n(&cpu->pc_state->hot_due, __ATOMIC_RELAXED)))) {
             __atomic_store_n(&cpu->pc_state->hot_due, 0, __ATOMIC_RELAXED);
             const uint32_t *in = (const uint32_t *)(uintptr_t)__atomic_exchange_n(&cpu->pc_state->hot_pc, 0, __ATOMIC_RELAXED);
@@ -1509,7 +1520,7 @@ static int run_loop(HvCpu *cpu, int one) {
         /* EL0 tables only hold user VAs and EL1 tables kernel VAs, so each half has its own salt. */
         int kernel = b->flags & HV_BLOCK_EL1;
         uint64_t at = cpu->pc; /* b->va, but for a block good at any */
-        if (m->chain && at != m->stop_pc && at != m->stop_pc2 && (int)((at >> 55) & 1) == kernel) {
+        if (m->chain && !plain && at != m->stop_pc && at != m->stop_pc2 && (int)((at >> 55) & 1) == kernel) { /* branches go to the block with groups */
             HvPerCpu *pcs = cpu->pc_state;
             uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
             uint64_t tag = at ^ cpu->ijc_salt[kernel];
@@ -1606,7 +1617,8 @@ static int run_loop(HvCpu *cpu, int one) {
         if (cpu->exit_reason == HV_EXIT_BRANCH && cpu->last_stub && m->chain) {
             pending_chain = (uint64_t *)cpu->last_stub;
             chain_pc = cpu->pc;
-            chain_flags = hv_block_flags(cpu); /* the exiting block's state (a block ends where its state changes) */
+            if ((m->slot_xa[pending_chain - m->slots] & 3) == 3) cpu->plain_pc = cpu->pc;
+            chain_flags = hv_block_flags(cpu) | (cpu->plain_pc == cpu->pc ? HV_BLOCK_PLAIN : 0); /* the exiting block's state (a block ends where its state changes) */
         }
         last_reason = cpu->exit_reason;
         switch (cpu->exit_reason) {
