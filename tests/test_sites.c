@@ -165,6 +165,14 @@ int main(void) {
             check(!memcmp(got, want, bytes), "what a load at a page's end returns", d);
         }
     }
+    /* An address that differs from the page remembered, or from what stands for none, in every bit but the last few: the check's
+       sum must not come round to a small number. The kernel's half, or no address at all: a fault, whatever is remembered. */
+    for (int size = 0; size < 3; size++) for (int none = 0; none < 2; none++) for (uint64_t d = 1; d <= 24; d++) {
+        uint32_t entry = size == 0 ? 96 : size == 1 ? 0 : 64;
+        hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
+        if (!none) go(entry, P, 0), go(entry, P, 0); /* remembers P */
+        check(go(entry, ~(none ? HV_TLB_INVALID : P) - d + 1, 0) == 0x24, "an address with every bit the other way", (int)d);
+    }
     /* A load that only ever finds its address in a page's last bytes: once the page is in the TLB no helper is needed. */
     for (int size = 0; size < 3; size++) for (int d = 1; d <= 16; d++) {
         uint32_t entry = size == 0 ? 96 : size == 1 ? 0 : 64, bytes = size == 0 ? 1 : size == 1 ? 8 : 16;

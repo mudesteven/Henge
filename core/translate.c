@@ -1148,12 +1148,16 @@ static void put_site_stat(Emit *e, uint32_t site, int P, int A) {
    another page than the site's. xP is spoiled. */
 static uint32_t put_site_check(Emit *e, uint32_t site, int addr, int64_t bytes, int P, int A) {
     put(e, LDR_X(P, 28, site));
-    put(e, LDR_X(A, 28, site + 8));
     put(e, 0xca000000u | (uint32_t)addr << 16 | (uint32_t)P << 5 | (uint32_t)P); /* eor P, P, addr: the offset in the page, if it is that page */
-    put_add_imm(e, P, P, bytes - 1);
+    if (bytes > 1) { /* the last byte's too; not only that: with every bit of the page different the sum comes round to a small number */
+        put_add_imm(e, A, P, bytes - 1);
+        put(e, 0xaa000000u | (uint32_t)A << 16 | (uint32_t)P << 5 | (uint32_t)P); /* orr P, P, A */
+    }
     put(e, UBFM_X(P, P, HV_TLB_PAGE_BITS, 63));
+    uint32_t to_miss = e->n;
     put(e, CBNZ_X(P));
-    return e->n - 1;
+    put(e, LDR_X(A, 28, site + 8));
+    return to_miss;
 }
 
 /* Its miss, in the cold part: the lookup, with a branch to `slow` for what the TLB does not have, and the site gets what it finds. Goes on
