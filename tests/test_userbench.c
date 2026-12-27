@@ -5,6 +5,7 @@
 
      build/test_userbench [WORK ...]                     each work's cycles and instructions, native and JIT
      HV_AB="NAME=A,B NAME=A,B" build/test_userbench ...  the knobs flipped live between rounds, A,B,A,B...
+     HV_CLEAR_US=n: the load sites (HV_SITES) dropped every n microseconds, in both arms.
      ROUNDS=n: rounds per setting (5). details: HV_DUMP=file writes every translated block. */
 #include <dlfcn.h>
 #include <libproc.h>
@@ -238,10 +239,25 @@ static void guest_run(void (*fn)(void)) {
 }
 
 typedef struct { double cyc, ins; } Count;
+int thread_selfcounts(int type, void *buf, size_t n); /* libsystem_kernel's; 1: this thread's instructions and cycles */
 static Count now(void) {
-    struct rusage_info_v4 r;
-    proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r);
-    return (Count){(double)r.ri_cycles, (double)r.ri_instructions};
+    uint64_t c[2];
+    if (thread_selfcounts(1, c, sizeof c)) { perror("thread_selfcounts"); exit(1); }
+    return (Count){(double)c[1], (double)c[0]};
+}
+
+/* HV_CLEAR_US=N: every N microseconds the CPU is asked to drop its load sites (HV_SITES), as address-space switches and
+   TLBIs make it; in both arms, so what the asking itself costs is in both. */
+static _Atomic uint64_t clears;
+static void *clearer(void *us) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    for (uint64_t next = mach_absolute_time(), step = (uint64_t)atoi(us) * 24;;) {
+        uint64_t seq = hv_cpu_post(&cpu, HV_REQ_SITES);
+        while (__atomic_load_n(&cpu.pc_state->ack_seq, __ATOMIC_ACQUIRE) < seq) usleep(1); /* none is merged with the next */
+        clears++;
+        uint64_t t = mach_absolute_time();
+        for (next = next + step < t ? t : next + step; mach_absolute_time() < next;) __asm__("isb");
+    }
 }
 static int cmp(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
@@ -279,6 +295,9 @@ int main(int argc, char **argv) {
     if (rounds > 32) rounds = 32;
     const char *ab = getenv("HV_AB");
     guest_open();
+    pthread_t ct;
+    char *clear_us = getenv("HV_CLEAR_US"); /* now: libperl replaces the environment */
+    if (clear_us) pthread_create(&ct, NULL, clearer, clear_us);
     void (*opened[NWORKS])(void);
     int nopen = 0;
     for (size_t w = 0; w < NWORKS; w++) {
@@ -312,10 +331,13 @@ int main(int argc, char **argv) {
         }
         double c[2][8], in[2][8];
         int reps = 4;
+        uint64_t c0 = 0;
+        Count n0 = {0, 0};
         for (int k = 0; k < reps; k++)
             for (int arm = 0; arm < 2; arm++) {
                 set_knobs(ab, arm);
                 measure(works[w].run, 1, 3); /* translate, chain, fill the caches */
+                if (!k && !arm) c0 = clears, n0 = now();
                 Count j = measure(works[w].run, 1, rounds);
                 c[arm][k] = j.cyc, in[arm][k] = j.ins;
             }
@@ -324,8 +346,10 @@ int main(int argc, char **argv) {
         for (int arm = 0; arm < 2; arm++) qsort(c[arm], (size_t)reps, 8, cmp), qsort(in[arm], (size_t)reps, 8, cmp);
         qsort(d, (size_t)reps, 8, cmp), lo = d[0], hi = d[reps - 1];
         double a = (c[0][1] + c[0][2]) / 2, b = (c[1][1] + c[1][2]) / 2;
-        printf(" A %.2fx %7.1fM ins  B %.2fx %7.1fM ins | B/A cyc %+.1f%% (pairs %+.1f..%+.1f) ins %+.1f%%\n", a / n.cyc, in[0][1] / 1e6, b / n.cyc, in[1][1] / 1e6,
+        printf(" A %.2fx %7.1fM ins  B %.2fx %7.1fM ins | B/A cyc %+.1f%% (pairs %+.1f..%+.1f) ins %+.1f%%", a / n.cyc, in[0][1] / 1e6, b / n.cyc, in[1][1] / 1e6,
                100 * (b / a - 1), 100 * lo, 100 * hi, 100 * (in[1][1] / in[0][1] - 1));
+        if (clear_us) printf(" | %.1f clears/Mcyc", (double)(clears - c0) / (now().cyc - n0.cyc) * 1e6);
+        printf("\n");
     }
     if (getenv("HV_DUMP")) { /* every translated block: VA, guest words, hot host words */
         FILE *f = fopen(getenv("HV_DUMP"), "wb");

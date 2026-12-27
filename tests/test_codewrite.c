@@ -50,15 +50,15 @@ static void *suspender(void *thread) { /* as a loaded host does: off for longer 
     return NULL;
 }
 
-static uint32_t emit_writer(uint32_t *c, int stores) {
+static uint32_t emit_writer(uint32_t *c, int stores, uint32_t base) {
     uint32_t n = 0, loop;
     /* x0 function page, x1 shared words, w2 the number (12 bits of it in the MOVZ), w4 "movz w0, #0" */
     loop = n;
     c[n++] = 0x11000442;                    /* add w2, w2, #1 */
     c[n++] = 0x12003c43;                    /* and w3, w2, #0xffff */
     c[n++] = 0x2a031483;                    /* orr w3, w4, w3, lsl #5 */
-    for (int i = 0; i < stores; i++) c[n++] = 0xb9000000u | (uint32_t)(64 + i) << 10 | 3; /* str w3, [x0, #...]: more of the same run */
-    c[n++] = 0xb9000003;                    /* str w3, [x0]: the function's MOVZ, last of the run */
+    for (int i = 0; i < stores; i++) c[n++] = 0xb9000000u | (uint32_t)(64 + i) << 10 | base << 5 | 3; /* str w3, [x0 or sp, #...]: more of the same run */
+    c[n++] = 0xb9000003 | base << 5;        /* str w3, [x0 or sp]: the function's MOVZ, last of the run */
     c[n++] = 0xd50b7520;                    /* ic ivau, x0 */
     c[n++] = 0xd5033b9f;                    /* dsb ish */
     c[n++] = 0x889ffc22;                    /* stlr w2, [x1] */
@@ -92,10 +92,10 @@ static uint32_t emit_caller(uint32_t *c) {
     return n;
 }
 
-static int round_of(const char *name, int regions, int stores, double secs) {
+static int round_of(const char *name, int regions, int stack, int stores, double secs) {
     memset(pt, 0, 4 * PAGE), memset(ram, 0, PAGES * PAGE);
     if (hv_machine_init(&m, 16 << 20)) return 1;
-    hv_knob[HV_K_REGIONS] = regions;
+    hv_knob[HV_K_REGIONS] = regions, hv_knob[HV_K_STACK] = stack;
     hv_machine_add_ram(&m, PT, 4 * PAGE, pt, 0);
     hv_machine_add_ram(&m, RAM, PAGES * PAGE, ram, 0);
     hv_flush_blocks(&m);
@@ -104,7 +104,7 @@ static int round_of(const char *name, int regions, int stores, double secs) {
     t[2048 + (RW >> 36 & 0x7ff)] = (PT + 2 * PAGE) | 3;
     t[4096 + (RW >> 25 & 0x7ff)] = (PT + 3 * PAGE) | 3;
     for (uint32_t p = 0; p < PAGES; p++) t[6144 + (RW >> 14 & 0x7ff) + p] = (RAM + p * PAGE) | 3 | 3u << 8 | 1u << 10 | 1u << 6;
-    emit_writer((uint32_t *)ram, stores);
+    emit_writer((uint32_t *)ram, stores, stack ? 31 : 0);
     emit_caller((uint32_t *)(ram + PAGE));
     uint32_t *f = (uint32_t *)(ram + 3 * PAGE);
     f[0] = 0x52800000, f[1] = 0xd65f03c0; /* movz w0, #0; ret */
@@ -119,7 +119,7 @@ static int round_of(const char *name, int regions, int stores, double secs) {
         c->el = 0, c->daif = 0;
         hv_tlb_flush(c);
         c->pc = RW + (uint64_t)i * PAGE;
-        c->x[0] = RW + 3 * PAGE, c->x[1] = RW + 2 * PAGE, c->x[4] = 0x52800000, c->x[19] = RW + 3 * PAGE;
+        c->x[0] = RW + 3 * PAGE, c->x[1] = RW + 2 * PAGE, c->x[4] = 0x52800000, c->x[19] = RW + 3 * PAGE, c->sp = RW + 3 * PAGE;
     }
     m.stop_pc = ~0ull;
     atomic_store(&stop, 0), atomic_store(&suspended, 0);
@@ -152,9 +152,10 @@ int main(void) {
     double secs = getenv("SECS") ? atof(getenv("SECS")) : 2;
     setvbuf(stdout, NULL, _IONBF, 0);
     pt = aligned_alloc(PAGE, 4 * PAGE), ram = aligned_alloc(PAGE, PAGES * PAGE);
-    failures += round_of("plain accesses", 0, 0, secs);
-    failures += round_of("HV_REGIONS, a run of 2", 64, 1, secs);
-    failures += round_of("HV_REGIONS, a run of 40", 64, 39, secs);
+    failures += round_of("plain accesses", 0, 0, 0, secs);
+    failures += round_of("HV_REGIONS, a run of 2", 64, 0, 1, secs);
+    failures += round_of("HV_REGIONS, a run of 40", 64, 0, 39, secs);
+    failures += round_of("HV_STACK, a run of 2 off SP", 64, 1, 1, secs);
     printf("code writes: %d failures\n", failures);
     return failures != 0;
 }

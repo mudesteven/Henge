@@ -217,6 +217,8 @@ void hv_tlb_flush(HvCpu *cpu) {
         memset(cpu->tlb_w, 0x80, sizeof cpu->tlb_w);
         memset(cpu->tlb_x, 0x80, sizeof cpu->tlb_x);
     }
+    hv_stack_drop(cpu);
+    hv_site_drop(cpu);
     cpu->nuser_fills = 0;
     cpu->nkernel_fills = 0;
     hv_tlb_stash_drop(cpu, -1);
@@ -445,8 +447,14 @@ static int reval_live(HvCpu *cpu, uint32_t code, WalkCache *wc) {
         return 0;
     }
     /* Only ever "invalid" is stored: another CPU may be dropping a tag this very moment, which must not come back. */
-    if (now.read_tag != e.read_tag) __atomic_store_n(&cpu->tlb_r[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
-    if (now.write_tag != e.write_tag) __atomic_store_n(&cpu->tlb_w[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+    if (now.read_tag != e.read_tag) {
+        __atomic_store_n(&cpu->tlb_r[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+        hv_site_drop(cpu);
+    }
+    if (now.write_tag != e.write_tag) {
+        __atomic_store_n(&cpu->tlb_w[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+        hv_stack_drop(cpu);
+    }
     if (now.exec_tag != e.exec_tag) __atomic_store_n(&cpu->tlb_x[code], HV_TLB_INVALID, __ATOMIC_RELAXED);
     return 1;
 }
@@ -486,6 +494,7 @@ static void ijc_reval(HvCpu *cpu, uint32_t cid) {
 
 /* TLBI of everything, for this CPU. */
 void hv_tlb_flush_all(HvCpu *cpu) {
+    if (cpu->sites_loose) hv_site_drop(cpu);
     HvPerCpu *p = cpu->pc_state;
     if (!hv_knob[HV_K_REVAL] || !p || !cpu->m || current_asid(cpu) < 0 || !(cpu->sctlr_el1 & 1) || p->ijc_low) {
         if (p) p->ijc_low = 0;
@@ -583,6 +592,7 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
 /* TTBR0 changed or an ASID was dropped: only user-half (TTBR0) translations go;
    the kernel's TTBR1 entries stay. */
 void hv_tlb_flush_user(HvCpu *cpu) {
+    hv_site_drop(cpu);
     __atomic_thread_fence(__ATOMIC_SEQ_CST); /* what this CPU did through the entries comes before they go, for others that look (drop_remote_slot) */
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
@@ -599,6 +609,7 @@ void hv_tlb_flush_user(HvCpu *cpu) {
 /* A TLBI for a big user range: only the user entries filled since the last
    flush that fall in it (all of them if there were too many to list). */
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
+    if (cpu->sites_loose & hv_site_bits(va, len)) hv_site_drop(cpu);
     uint32_t n = cpu->nuser_fills;
     if (n > HV_USER_FILLS) {
         hv_tlb_flush_user(cpu);
@@ -622,6 +633,7 @@ void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
    second, Sequoia none). Up to 64 MB page by page, as small ranges are; past that, a scan for kernel entries in the range
    and the kernel half of the branch caches. */
 void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
+    if (cpu->sites_loose & hv_site_bits(va, len)) hv_site_drop(cpu);
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.kernel_ranges++;
     uint64_t first = va & ~(uint64_t)PAGE_MASK;
     if (len <= (4096ull << HV_TLB_PAGE_BITS)) {
@@ -663,12 +675,18 @@ int hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
         HvTlbHalf *w = &cpu->tlb_w[c - 1];
         if (maps_writable(w, host_page)) w->tag = HV_TLB_INVALID;
     }
+    if (h) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        hv_stack_drop(cpu);
+    }
     return h != 0;
 }
 
 void hv_tlb_protect_code(HvCpu *cpu, const uint8_t *host_page) {
     for (uint32_t c = 0; c < HV_TLB_CODES; c++)
         if (maps_writable(&cpu->tlb_w[c], host_page)) cpu->tlb_w[c].tag = HV_TLB_INVALID;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    hv_stack_drop(cpu);
 }
 
 /* Forget one salt's cached targets in one 16 KB page. A page's 4096 possible
@@ -784,10 +802,11 @@ static int entry_maps(const HvTlbEntry *e, uint64_t va) {
    Whichever address space the TLBI names: one by VA drops global pages too (the shared region's), and entries do not say
    whether they are. */
 static void clear_va(HvCpu *cpu, uint64_t va, uint32_t idx) {
+    if (cpu->sites_loose & hv_site_bits(va, 1)) hv_site_drop(cpu);
     int exact = hv_knob[HV_K_TLBIEXACT];
     for (int el = 0; el < 3; el++) {
         uint32_t code = hv_tlb_code(idx, el);
-        if (exact) {
+        if (exact || (!el && cpu->sites_used)) { /* another page's entry gone would take every load site with it (hv_tlb_set) */
             HvTlbEntry e = hv_tlb_get(cpu, code);
             if (!entry_maps(&e, va)) continue;
         }
@@ -923,7 +942,10 @@ static void write_hint(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
 static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
     write_hint(cpu, ram, pg, code);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) cpu->tlb_w[code].tag = HV_TLB_INVALID;
+    if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
+        cpu->tlb_w[code].tag = HV_TLB_INVALID;
+        hv_stack_drop(cpu);
+    }
 }
 
 /* HV_KVA_HIST (measuring, for a kernel fastmem window): which kernel VAs get TLB fills, per GB from the bottom of xnu's
@@ -1097,6 +1119,7 @@ static int drop_remote_slot(HvCpu *target, uint32_t idx, uint64_t va, uint64_t s
             uint64_t page = k < 2 ? have + HV_TLB_ADJ : hv_exec_key(have, __atomic_load_n(&target->tlb_r[code].addend, __ATOMIC_RELAXED));
             if ((((page & low) - (va & low)) & 0x00ffffffffffffffull) >= span) continue;
             drop_tag(p, tag[k], have, wait);
+            if (!k && !t) *wait |= HV_DROP_SITES;
             fetched |= k == 2;
         }
     }
@@ -1108,7 +1131,8 @@ static int others_open(HvPerCpu *p, int wait) { return __atomic_load_n(&p->drops
 
 static void drop_others(HvCpu *target, uint64_t va, uint64_t span, int *wait) {
     HvPerCpu *p = target->pc_state;
-    if (others_open(p, *wait)) *wait |= HV_DROP_WAIT;
+    if (others_open(p, *wait)) *wait |= HV_DROP_WAIT | HV_DROP_SITES;
+    if (__atomic_load_n(&target->sites_loose, __ATOMIC_ACQUIRE) & hv_site_bits(va, span)) *wait |= HV_DROP_WAIT | HV_DROP_SITES;
     for (int k = 0; k < WALK_LOG; k++) {
         uint64_t pg = __atomic_load_n(&p->walk_page[k], __ATOMIC_RELAXED);
         if (pg != HV_WALK_ANY && ((pg - (va & WALK_PAGE_BITS)) & 0x00ffffffffffffffull) < span) *wait |= HV_DROP_WAIT;
@@ -1142,6 +1166,10 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid, int *wait) {
     /* fetched: the target may be running code from the page: it must leave and look again */
     int fetched = drop_remote_slot(target, idx, va, 1ull << HV_TLB_PAGE_BITS, wait);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (*wait & HV_DROP_OPEN) { /* the stack's page is a copy of an entry (hv_stack_drop) */
+        hv_stack_drop(target);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
     drop_others(target, va, 1ull << HV_TLB_PAGE_BITS, wait);
     /* Its cached branch targets in the page too: a cache fill checks the TLB
        entry first (hv_ijc_fill_checked), so one after this sees it gone, and one
@@ -1176,6 +1204,10 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
     for (uint64_t i = 0; i < npages && i < HV_TLB_SIZE; i++) /* past HV_TLB_SIZE pages the slots come round again */
         fetched |= drop_remote_slot(target, (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1), va, npages << HV_TLB_PAGE_BITS, wait);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (*wait & HV_DROP_OPEN) { /* the stack's page is a copy of an entry (hv_stack_drop) */
+        hv_stack_drop(target);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
     drop_others(target, va, npages << HV_TLB_PAGE_BITS, wait);
     uint64_t had[4] = {0}; /* by page, folded */
     for (uint64_t i = 0; i < npages; i++) {
@@ -1629,6 +1661,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     HvPerCpu *p = cpu->pc_state;
     HvMachine *m = cpu->m;
     if (old == now) return; /* the same address space: a TLB tagged by ASID would keep everything too */
+    hv_site_drop(cpu);
     if (p) memset(p->ran_user, 0, sizeof p->ran_user); /* in the kernel now: no user page's code runs */
     __atomic_thread_fence(__ATOMIC_SEQ_CST); /* TTBR0 is now's before anything of now's is read: against may_run's */
     static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */

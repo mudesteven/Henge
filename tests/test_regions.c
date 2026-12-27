@@ -1,5 +1,5 @@
 // HV_REGIONS: random programs of loads, stores and conditional branches off a few bases give the same registers, memory
-// and faults (ELR, ESR, FAR) with one check for many accesses as with a check for each. The bases lie near the ends of
+// and faults (ELR, ESR, FAR) with one check for many accesses (and the stack's page kept: HV_STACK) as with a check for each. The bases lie near the ends of
 // pages that are writable, read-only and unmapped, and at odd addresses; the programs also patch their own code.
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,7 +100,12 @@ static uint32_t make_program(void) {
         case 0: c[n++] = 0x54000000u | (1 + rnd(left < 12 ? left : 12)) << 5 | rnd(14); break;       /* B.cond */
         case 1: c[n++] = 0x34000000u | rnd(2) << 31 | rnd(2) << 24 | (1 + rnd(left < 12 ? left : 12)) << 5 | values[rnd(15)]; break;
         case 2: c[n++] = 0x36000000u | rnd(2) << 24 | rnd(32) << 19 | (1 + rnd(left < 12 ? left : 12)) << 5 | values[rnd(15)]; break;
-        case 3: { uint32_t b = bases[rnd(6)]; c[n++] = (rnd(2) ? 0x91000000u : 0xd1000000u) | rnd(24) << 10 | b << 5 | b; break; }
+        case 3:
+            if (rnd(2)) { /* SP by a multiple of 16, now and then by a page less or more */
+                c[n++] = (rnd(2) ? 0x91000000u : 0xd1000000u) | (rnd(5) ? rnd(12) * 16 << 10 : 1u << 22 | 4u << 10) | 31u << 5 | 31u;
+                break;
+            }
+            { uint32_t b = bases[rnd(6)]; c[n++] = (rnd(2) ? 0x91000000u : 0xd1000000u) | rnd(24) << 10 | b << 5 | b; break; }
         case 4: c[n++] = 0xeb00001fu | (uint32_t)values[rnd(14)] << 16 | (uint32_t)values[rnd(14)] << 5; break; /* CMP */
         case 5: c[n++] = 0x8b000000u | (uint32_t)values[rnd(14)] << 16 | (uint32_t)values[rnd(14)] << 5 | values[rnd(14)]; break;
         case 6: if (rnd(6) == 0) { c[n++] = 0xd5033bbf; break; } /* DMB ISH */ /* fall through */
@@ -128,7 +133,7 @@ static uint32_t make_program(void) {
 
 static void run(HvCpu *cpu, int el, uint64_t seed, int regions) {
     m.regions = 0;
-    hv_knob[HV_K_REGIONS] = regions;
+    hv_knob[HV_K_REGIONS] = regions, hv_knob[HV_K_STACK] = regions != 0;
     hv_flush_blocks(&m);
     uint64_t root = make_tables(el), s = seed * 0x9e3779b97f4a7c15ull + 1;
     for (uint32_t i = 0; i < DATA_SIZE; i += 8) {
@@ -168,7 +173,7 @@ static void run(HvCpu *cpu, int el, uint64_t seed, int regions) {
 int main(void) {
     static HvCpu a, b;
     static uint8_t want[DATA_SIZE], want_code[PAGE], start_code[PAGE];
-    int failures = 0, faults = 0, grouped = 0, programs = getenv("FUZZ") ? atoi(getenv("FUZZ")) : 3000;
+    int failures = 0, faults = 0, grouped = 0, stacks = 0, programs = getenv("FUZZ") ? atoi(getenv("FUZZ")) : 3000;
     setvbuf(stdout, NULL, _IONBF, 0);
     if (hv_machine_init(&m, 8 << 20) != 0) return 1;
     pt = aligned_alloc(PAGE, PT_SIZE), data = aligned_alloc(PAGE, DATA_SIZE), code = aligned_alloc(PAGE, PAGE);
@@ -189,6 +194,7 @@ int main(void) {
         run(&b, el, (uint64_t)k + 1, regions);
         int rb = hv_run(&b);
         for (int s = 0; s < 4; s++) grouped += b.gaddend[s] != 0;
+        stacks += b.stack_page != HV_TLB_INVALID;
         if (ra != HV_EXIT_HALT || rb != ra) { printf("  FAIL program %d: runs returned %d, %d\n", k, ra, rb), failures++; continue; }
         faults += a.esr_el1 >> 26 != 0x15;
         const char *what = a.elr_el1 != b.elr_el1 ? "ELR" : a.esr_el1 != b.esr_el1 ? "ESR" : a.far_el1 != b.far_el1 ? "FAR" :
@@ -202,7 +208,7 @@ int main(void) {
                (unsigned long long)a.far_el1, (unsigned long long)b.far_el1);
         for (int i = 0; i < 31; i++) if (a.x[i] != b.x[i]) printf("    x%d %llx, %llx\n", i, (unsigned long long)a.x[i], (unsigned long long)b.x[i]);
     }
-    if (!grouped || !faults || faults == programs) printf("  FAIL nothing tested: %d groups, %d faults\n", grouped, faults), failures++;
+    if (!grouped || !stacks || !faults || faults == programs) printf("  FAIL nothing tested: %d groups, %d stacks, %d faults\n", grouped, stacks, faults), failures++;
     printf("regions: %d programs (%d ended in a fault), %d failures\n", programs, faults, failures);
     return failures != 0;
 }

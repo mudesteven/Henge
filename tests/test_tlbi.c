@@ -29,6 +29,8 @@ __asm__(
     ".macro AGAIN\n cmp x6, x2\n cinc x3, x3, eq\n add x4, x4, #1\n b 1b\n .long 0\n .endm\n"
     "_g_plain:\n 1:\n str x5, [x1]\n ldr x6, [x1, #64]\n str x5, [x1]\n ldr x6, [x1, #64]\n AGAIN\n"
     "_g_pair:\n 1:\n stp x5, x5, [x1]\n ldp x6, x7, [x1, #64]\n AGAIN\n"
+    "_g_offset:\n 1:\n mov x9, #64\n str x5, [x1]\n ldr x6, [x1, x9]\n ldr x7, [x1, x9]\n cmp x7, x2\n csel x6, x7, x6, eq\n AGAIN\n"
+    "_g_displaced:\n 1:\n ldr x6, [x1, #64]\n str x5, [x10]\n AGAIN\n" /* x10: a page of the same TLB slot, so x1's is known only to the load (HV_SITES) */
     "_g_atomic:\n 1:\n ldr x6, [x1, #64]\n swpal x5, x8, [x1]\n AGAIN\n"
     /* Code in the page that moves (g_in*: both its pages hold the same), run from page 0 (g_run*). Its page's word, at a
        fixed address (x11), is POISON only while the page is not mapped and its TLBI is over. It uses x10's and x13's
@@ -71,7 +73,7 @@ __asm__(
     " ldr x11, [x9]\n cmp x11, x7\n ldr x11, [x6]\n cinc x11, x11, ne\n str x11, [x6]\n str xzr, [x9]\n str xzr, [x9, #64]\n"
     " ldr x11, [x6, #8]\n add x11, x11, #1\n str x11, [x6, #8]\n mov x11, x3\n mov x3, x4\n mov x4, x11\n"
     " add x10, x10, #1\n stlr x10, [x13]\n b 1b\n .long 0\n");
-extern const uint32_t g_in_tlbi[], g_copy1[], g_copy2[], g_storm[], g_sleep[], g_in_loop[], g_in_ret[], g_in_calls[], g_run[], g_run_call[], g_run_called[], g_run_direct[], g_plain[], g_pair[], g_atomic[], g_vae1is[], g_vaae1is[], g_vale1is[], g_rvae1is[], g_aside1is[], g_vmalle1is[], g_first[], g_second[];
+extern const uint32_t g_in_tlbi[], g_copy1[], g_copy2[], g_storm[], g_sleep[], g_in_loop[], g_in_ret[], g_in_calls[], g_run[], g_run_call[], g_run_called[], g_run_direct[], g_plain[], g_pair[], g_offset[], g_displaced[], g_atomic[], g_vae1is[], g_vaae1is[], g_vale1is[], g_rvae1is[], g_aside1is[], g_vmalle1is[], g_first[], g_second[];
 
 static HvMachine m;
 static HvCpu cpus[5];
@@ -112,7 +114,10 @@ static int round_of(const char *name, const uint32_t *user, uint32_t off, const 
     if (hv_machine_init(&m, 16 << 20)) return 1;
     hv_machine_add_ram(&m, PT, 5 * PAGE, pt, 0);
     hv_machine_add_ram(&m, RAM, 10 * PAGE, ram, 0);
+    int sites = hv_knob[HV_K_SITES];
+    if (user == g_displaced) hv_knob[HV_K_SITES] = 2;
     hv_flush_blocks(&m);
+    hv_knob[HV_K_SITES] = sites;
     uint64_t *t = (uint64_t *)(void *)pt, *pte = t + 6144 + (VA >> 14 & 0x7ff);
     const uint64_t valid = 3 | 3u << 8 | 1u << 10, poison = 0xdeadbeefcafef00dull, rw = 1u << 6 | 1u << 11, el1 = 1ull << 54;
     t[VA >> 47] = (PT + PAGE) | 3;
@@ -277,6 +282,9 @@ int main(void) {
     f += round_of("VAE1IS, plain accesses", g_plain, 0, g_vae1is, NULL, 1, s, NULL, 0);
     f += round_of("VAE1IS, plain, never suspended", g_plain, 0, g_vae1is, NULL, 0, s, NULL, 0);
     f += round_of("VAE1IS, pairs", g_pair, 0, g_vae1is, NULL, 1, s, NULL, 0);
+    f += round_of("VAE1IS, register offsets", g_offset, 0, g_vae1is, NULL, 1, s, NULL, 0);
+    f += round_of("VAE1IS, a page out of the TLB, HV_SITES", g_displaced, 0, g_vae1is, NULL, 1, s, NULL, 0);
+    f += round_of("RVAE1IS, a page out of the TLB, HV_SITES", g_displaced, 0, g_rvae1is, NULL, 1, s, NULL, 0);
     f += round_of("VAE1IS, atomics", g_atomic, 0, g_vae1is, NULL, 1, s, NULL, 0);
     f += round_of("VAE1IS, the page's end (the slow path)", g_plain, PAGE - 72, g_vae1is, NULL, 1, s, NULL, 0); /* the load in the last 8 bytes */
     f += round_of("VAAE1IS", g_plain, 0, g_vaae1is, NULL, 1, s, NULL, 0);
