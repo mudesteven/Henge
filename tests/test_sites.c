@@ -165,6 +165,28 @@ int main(void) {
             check(!memcmp(got, want, bytes), "what a load at a page's end returns", d);
         }
     }
+    /* Three CPUs: one has taken the page's entry out of this CPU's TLB for its TLBI, and has not got to asking for the sites (it
+       stands still here); a second's TLBI of the page is left to this CPU, which finds no entry; that one is over once this CPU
+       has acknowledged it, so by then the sites must be gone. */
+    for (int all = 0; all < 2; all++) for (int reval = 0; reval < 2; reval++) {
+        int n = all << 1 | reval, wait = 0;
+        hv_knob[HV_K_REVAL] = reval;
+        tables(pt, PT);
+        hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
+        for (int i = 0; i < 2; i++) check(go(0, P, 64) == 0x15 && cpu.x[3] == word(1, 64), "the loads", n);
+        *leaf(pt, P) = desc(3);
+        check(hv_tlbi_drop_remote_va(&cpu, P, 0, &wait) == 1 && (wait & HV_DROP_SITES), "the first TLBI drops the entry", n);
+        cpu.el = 1;
+        hv_cpu_post_tlbi(&cpu, 0, 8, 3, all ? 0 : 1, all ? 0 : P >> 12);
+        check(go(0, P, 64) == 0x15 && cpu.x[3] == word(3, 64), "a TLBI while another's is under way", n);
+        hv_cpu_post(&cpu, HV_REQ_SITES);
+        go(0, P, 64);
+        hv_tlbi_drop_over(&cpu, wait);
+    }
+    hv_knob[HV_K_REVAL] = 0;
+    tables(pt, PT);
+    *leaf(pt, P - PAGE) = desc(6), *leaf(pt, P + PAGE) = desc(4);
+    hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
     /* An address that differs from the page remembered, or from what stands for none, in every bit but the last few: the check's
        sum must not come round to a small number. The kernel's half, or no address at all: a fault, whatever is remembered. */
     for (int size = 0; size < 3; size++) for (int none = 0; none < 2; none++) for (uint64_t d = 1; d <= 24; d++) {
