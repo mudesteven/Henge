@@ -42,6 +42,7 @@ static uint32_t bl(uint64_t from, uint64_t to) { return 0x94000000u | ((uint32_t
 
 static void fresh(int hot) {
     hv_knob[HV_K_HOT] = hot, hv_knob[HV_K_SITES] = 2, hv_knob[HV_K_GSITES] = 14;
+    hv_knob[HV_K_NOCOPIES] = 0; /* the counts below are of entries that groups' plain copies use too */
     memset(pt, 0, 4 * PAGE), memset(ram, 0, PAGES * PAGE);
     uint64_t *t = (uint64_t *)(void *)pt;
     t[VA >> 47] = (PT + PAGE) | 3, t[2048 + (VA >> 36 & 0x7ff)] = (PT + 2 * PAGE) | 3, t[4096 + (VA >> 25 & 0x7ff)] = (PT + 3 * PAGE) | 3;
