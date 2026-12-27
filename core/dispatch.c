@@ -683,8 +683,10 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     case HV_OP_MSR:
         return hv_sysreg_msr(cpu, info->insn, info->pc);
     case HV_OP_SYS: {
+        uint64_t acked = cpu->pc_state ? cpu->pc_state->ack_seq : 0;
         uint32_t r = hv_sysreg_sys(cpu, info->insn, info->pc);
-        if (!r && ((info->insn >> 12) & 0xf) == 8 && tlbi_may_hit(cpu, info->insn, info->pc)) {
+        /* Or another CPU's TLBI, done here while this one waited, was of this page: it took that for leaving the block. */
+        if (!r && ((info->insn >> 12) & 0xf) == 8 && ((cpu->pc_state && cpu->pc_state->ack_seq != acked) || tlbi_may_hit(cpu, info->insn, info->pc))) {
             cpu->pc = info->pc + 4; /* the block carries on otherwise: leave, to fetch the rest anew */
             return 1;
         }
@@ -1194,6 +1196,12 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         fprintf(stderr, "hengevm: chain slot %u site %p to rx+%llx va %llx: block gen %u now %u\n", idx, (void *)site, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen);
     uint64_t xa = m->slot_xa[idx];
     uint64_t page_pa = b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+    if (xa & 1) {
+        /* Within a page: b must be in the exit's own. Its VA may have been mapped to another since the exit was left (a
+           TLBI done on the way here), and nothing would ever check again. */
+        if (page_pa != (xa & ~1ull)) return;
+        xa = 0;
+    }
     if (xa) {
         /* From another page: only to the block in the physical page the exit's
            check names, and not a stale one (see hv_invalidate_code). */
