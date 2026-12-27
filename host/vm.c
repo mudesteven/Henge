@@ -386,6 +386,7 @@ static void *kicker_thread(void *unused) {
             quiet = 0;
             continue;
         }
+        if (m.hot) hv_hot_sample(&m);
         hv_machine_kick_all(&m);
     }
     return NULL;

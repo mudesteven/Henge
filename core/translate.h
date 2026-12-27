@@ -50,6 +50,13 @@ uint32_t hv_translate_placed_seg(void);
 void hv_translate_discard_slots(HvMachine *m);
 int hv_translate_commit_slots(HvMachine *m);
 uint32_t hv_translate_last_words(void);
+/* HV_HOT (hot.c): b once more, as code that runs a lot: for HvHot hot - 1, into the arena of segment seg (hv_translate_place,
+   tr_mu held), with this CPU having it mapped at va. */
+int hv_translate_again(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, uint32_t hot, uint32_t seg, uint64_t va);
+uint32_t hv_translate_slots(uint32_t *slots, uint32_t max); /* its exits', before they are committed */
+int hv_hot_room(HvMachine *m, uint32_t seg, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at);
+uint32_t hv_hot_site(HvMachine *m, uint32_t hot, int store); /* an entry of HvCpu.sites for it, or ~0 */
+void hv_hot_sites_drop(HvMachine *m, uint32_t hot);
 
 int hv_branch_retarget(uint32_t *w, int64_t off);
 uint32_t hv_chain_insn(const uint32_t *site, const uint32_t *code);

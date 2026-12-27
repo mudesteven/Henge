@@ -3,7 +3,7 @@ CC = clang
 CFLAGS = -std=c11 -Wall -Wextra -O2 -g -Icore -Ihost -Idevices
 B = build
 
-CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
+CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/hot.o $(B)/mmu.o $(B)/memop.o \
        $(B)/exception.o $(B)/light.o $(B)/sysreg.o $(B)/machine.o
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/legacy_vmm.o $(B)/legacy_vmm_policy.o
 DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_hash.o $(B)/platform.o $(B)/serial.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/bdif.o $(B)/pcie.o \
@@ -12,7 +12,7 @@ ENGINE = $(CORE) $(HOST)
 METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
-        $(B)/test_mmu $(B)/test_exc $(B)/test_fastexc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash $(B)/test_wake $(B)/test_anyva $(B)/test_regions $(B)/test_codewrite $(B)/test_tlbi $(B)/test_tlbi_irq $(B)/test_global $(B)/test_stack $(B)/test_sites $(B)/test_gsites $(B)/test_misalign \
+        $(B)/test_mmu $(B)/test_exc $(B)/test_fastexc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash $(B)/test_wake $(B)/test_anyva $(B)/test_regions $(B)/test_codewrite $(B)/test_tlbi $(B)/test_tlbi_irq $(B)/test_global $(B)/test_stack $(B)/test_sites $(B)/test_gsites $(B)/test_hot $(B)/test_misalign \
         $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
@@ -94,6 +94,9 @@ $(B)/test_sites: tests/test_sites.c $(ENGINE)
 $(B)/test_misalign: tests/test_misalign.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_misalign.c $(ENGINE) -o $@
 
+$(B)/test_hot: tests/test_hot.c $(ENGINE)
+	$(CC) $(CFLAGS) tests/test_hot.c $(ENGINE) -o $@
+
 $(B)/test_gsites: tests/test_gsites.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_gsites.c $(ENGINE) -o $@
 
@@ -168,7 +171,8 @@ $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $
 	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -o $@
 
 test: all
-	@ulimit -s 65520; for t in $(TESTS); do echo "== $$t"; $$t || exit 1; done # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
+	@ulimit -s 65520; for t in $(TESTS); do echo "== $$t"; $$t || exit 1; done; \
+	for t in gsites regions codewrite misalign; do echo "== $(B)/test_$$t, every block translated twice"; HV_HOT=-1 HV_SITES=2 HV_GSITES=14 $(B)/test_$$t || exit 1; done # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
 
 $(B):
 	mkdir -p $(B)

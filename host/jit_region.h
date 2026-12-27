@@ -29,6 +29,7 @@ typedef struct HvJitRegion {
     /* The ring: seg_words 0 means none. used is where the next reservation goes, end where reservations stop
        (the start of the oldest code still kept), and a reservation never crosses from one segment into the next. */
     size_t seg_words;
+    size_t arena;       /* that many at the start of each are not handed out (HV_HOT has them); set before hv_jit_ring */
     uint32_t nseg;
     size_t end;
     int wrapped;        /* written all the way round since the last reset: every segment may hold code */
