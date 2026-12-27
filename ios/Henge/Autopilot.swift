@@ -21,6 +21,7 @@ import UIKit
 ///   cpus N             the CPUs setting (1-6) for the next Mac started; it stays, so set it back afterwards
 ///   env NAME [VALUE]   set (or unset) an engine environment setting for the next Mac started
 ///   balloon MB         ask the Mac for that much of its memory back (HV_BALLOON set), log what it gave
+///   mmubench [PAGES]   measure what mapping guest pages for the iPad's MMU to check would cost (no Mac running)
 ///   snap [NAME]        the Mac's screen (1920x1080) into Documents/NAME.jpg (snap.jpg)
 ///   log TEXT           a marker in henge.log
 ///   stop               stop the Mac
@@ -152,6 +153,10 @@ enum Autopilot {
                 unsetenv(kv[0])
                 HengeLog.log("autopilot", "env \(kv[0]) unset")
             }
+        case "mmubench": // "mmubench" or "mmubench 8192" (pages): what mapping guest pages for the iPad's MMU to check would cost (host/mmu_bench.c); no Mac running
+            let pages = UInt32(arg) ?? 0
+            let rc = await Task.detached(priority: .userInitiated) { hv_mmu_bench(pages) }.value
+            HengeLog.log("autopilot", "mmubench: \(rc == 0 ? "done" : "failed; see the mmubench: lines")")
         case "balloon": // "balloon 2048": ask the Mac to hand 2 GB of its memory back (needs HV_BALLOON in henge-env.txt)
             let got = henge_vm_balloon(Int(arg) ?? -1)
             HengeLog.log("autopilot", got < 0 ? "no balloon (set HV_BALLOON in henge-env.txt)" : "balloon: the Mac has handed over \(got) MB")
