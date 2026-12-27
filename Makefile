@@ -132,8 +132,10 @@ $(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(
 	$(CC) $(CFLAGS) -Iios/Henge/Native $^ $(SLIRP_LIBS) $(METAL_LIBS) -framework AudioToolbox -lcompression -o $@
 
 # By hand: libperl, libz, sqlite and Objective-C natively against the JIT, in cycles (see the file).
-$(B)/test_userbench: tests/test_userbench.c $(ENGINE)
-	$(CC) $(CFLAGS) $^ -lz -lobjc -o $@
+# The entitlement lets the system's JavaScriptCore make code in it.
+$(B)/test_userbench: tests/test_userbench.c $(ENGINE) tests/jit.entitlements
+	$(CC) $(CFLAGS) $(filter-out %.entitlements,$^) -lz -lobjc -o $@
+	codesign -f -s - --entitlements tests/jit.entitlements $@ 2>/dev/null
 
 test-vm-lifecycle: $(B)/test_vm_lifecycle
 	$(B)/test_vm_lifecycle
