@@ -64,6 +64,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->regions = hv_knob[HV_K_REGIONS];
     m->stack = hv_knob[HV_K_STACK];
     m->sites = hv_knob[HV_K_SITES];
+    m->gsites = hv_knob[HV_K_GSITES];
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
@@ -444,7 +445,10 @@ static void settle_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
     for (int i = 0; i < n; i++) {
         HvCpu *c = m->cpus[i];
         /* (With the big lock the others are between blocks.) */
-        if (c && hv_tlb_protect_code_page(c, ram, pg) && c != cpu && !m->big_lock_on) seq[i] = hv_cpu_post(c, 0);
+        if (!c || !hv_tlb_protect_code_page(c, ram, pg)) continue;
+        /* It has had a write entry for the page: a store may remember that yet, whatever became of the entry (HV_GSITES). */
+        if (c == cpu) hv_site_drop(c);
+        else if (!m->big_lock_on) seq[i] = hv_cpu_post(c, HV_REQ_SITES);
     }
     for (int i = 0; i < n; i++)
         if (seq[i]) hv_cpu_sync(cpu, m->cpus[i], seq[i]);

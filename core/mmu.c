@@ -454,6 +454,7 @@ static int reval_live(HvCpu *cpu, uint32_t code, WalkCache *wc) {
     if (now.write_tag != e.write_tag) {
         __atomic_store_n(&cpu->tlb_w[code].tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
         hv_stack_drop(cpu);
+        hv_site_drop(cpu);
     }
     if (now.exec_tag != e.exec_tag) __atomic_store_n(&cpu->tlb_x[code], HV_TLB_INVALID, __ATOMIC_RELAXED);
     return 1;
@@ -806,7 +807,7 @@ static void clear_va(HvCpu *cpu, uint64_t va, uint32_t idx) {
     int exact = hv_knob[HV_K_TLBIEXACT];
     for (int el = 0; el < 3; el++) {
         uint32_t code = hv_tlb_code(idx, el);
-        if (exact || (!el && cpu->sites_used)) { /* another page's entry gone would take every load site with it (hv_tlb_set) */
+        if (exact || (!el && cpu->sites_used)) { /* another page's entry gone would take every site with it (hv_tlb_set) */
             HvTlbEntry e = hv_tlb_get(cpu, code);
             if (!entry_maps(&e, va)) continue;
         }
@@ -1119,7 +1120,7 @@ static int drop_remote_slot(HvCpu *target, uint32_t idx, uint64_t va, uint64_t s
             uint64_t page = k < 2 ? have + HV_TLB_ADJ : hv_exec_key(have, __atomic_load_n(&target->tlb_r[code].addend, __ATOMIC_RELAXED));
             if ((((page & low) - (va & low)) & 0x00ffffffffffffffull) >= span) continue;
             drop_tag(p, tag[k], have, wait);
-            if (!k && !t) *wait |= HV_DROP_SITES;
+            if (k < 2 && !t) *wait |= HV_DROP_SITES;
             fetched |= k == 2;
         }
     }
