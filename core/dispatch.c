@@ -1383,6 +1383,11 @@ static int run_loop(HvCpu *cpu, int one) {
         int kicked = __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_ACQ_REL) != 0;
         /* A request posted since they were looked at above has just lost its kick: do it now, not whenever the next one comes. */
         if (kicked) hv_cpu_process_requests(cpu);
+        /* So has a halt or a flush: back to the top, still kicked. */
+        if (kicked && (cpu->halted || __atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) || __atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST))) {
+            __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_SEQ_CST);
+            continue;
+        }
         if (kicked && m->big_lock_on) {
             /* Give another CPU its turn. Whatever it does in between may touch
                what this CPU's exclusive monitor watches, so the monitor clears. */

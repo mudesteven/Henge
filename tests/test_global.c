@@ -94,7 +94,7 @@ int main(void) {
                 if (k == 6 && p == 2) va -= PAGE; /* only data in it: done from outside altogether */
                 r = k < 6 ? hv_tlbi_drop_remote_va(&cpu, va, (int)(asid >> 48), &wait) : hv_tlbi_drop_remote_range(&cpu, va, 2, (int)(asid >> 48), &wait);
                 if (r != 1) hv_cpu_post_tlbi(&cpu, 0, 8, k == 4 ? 3 : 2, 1, k == 4 ? va >> 12 | asid : va >> 14 | 2ull << 46 | asid);
-                else if (wait) hv_cpu_post(&cpu, 0);
+                else if (wait) hv_cpu_post(&cpu, wait & HV_DROP_RET ? HV_REQ_RET : 0);
                 hv_tlbi_drop_over(&cpu, wait);
             }
         }
