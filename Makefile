@@ -188,6 +188,7 @@ $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $
 test: all
 	@ulimit -s 65520; for t in $(TESTS); do echo "== $$t"; $$t || exit 1; done; \
 	for t in gsites regions codewrite misalign; do echo "== $(B)/test_$$t, every block translated twice"; HV_HOT=-1 HV_SITES=2 HV_GSITES=14 $(B)/test_$$t || exit 1; done # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
+	for k in "HV_HOT=-1 HV_SITES=2 HV_GSITES=14" "HV_REGIONS=64 HV_STACK=1"; do echo "== $(B)/test_empty, $$k"; env $$k $(B)/test_empty || exit 1; done
 
 $(B):
 	mkdir -p $(B)
