@@ -307,16 +307,9 @@ void hv_cpu_process_requests(HvCpu *cpu) {
     if (flags & HV_REQ_TLB_ALL) {
         cpu->m->stats.flush_why[7]++;
         hv_tlb_flush_all(cpu);
+        hv_sites_settle(cpu);
     } else {
         for (uint32_t i = 0; i < n; i++) hv_tlbi_apply(cpu, q[i].op1, q[i].crn, q[i].crm, q[i].op2, q[i].xt);
-    }
-    /* The TLBIs just done may be of a page whose entry a third CPU has taken out of this TLB for one of its own, without having
-       asked for the sites yet (hv_tlbi_drop_remote_va, then HV_REQ_SITES): there was no entry left to say that a site has the
-       page, and the acknowledgement below lets the CPU that sent ours go on. drops_open goes up before an entry goes, and comes
-       down only after its CPU has waited for the sites: whoever finds the entry gone sees it up, or finds the sites gone too. */
-    if (n || (flags & HV_REQ_TLB_ALL)) {
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&p->drops_open, __ATOMIC_SEQ_CST)) flags |= HV_REQ_SITES;
     }
     if (flags & HV_REQ_SITES) hv_site_drop(cpu);
     if (flags & HV_REQ_RET) hv_ijc_drop_code_page(cpu, 1);

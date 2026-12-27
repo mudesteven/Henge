@@ -20,5 +20,6 @@ uint64_t hv_counter(void);
 
 /* One TLBI on one CPU's own TLB and branch cache. */
 void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt);
+void hv_sites_settle(HvCpu *cpu); /* the end of a TLBI done on this CPU by other means than hv_tlbi_apply */
 
 #endif
