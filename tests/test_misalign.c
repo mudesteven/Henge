@@ -1,6 +1,7 @@
 // Accesses that must be aligned and are not, in a page the TLB has or not: an alignment fault, at both levels. The way that refills
 // the TLB and runs the access again must not take them: their check fails with the entry there too, so a load-acquire would go
-// round for ever, with no look at the interrupts.
+// round for ever, with no look at the interrupts. Nor may the host do them: what crosses 16 bytes faults there, in this program.
+// (A CPU with FEAT_LSE2 allows those within 16 aligned bytes. The guest is told it has none, ID_AA64MMFR2_EL1.AT = 0, so all may fault.)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 #include "dispatch.h"
 #include "machine.h"
 #include "mmu.h"
+#include "sysreg.h"
 
 #define PT 0x80000000ull
 #define RAM 0x90000000ull
@@ -23,6 +25,10 @@ static const struct { const char *name; uint32_t insn, bytes; int store, load; }
     {"stlr", 0xc89ffc25, 8, 1, 0},   {"stlr w", 0x889ffc25, 4, 1, 0}, {"stlrh", 0x489ffc25, 2, 1, 0}, {"stlrb", 0x089ffc25, 1, 1, 0},
     {"ldapr", 0xf8bfc024, 8, 0, 1},  {"ldapr w", 0xb8bfc024, 4, 0, 1}, {"ldlar", 0xc8df7c24, 8, 0, 1}, {"stllr", 0xc89f7c25, 8, 1, 0},
     {"swp", 0xf8258024, 8, 1, 1},    {"ldadd w", 0xb8250024, 4, 1, 1}, {"cas", 0xc8a47c25, 8, 1, 0},
+    {"ldapur", 0xd9400024, 8, 0, 1}, {"ldapur w", 0x99400024, 4, 0, 1}, {"ldapurh", 0x59400024, 2, 0, 1}, {"ldapurb", 0x19400024, 1, 0, 1},
+    {"stlur", 0xd9000025, 8, 1, 0},  {"stlur w", 0x99000025, 4, 1, 0}, {"stlurh", 0x59000025, 2, 1, 0}, {"stlurb", 0x19000025, 1, 1, 0},
+    {"ldapursw", 0x99800024, 4, 0, 0}, {"ldapursh", 0x59800024, 2, 0, 0}, {"ldaxr", 0xc85ffc24, 8, 0, 1}, {"ldxp w", 0x887f1824, 8, 0, 0},
+    {"casp w", 0x08247c26, 8, 0, 0},
 };
 
 int main(void) {
@@ -61,7 +67,7 @@ int main(void) {
             uint32_t ec = (uint32_t)(cpu.esr_el1 >> 26);
             memcpy(&now, ram + PAGE + at, have);
             int ok = r == HV_EXIT_HALT;
-            if (at & (ops[k].bytes - 1)) ok &= ec == 0x24u + (uint32_t)el && (cpu.esr_el1 & 0x3f) == 0x21 && cpu.far_el1 == cpu.x[1] && now == was;
+            if (at & (ops[k].bytes - 1)) ok &= ec == 0x24u + (uint32_t)el && (cpu.esr_el1 & 0x3f) == 0x21 && cpu.far_el1 == cpu.x[1] && now == was && (cpu.esr_el1 >> 6 & 1) == (uint64_t)(ops[k].store && !ops[k].load && ops[k].insn != 0xc8a47c25); /* one that also reads: a read */
             else {
                 ok &= ec == 0x15;
                 if (ops[k].load) ok &= cpu.x[4] == was;
@@ -71,6 +77,8 @@ int main(void) {
             if (!ok && failures++ < 20) printf("  FAIL %s at offset %u, el %d%s: exit %d esr %llx x4 %llx\n", ops[k].name, at, el, warm ? ", in the TLB" : "", r, (unsigned long long)cpu.esr_el1, (unsigned long long)cpu.x[4]);
         }
     }
+    cpu.el = 1, cpu.x[4] = ~0ull;
+    if (hv_sysreg_mrs(&cpu, 0xd5380744, 0) || (cpu.x[4] >> 32 & 15)) /* mrs x4, ID_AA64MMFR2_EL1 */ printf("  FAIL the guest is told it has FEAT_LSE2: these faults are wrong then\n"), failures++;
     printf("misaligned accesses: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
