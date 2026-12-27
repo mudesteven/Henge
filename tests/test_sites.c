@@ -174,6 +174,25 @@ int main(void) {
         for (int i = 0; i < 3; i++) go(entry, P + PAGE - (uint64_t)d, 0);
         check(m.stat_slow_mem == slow, "helpers for a load in a page's last bytes", d);
     }
+    /* HV_SITE_STAT: two loads in turn, of two pages, with an entry each and with one between them. */
+    hv_knob[HV_K_SITESTAT] = 1;
+    for (int shared = 0; shared < 2; shared++) {
+        hv_flush_blocks(&m), hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
+        m.next_site = 5;
+        for (int i = 0; i < 3; i++) go(0, P, 0);
+        m.next_site = 5 + HV_SITES + !shared;
+        for (int i = 0; i < 3; i++) go(32, P + PAGE, 0), go(0, P, 0);
+        HvSiteStat was = cpu.site_stat;
+        for (int i = 0; i < 10; i++) {
+            check(go(0, P, 0) == 0x15 && cpu.x[3] == word(1, 0), "a counted load", shared);
+            check(go(32, P + PAGE, 0) == 0x15 && cpu.x[4] == word(4, 8), "another", shared);
+        }
+        /* (the first of them finds its own page: it ran last) */
+        check(cpu.site_stat.misses - was.misses == (shared ? 19 : 0) && cpu.site_stat.taken - was.taken == (shared ? 19 : 0), "misses counted", shared);
+        hv_tlb_flush(&cpu), was = cpu.site_stat;
+        go(0, P, 0), go(0, P, 0), go(0, P, 0);
+        check(cpu.site_stat.misses - was.misses >= 1 && cpu.site_stat.taken == was.taken, "a miss after a drop is not another's doing", shared);
+    }
     printf("load sites: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
