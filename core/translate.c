@@ -1212,6 +1212,34 @@ static void put_site_miss(Emit *e, uint32_t site, int addr, int64_t bytes, int s
     plink(e, e->n - 1, 1, hit, 0);
 }
 
+/* HV_KSTACK: EL1 accesses off SP look at the page the stack was last in (HvCpu.kstack) before the TLB. In first translations
+   too (HV_HOT): there is one page, not one for each instruction. */
+static int kstack_here(const Emit *e, const HvMemOp *op) {
+    return e->m->kstack && (e->flags & HV_BLOCK_EL1) && op->rn == 31 && (op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR) &&
+           (op->mode == HV_ADDR_OFFSET || op->mode == HV_ADDR_PRE || op->mode == HV_ADDR_POST) && !op->align && !op->unpriv &&
+           !e->m->big_lock_on && !e->region && !(e->nogroup && e->ngrp) /* a group's plain copy */ && !e->in_cold && !e->flat && !e->slow_mem;
+}
+
+/* The way of a miss, in the cold part: the usual lookup (on to `slow` if that misses too), then the page's write entry, if it has
+   one, is what is remembered; back to hit with U = the addend. */
+static void put_kstack_miss(Emit *e, int table, int addr, int64_t bytes, int store, int T, int U, uint32_t hit, Ool slow) {
+    uint32_t k = HV_CPU_KSTACK + (uint32_t)sizeof(HvSite) * (uint32_t)(table - 1);
+    uint32_t tlb = put_tlb_slot(e, T, addr, table, store);
+    put(e, LDR_X(U, T, tlb));
+    put(e, SUB_X(U, addr, U));
+    put_add_imm(e, U, U, bytes - 1 - HV_TLB_ADJ); /* exactly: what is always in a page's last bytes must get its entry too */
+    put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
+    put(e, CBNZ_X(U));
+    slow.tag_off = tlb;
+    put_ool(e, slow);
+    if (!store) put(e, 0x91400000u | (HV_TLB_W_OFF >> 12) << 10 | (uint32_t)T << 5 | (uint32_t)T); /* the page's write entry, or one of no use */
+    put_stack_fill(e, k, addr, T, U, tlb);
+    put_tlb_slot(e, T, addr, table, store); /* this access's own again: a page one may only read has no addend in tlb_w */
+    put(e, LDR_X(U, T, tlb + 8));
+    put(e, B_OP);
+    plink(e, e->n - 1, 1, hit, 0);
+}
+
 static int sites_here(const Emit *e) {
     return e->sites > 0 && !e->m->big_lock_on && !(e->flags & HV_BLOCK_EL1) && !e->in_cold && !e->flat && !e->slow_mem;
 }
@@ -1370,6 +1398,13 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         } else {
             ch = op.rn;
         }
+        if (kstack_here(e, &op)) {
+            uint32_t to_miss = put_site_check(e, HV_CPU_KSTACK + (uint32_t)sizeof(HvSite) * (uint32_t)(g_el - 1), ch, len, T, U), hit = e->n;
+            cold_on(e);
+            link_here(e, to_miss, 0);
+            put_kstack_miss(e, g_el, ch, len, grp->store, T, U, hit, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
+            cold_off(e);
+        } else {
         uint32_t gtlb = put_tlb_slot(e, T, ch, g_el, grp->store);
         put(e, LDR_X(U, T, gtlb));
         put(e, SUB_X(U, ch, U));
@@ -1378,6 +1413,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, CBNZ_X(U));
         put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
         put(e, LDR_X(U, T, gtlb + 8));
+        }
         put(e, STR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
         put(e, ADD_LSL(A, ch, U, 0)); /* host address of base + lo */
     } else if (role == 2) {
@@ -1435,7 +1471,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                (op.mode == HV_ADDR_REG || e->sites > 1) && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST;
     uint32_t site_miss = 0, site_hit = 0, site_no = 0;
     if (site && !(site_no = site_new(e, op.store ? 1 : 0))) site = 0;
-    if (site) {
+    int ks = !role && kstack_here(e, &op); /* never both: sites are for EL0 */
+    if (ks) site_no = HV_CPU_KSTACK + (uint32_t)sizeof(HvSite) * (uint32_t)(el_idx - 1);
+    if (site || ks) {
         site_miss = put_site_check(e, site_no, addr, op.bytes, T, U);
         site_hit = e->n;
     } else if (!role) {
@@ -1579,7 +1617,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     }
     unspill(e, s, 3);
     if (slow != ~0u) e->ool[slow].join = e->n;
-    if (site) {
+    if (site || ks) {
         uint32_t after = e->n;
         cold_on(e);
         link_here(e, site_miss, 0);
@@ -1587,7 +1625,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         int copy = e->region && !e->nogroup && e->cl_end[e->cur_i];
         if (copy && need_spill(s, 3, none)) e->overflow = 1;
         uint32_t k = e->nool;
-        put_site_miss(e, site_no, addr, op.bytes, op.store, T, U, site_hit, copy ? (Ool){.kind = OOL_COPY, .pc = e->cur_i} :
+        int refill = op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST; /* those change their base: to the helper, as in line */
+        if (ks) put_kstack_miss(e, el_idx, addr, op.bytes, op.store, T, U, site_hit, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
+                                .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
+                                .rflags = refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0});
+        else put_site_miss(e, site_no, addr, op.bytes, op.store, T, U, site_hit, copy ? (Ool){.kind = OOL_COPY, .pc = e->cur_i} :
                                    (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}, .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U,
                                          .bytes = (uint8_t)op.bytes, .rflags = 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (op.bytes - 1) << 3});
         if (!copy) { /* a refilled miss, and the helper once it has done the access, come back through here */

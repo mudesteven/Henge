@@ -65,6 +65,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->anyva = hv_knob[HV_K_ANYVA];
     m->regions = hv_knob[HV_K_REGIONS];
     m->stack = hv_knob[HV_K_STACK];
+    m->kstack = hv_knob[HV_K_KSTACK];
     m->sites = hv_knob[HV_K_SITES];
     m->gsites = hv_knob[HV_K_GSITES];
     hv_hot_reset(m);
