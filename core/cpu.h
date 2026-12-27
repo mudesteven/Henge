@@ -16,7 +16,7 @@ enum HvHaltReason {
    translated code checks "same page, and the access ends in it" for any access
    of up to 16 bytes with one subtract and shift: VA - tag = offset + 15 must
    be below 16 KB. (An access in a page's last 15 bytes takes the slow path.)
-   Invalid tags are HV_TLB_INVALID, which no address minus it brings near 0.
+   Invalid tags are HV_TLB_INVALID here; what is in the arrays instead, so that no address passes, is hv_tlb_empty's.
    In the HvCpu an entry is kept in three pieces, by what translated code reads together (see tlb_r). */
 typedef struct HvTlbEntry {
     uint64_t read_tag;
@@ -392,9 +392,29 @@ static inline int hv_tlb_table(const HvCpu *cpu, int el) {
 /* An entry's code (as user_fills, kernel_fills and the stashes keep it): which of the three arrays' elements are its. */
 static inline uint32_t hv_tlb_code(uint32_t slot, int table) { return (uint32_t)table << HV_TLB_BITS | slot; }
 
-/* The entry at code, whole. */
+/* The read or write tag of an empty entry at code. Translated code takes an address for a hit if it is from HV_TLB_REACH bytes
+   before the tag to a page and a little after it, in the slot its own bits 27..14 name. Any 64-bit value may be an address (a
+   guest program loads from what it likes), so whatever one value were the empty tag, the addresses at it would hit in the slot
+   it names. So there are two, that name slots far apart, and each is only where the other's addresses go: HV_TLB_INVALID (what
+   memset leaves) but in the 8 slots around the one it names itself, HV_TLB_INVALID2 there.
+   The exec tags need no second one: they are compared whole, with keys of pages (or by C, which then looks whether the
+   address is in the RAM), and no page the walk can map has HV_TLB_INVALID as its key: its bits 55..48 are 0x80.
+   Should one hit all the same: an address at either value plus the addend of an empty entry, or any real addend, is no
+   address a process can have (its bits 55..48 are not 0). */
+#define HV_TLB_INVALID2 0x8080808088808080ull
+#define HV_TLB_REACH 4096
+#define HV_TLB_NAMES(va) ((uint32_t)((va) >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1))
+#define HV_TLB_NEAR (HV_TLB_NAMES(HV_TLB_INVALID) & ~7u) /* the first of the 8 */
+static inline uint64_t hv_tlb_empty(uint32_t code) {
+    return (code & (HV_TLB_SIZE - 1) & ~7u) == HV_TLB_NEAR ? HV_TLB_INVALID2 : HV_TLB_INVALID;
+}
+_Static_assert((HV_TLB_NAMES(HV_TLB_INVALID - HV_TLB_REACH) & ~7u) == HV_TLB_NEAR && (HV_TLB_NAMES(HV_TLB_INVALID + (1u << HV_TLB_PAGE_BITS) + 2 * HV_TLB_ADJ) & ~7u) == HV_TLB_NEAR, "what HV_TLB_INVALID lets hit is in the 8 slots");
+_Static_assert((HV_TLB_NAMES(HV_TLB_INVALID2 - HV_TLB_REACH) & ~7u) != HV_TLB_NEAR && (HV_TLB_NAMES(HV_TLB_INVALID2 + (1u << HV_TLB_PAGE_BITS) + 2 * HV_TLB_ADJ) & ~7u) != HV_TLB_NEAR, "what HV_TLB_INVALID2 lets hit is not");
+
+/* The entry at code, whole: HV_TLB_INVALID for each tag that is empty. */
+static inline uint64_t hv_tlb_tag(uint64_t tag) { return tag == HV_TLB_INVALID2 ? HV_TLB_INVALID : tag; } /* no page's: those end in -HV_TLB_ADJ */
 static inline HvTlbEntry hv_tlb_get(const HvCpu *cpu, uint32_t code) {
-    return (HvTlbEntry){cpu->tlb_r[code].tag, cpu->tlb_w[code].tag, cpu->tlb_x[code], cpu->tlb_r[code].addend};
+    return (HvTlbEntry){hv_tlb_tag(cpu->tlb_r[code].tag), hv_tlb_tag(cpu->tlb_w[code].tag), cpu->tlb_x[code], cpu->tlb_r[code].addend};
 }
 static inline HvTlbEntry hv_tlb_at(const HvCpu *cpu, uint32_t slot, int table) { return hv_tlb_get(cpu, hv_tlb_code(slot, table)); }
 
@@ -421,9 +441,9 @@ static inline void hv_site_drop(HvCpu *cpu) {
     __atomic_store_n(&cpu->sites_loose, 0, __ATOMIC_RELEASE);
 }
 
-/* Put a whole entry at code: the addend into both halves, whatever the tags (C reads tlb_r's). */
+/* Put a whole entry at code: the addend into tlb_r whatever the tags (C reads it there), into tlb_w if stores may use it. */
 static inline void hv_tlb_set(HvCpu *cpu, uint32_t code, HvTlbEntry v) {
-    uint64_t rt = cpu->tlb_r[code].tag, wt = cpu->tlb_w[code].tag, was = rt != HV_TLB_INVALID ? rt : wt;
+    uint64_t rt = hv_tlb_tag(cpu->tlb_r[code].tag), wt = hv_tlb_tag(cpu->tlb_w[code].tag), was = rt != HV_TLB_INVALID ? rt : wt;
     if (code < HV_TLB_SIZE && cpu->sites_used && was != HV_TLB_INVALID &&
         ((rt != HV_TLB_INVALID && rt != v.read_tag) || (wt != HV_TLB_INVALID && wt != v.write_tag) || cpu->tlb_r[code].addend != v.addend)) {
         uint64_t other = v.read_tag != HV_TLB_INVALID ? v.read_tag : v.write_tag; /* neither: cleared, or now for execution only */
@@ -433,13 +453,14 @@ static inline void hv_tlb_set(HvCpu *cpu, uint32_t code, HvTlbEntry v) {
             __atomic_thread_fence(__ATOMIC_RELEASE); /* seen by whoever sees the entry replaced (drop_others) */
         }
     }
-    cpu->tlb_r[code] = (HvTlbHalf){v.read_tag, v.addend};
-    cpu->tlb_w[code] = (HvTlbHalf){v.write_tag, v.addend};
+    int r = v.read_tag != HV_TLB_INVALID, w = v.write_tag != HV_TLB_INVALID;
+    cpu->tlb_r[code] = (HvTlbHalf){r ? v.read_tag : hv_tlb_empty(code), v.addend};
+    cpu->tlb_w[code] = (HvTlbHalf){w ? v.write_tag : hv_tlb_empty(code), w ? v.addend : (int64_t)HV_TLB_INVALID};
     cpu->tlb_x[code] = v.exec_tag;
     hv_stack_drop(cpu);
 }
 
-/* Empty the entry at code (what memset(0x80) left in the old single array: every word HV_TLB_INVALID). */
+/* Empty the entry at code (what memset(0x80) and the second tags leave: hv_tlb_flush). */
 static inline void hv_tlb_clear(HvCpu *cpu, uint32_t code) {
     hv_tlb_set(cpu, code, (HvTlbEntry){HV_TLB_INVALID, HV_TLB_INVALID, HV_TLB_INVALID, (int64_t)HV_TLB_INVALID});
 }

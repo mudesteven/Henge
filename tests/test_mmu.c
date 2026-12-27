@@ -668,6 +668,42 @@ int main(void) {
         if (!linked) hv_ijc_drop_code_page(&cpu, V);
         CHECK(!linked && was_in && !CACHED(cpu.ijc_salt[0]), "when the ids run out the chains start over");
         hv_knob[HV_K_PAGEIDS] = ids;
+        {
+        /* A process's own page that is global by the time its cached targets are checked: they stay, and from then on a TLBI
+           that names another ASID is about them too. A big range with a global page in it has them checked whatever HV_REVAL
+           says (0): at once for the running process, for another (away) when it runs next. HV_REVAL: so does one of everything. */
+        const uint64_t P = PT_PA + 0xc0000, G = V + (8ull << 14);
+        uint64_t *own = map(ta, 14, 48, V, 3, 0, 0), pa2;
+        map(ta, 14, 48, G, 3, (P + (8ull << 14)) | PAGE | AF | AP(1), 0);
+        static HvBlock gb;
+        gb = (HvBlock){.va = V + 0x40, .pa = P + 0x40, .ram = &m.ram[m.nram - 1], .code = (uint32_t *)(uintptr_t)0x1234};
+        for (int c = 0; c < 4; c++) {
+            int away = c & 1, all = c >> 1;
+            hv_knob[HV_K_REVAL] = all;
+            cpu.ttbr0_el1 = A;
+            memset(cpu.pc_state->global_pages, 0, sizeof cpu.pc_state->global_pages);
+            cpu.pc_state->global_lo = ~0ull, cpu.pc_state->global_hi = 0;
+            *own = P | PAGE | AF | AP(1) | NG;
+            hv_tlb_flush(&cpu);
+            hv_mmu_access(&cpu, V, HV_ACC_READ, 0, &pa2);
+            if (!all) hv_mmu_access(&cpu, G, HV_ACC_READ, 0, &pa2); /* the global page that makes the range everyone's */
+            hv_ijc_fill(&cpu, &gb);
+            uint64_t salt = cpu.ijc_salt[0];
+            *own = P | PAGE | AF | AP(1);
+            if (away) cpu.ttbr0_el1 = B, hv_tlb_switch_user(&cpu, A, B), hv_ijc_switch(&cpu);
+            if (all) hv_tlb_flush_all(&cpu);
+            else hv_ijc_drop_range(&cpu, V, 1024ull << 14, 99);
+            if (away) {
+                cpu.ttbr0_el1 = A, hv_tlb_switch_user(&cpu, B, A), hv_ijc_switch(&cpu); /* checked here */
+                cpu.ttbr0_el1 = B, hv_tlb_switch_user(&cpu, A, B), hv_ijc_switch(&cpu);
+            }
+            int kept = CACHED(salt);
+            hv_tlb_flush_va_page(&cpu, V, 99);
+            checks++;
+            if (!kept || CACHED(salt)) printf("  FAIL a page that became global (%s, %s): its target %s\n", all ? "TLBI of everything" : "big range", away ? "switched out" : "running",
+                                              kept ? "outlived a TLBI that names another ASID" : "was not kept"), failures++;
+        }
+        }
         hv_knob[HV_K_REVAL] = knob;
     }
 
