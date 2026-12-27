@@ -44,6 +44,9 @@ typedef struct HvSite { uint64_t page; int64_t addend; } HvSite;
 /* As many as a load reaches from the HvCpu, with the TLB's first entries: a larger table takes one more instruction before each access,
    which cost 2-5%. Given out in turn: two instructions that run at the same time and share one take it from each other every time. */
 #define HV_SITES 1888
+/* The first ones are for what reads, the rest for what writes. Never one for both: a page that a load found may be read-only, or have
+   code in it, and a store that finds it remembered asks no more. */
+#define HV_SITES_READ 1248
 /* HV_SITE_STAT: how often a site did not have its page (counted by translated code, on that way only), and how often that was because
    another site had the entry meanwhile: whether the entries are too few for what runs. by: whose each is, the number of the round in
    which it was given out. */

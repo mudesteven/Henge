@@ -176,6 +176,33 @@ int main(void) {
             if (kinds[kind].loads || kind == 4) check(cpu.x[4] == want, "what a load at a page's end returns", kinds[kind].name, d);
         }
     }
+    /* One that reads and one that writes, given their entries at the same turn: what the reading one found, in a page that may only be
+       read or that has code in it, is no leave for the other to write there. */
+    for (int r = 0; r < KINDS; r++) for (int w = 0; w < KINDS; w++) if (!kinds[r].stores && kinds[w].stores) for (int code = 0; code < 2; code++) {
+        int n = r << 8 | w << 4 | code;
+        uint64_t v = 0xd4000001d2800003ull | 7u << 5, to = 0xd4000001d2800003ull | 70u << 5; /* movz x3, #n; svc */
+        fresh(), hv_flush_blocks(&m);
+        m.next_site[0] = m.next_site[1] = 0;
+        go(r, 0, P, 1), go(w, 1, ALIAS, 1);
+        memcpy(ram + PAGE + 64, &v, 8);
+        *leaf(pt, P) = desc(1, code ? AP_RW : AP_RO), hv_tlb_flush(&cpu);
+        if (code) check(run(&cpu, P + PAGE + 64, 0, 0) == 0x15 && cpu.x[3] == 7, "the code there", kinds[w].name, n);
+        for (int i = 0; i < 3; i++) go(r, 0, P, 1);
+        uint32_t ec = go(w, 1, P, to);
+        if (code) check(ec == 0x15 && word(1) == to && run(&cpu, P + PAGE + 64, 0, 0) == 0x15 && cpu.x[3] == 70, "a store to code that a load remembers", kinds[w].name, n);
+        else check(ec == 0x24 && word(1) == v, "a store to a read-only page that a load remembers", kinds[w].name, n);
+    }
+    /* And at any turn: no entry is ever used by both. */
+    static uint8_t used[HV_SITES];
+    for (uint32_t turn = 0; turn < 2 * HV_SITES; turn += 11) for (int kind = 0; kind < KINDS; kind++) {
+        if (!kind) fresh(), hv_flush_blocks(&m), m.next_site[0] = m.next_site[1] = turn;
+        hv_tlb_flush(&cpu);
+        for (int i = 0; i < 3; i++) go(kind, 0, P, 1);
+        for (uint32_t i = 0; i < HV_SITES; i++) if (cpu.sites[i].page != HV_TLB_INVALID) used[i] |= kinds[kind].stores ? 2 : 1;
+    }
+    int reads = 0, writes = 0, both = 0;
+    for (uint32_t i = 0; i < HV_SITES; i++) reads += used[i] == 1, writes += used[i] == 2, both += used[i] == 3;
+    check(!both && reads > 200 && writes > 200, "entries that both a load and a store use", "any", both);
     printf("group, store and pair sites: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

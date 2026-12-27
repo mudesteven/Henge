@@ -341,7 +341,7 @@ typedef struct HvMachine {
     int stack;               /* HV_STACK, likewise */
     int sites;               /* HV_SITES, likewise */
     int gsites;              /* HV_GSITES, likewise; only with sites */
-    uint32_t next_site;      /* the next access's entry in HvCpu.sites: they go round */
+    uint32_t next_site[2];   /* the next entry in HvCpu.sites for a read, for a write: they go round, each in its part */
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */
     uint32_t *slot_site;     /* JIT word offset + 1 (0: NULL) of the B chaining rewrites */
