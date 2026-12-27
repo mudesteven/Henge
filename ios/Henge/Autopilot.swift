@@ -136,6 +136,8 @@ enum Autopilot {
             } else {
                 HengeLog.log("autopilot", "snap: no screen to read")
             }
+        case "devstate": // what the devices and CPUs are waiting for, into the log
+            henge_vm_devstate()
         case "cpus": // "cpus 2": the CPU count the next Mac started gets (the CPUs setting, kept: put it back after a test)
             if let n = Int(arg), (1...6).contains(n) {
                 UserDefaults.standard.set(n, forKey: "henge.cpus")
