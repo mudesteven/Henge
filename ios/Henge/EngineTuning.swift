@@ -9,6 +9,7 @@ enum EngineTuning {
     static let wfiSpinKey = "henge.perf.wfiSpin"
     static let fastFlushKey = "henge.perf.fastFlush"
     static let groupsKey = "henge.perf.groups"
+    static let sitesKey = "henge.perf.sites"
 
     static let defaults: [String: String] = [
         // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
@@ -19,6 +20,10 @@ enum EngineTuning {
         // On for devices: an iPad measured 11% more frames with accesses grouped (one TLB check for several on one
         // base register) and far fewer display freezes with the refresh event (issue #164). The Mac tool leaves both off.
         "HV_GROUPS": "1",
+        // Loads and stores remember the page they used last. M2 iPad, 2026-12-26: gzip -24% time, perl -13%, JavaScript 0 to -15%,
+        // but process starts +8%. The Mac tool leaves both off.
+        "HV_SITES": "2",
+        "HV_GSITES": "14",
         "HV_PVG_VBLANK": "1",
         // No HV_BALLOON default (#214 set "0"), so MemoryRelief (KeepAlive.swift) finds no balloon and does nothing:
         // the balloon is untried on a phone, it can punch a whole 16 KB page for a 4 KB one the guest lists
@@ -37,6 +42,7 @@ enum EngineTuning {
         if [30, 120].contains(d.integer(forKey: refreshKey)) { env["HV_HZ"] = String(d.integer(forKey: refreshKey)) }
         if d.bool(forKey: superblocksKey) { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }
         if d.object(forKey: groupsKey) as? Bool == false { env["HV_GROUPS"] = "0" }
+        if d.object(forKey: sitesKey) as? Bool == false { env["HV_SITES"] = "0"; env["HV_GSITES"] = "0" }
         if d.bool(forKey: wfiSpinKey) { env["HV_WFI_SPIN"] = "50" }
         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
