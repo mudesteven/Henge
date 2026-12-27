@@ -683,8 +683,10 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     case HV_OP_MSR:
         return hv_sysreg_msr(cpu, info->insn, info->pc);
     case HV_OP_SYS: {
+        uint64_t acked = cpu->pc_state ? cpu->pc_state->ack_seq : 0;
         uint32_t r = hv_sysreg_sys(cpu, info->insn, info->pc);
-        if (!r && ((info->insn >> 12) & 0xf) == 8 && tlbi_may_hit(cpu, info->insn, info->pc)) {
+        /* Or another CPU's TLBI, done here while this one waited, was of this page: it took that for leaving the block. */
+        if (!r && ((info->insn >> 12) & 0xf) == 8 && ((cpu->pc_state && cpu->pc_state->ack_seq != acked) || tlbi_may_hit(cpu, info->insn, info->pc))) {
             cpu->pc = info->pc + 4; /* the block carries on otherwise: leave, to fetch the rest anew */
             return 1;
         }

@@ -43,6 +43,7 @@ __asm__(
     /* The same but for the register they count in */
     "_g_copy1:\n 1:\n .rept 100\n add x1, x1, #1\n b . + 8\n nop\n .endr\n b 1b\n .long 0\n"
     "_g_copy2:\n 1:\n .rept 100\n add x2, x2, #1\n b . + 8\n nop\n .endr\n b 1b\n .long 0\n"
+    "_g_in_tlbi:\n 1:\n tlbi vae1is, x14\n dsb ish\n LOOK\n b 1b\n .long 0\n" /* stays in it, waiting for the other CPU now and then */
     "_g_run:\n br x16\n .long 0\n"
     "_g_run_call:\n 1:\n str x5, [x10]\n blr x16\n b 1b\n .long 0\n"
     "_g_run_called:\n br x16\n str x5, [x10]\n ret\n .long 0\n"        /* x17: its second instruction */
@@ -70,7 +71,7 @@ __asm__(
     " ldr x11, [x9]\n cmp x11, x7\n ldr x11, [x6]\n cinc x11, x11, ne\n str x11, [x6]\n str xzr, [x9]\n str xzr, [x9, #64]\n"
     " ldr x11, [x6, #8]\n add x11, x11, #1\n str x11, [x6, #8]\n mov x11, x3\n mov x3, x4\n mov x4, x11\n"
     " add x10, x10, #1\n stlr x10, [x13]\n b 1b\n .long 0\n");
-extern const uint32_t g_copy1[], g_copy2[], g_storm[], g_sleep[], g_in_loop[], g_in_ret[], g_in_calls[], g_run[], g_run_call[], g_run_called[], g_run_direct[], g_plain[], g_pair[], g_atomic[], g_vae1is[], g_vaae1is[], g_vale1is[], g_rvae1is[], g_aside1is[], g_vmalle1is[], g_first[], g_second[];
+extern const uint32_t g_in_tlbi[], g_copy1[], g_copy2[], g_storm[], g_sleep[], g_in_loop[], g_in_ret[], g_in_calls[], g_run[], g_run_call[], g_run_called[], g_run_direct[], g_plain[], g_pair[], g_atomic[], g_vae1is[], g_vaae1is[], g_vale1is[], g_rvae1is[], g_aside1is[], g_vmalle1is[], g_first[], g_second[];
 
 static HvMachine m;
 static HvCpu cpus[5];
@@ -153,7 +154,7 @@ static int round_of(const char *name, const uint32_t *user, uint32_t off, const 
             c->el = 0, c->daif = 0, c->spsel = 0, c->pc = VA;
             c->x[1] = VA + 2 * PAGE + off, c->x[2] = poison, c->x[5] = 5;
             c->x[10] = ALIAS, c->x[13] = ALIAS + (1ull << 28), c->x[11] = VA + 9 * PAGE + off, c->x[12] = VA + 10 * PAGE + off, c->x[16] = VA + 2 * PAGE + 0x100, c->x[17] = VA + 4;
-            if (kind == 2) c->el = 1, c->spsel = 1, c->pc |= hi, c->x[16] |= hi, c->x[17] |= hi;
+            if (kind == 2) c->x[14] = (VA + 8 * PAGE) >> 12, c->el = 1, c->spsel = 1, c->pc |= hi, c->x[16] |= hi, c->x[17] |= hi;
             continue;
         }
         c->pc = VA + (i == 1 ? 8 : 13) * PAGE;
@@ -292,6 +293,7 @@ int main(void) {
         f += round_of("VAE1IS, called, never suspended", g_run_call, 0, g_vae1is, NULL, 0, s, g_in_ret, kind);
         f += round_of("VAE1IS, returned to", g_run_called, 0, g_vae1is, NULL, 1, s, g_in_calls, kind);
         f += round_of("VAE1IS, called directly", g_run_direct, 0, g_vae1is, NULL, 1, s, g_in_ret, kind);
+        if (kind == 2) f += round_of("VAE1IS, it does TLBIs itself", g_run, 0, g_vae1is, NULL, 1, s, g_in_tlbi, kind);
     }
     f += exits_stay_in_their_page();
     f += storm(2 * s);
