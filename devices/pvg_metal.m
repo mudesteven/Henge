@@ -70,6 +70,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     uint8_t *mapped;
     BOOL mapping_in_buffer; /* the buffer over them frees them */
     BOOL plain_buffer; /* the object is that buffer */
+    uint64_t checked; /* the command (HvReplay's commands) that last compared the mapping with the guest's table */
     uint32_t generation; /* a new mapping since: what was made from it is out of date */
     HvObject *follows; /* made from this one's buffer */
     uint32_t follows_generation;
@@ -143,6 +144,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     NSMutableDictionary<NSString *, NSMutableData *> *planar_hashes; /* and what its planes held when last copied */
     NSMutableSet<NSString *> *complaints;
     uint64_t execs, draws, failed, heap_bytes, synced, remaps;
+    uint64_t commands; /* begun: each looks at the guest pages of an object it uses once (see object:task:) */
     /* Work the GPU has not finished. Stamps are given back in the order they came: the
        GPU's completion handlers run in the order of commit. */
     _Atomic int inflight;
@@ -1152,6 +1154,13 @@ static void sync_iosurface(HvObject *s) {
             if (again->object && told++ < 30) fprintf(stderr, "hengevm: pvg-metal: task %u ref %u: texture made on try %u%s\n", task, ref, tries, replaced ? " (surface replaced)" : "");
             return again;
         }
+        /* Whatever a job names, in its resource list or only in a command: the guest may have given this object's pages
+           to another process since. Through the old mapping the GPU, or a command done by the CPU, would change that
+           process's memory. Once per command: the guest keeps the pages of a job in place until its stamp. */
+        if (o->mapped && o->checked != commands) {
+            o->checked = commands;
+            refresh_pages(self, task, o);
+        }
         if (!o->follows) return o;
         if (o->follows->mapped) refresh_pages(self, task, o->follows);
         if (o->follows->generation == o->follows_generation) return o;
@@ -2130,7 +2139,6 @@ typedef struct {
     for (uint32_t i = 0; i < nres; i++) {
         HvObject *o = [self object:res[i * 2] task:task];
         if (!o) continue;
-        if (o->mapped) refresh_pages(self, task, o);
         if (o->surface) sync_iosurface(o->surface);
         if (getenv("HV_PVG_TALLY") && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
             static uint32_t seen[256];
@@ -2789,6 +2797,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
     dispatch_async(r->worker, ^{
         @autoreleasepool {
             uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
+            r->commands++;
             const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
             uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
             BOOL gpu_completes = NO;
