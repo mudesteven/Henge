@@ -131,9 +131,53 @@ static void w_objc(void) {
     if (!n) abort();
 }
 
+/* JavaScript, by the system's JavaScriptCore with its JIT: code that is written, run and patched (inline caches), as in a
+   browser. Compiling and collecting are kept on this thread, or only part of the work would be the guest's.
+   Once the guest has run in a process nothing of this may run natively there: the engine would not see the code that writes. */
+static void *js, *(*js_eval)(void *, void *, void *, void *, int, void **), *js_calls[3];
+static double (*js_number)(void *, void *, void **), js_result; /* the same whoever ran it (jsnew: from the same `born`) */
+static int on_own_stack; /* its collector looks through the thread's stack, and it checks that it is on it */
+static const char js_text[] =
+    "function P(x,y){this.x=x;this.y=y;this.next=null}P.prototype.sum=function(){return this.x+this.y};"
+    "function Q(x){this.k=x;this.x=x*2}Q.prototype.sum=function(){return this.x-this.k};"
+    "function R(x){this.a=0;this.b=x}R.prototype.sum=function(){return this.b};var keep=[];"
+    /* objects of a few shapes, short-lived ones and a heap that stays, linked and called through */
+    "function objs(n){var h=null,s=0;for(var i=0;i<n;i++){var p=(i&3)?new P(i,1):(i&4)?new Q(i):new R(i);p.next=h;h=(i%500)?p:null;"
+    "s+=p.sum();if(i%16==0)keep[(i>>4)%20000]=p}for(var i=0;i<keep.length;i++)s+=keep[i*7919%keep.length].sum();return s}"
+    /* strings, maps, closures, JSON: mostly the library's own C++ */
+    "function mix(n){var m={},s=0,f=[];for(var i=0;i<n;i++){var k='key'+(i%997);m[k]=(m[k]||0)+i;s+=k.length}"
+    "var a=Object.keys(m).sort();s+=a.map(function(k){return k+':'+m[k]}).join(',').length;"
+    "for(var i=0;i<16;i++)(function(i){f.push(function(x){return x*i+1&65535})})(i);for(var i=0;i<n*4;i++)s=f[i&15](s+i);"
+    "for(var i=0;i<n/16;i++)s+=JSON.stringify(JSON.parse('{\"a\":[1,2,3,{\"b\":\"text\"}],\"c\":'+i+'}')).length;return s}"
+    /* new code all the time: parsed, compiled, its caches patched, dropped */
+    "var born=0;function fresh(n){var s=0;for(var i=0;i<n;i++){born++;var f=new Function('o','var t='+born+';for(var i=0;i<300;i++){t+=o.x+o.sum()+'+(born%7)+'*i;t&=0xffffff}return t');"
+    "s+=f(new P(i,2))+f(new Q(i))}return s}";
+static void js_open(void) {
+    setenv("JSC_useConcurrentJIT", "0", 1), setenv("JSC_useConcurrentGC", "0", 1), setenv("JSC_numberOfGCMarkers", "1", 1);
+    void *l = dlopen("/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore", RTLD_NOW);
+    if (!l) { fprintf(stderr, "%s\n", dlerror()); exit(1); }
+    void *(*context)(void *), *(*string)(const char *), *err = NULL;
+    SYM(context, "JSGlobalContextCreate"); SYM(string, "JSStringCreateWithUTF8CString"); SYM(js_eval, "JSEvaluateScript"); SYM(js_number, "JSValueToNumber");
+    js = context(NULL);
+    js_eval(js, string(js_text), NULL, NULL, 1, &err);
+    static const char *const calls[3] = {"objs(200000)", "mix(20000)", "fresh(60)"};
+    for (int i = 0; i < 3; i++) js_calls[i] = string(calls[i]);
+    if (err) { fprintf(stderr, "the JavaScript did not start\n"); exit(1); }
+    on_own_stack = 1;
+}
+static void js_call(int i) {
+    void *err = NULL, *v = js_eval(js, js_calls[i], NULL, NULL, 1, &err);
+    if (!v || err) abort();
+    js_result = js_number(js, v, NULL);
+}
+static void w_jsobj(void) { js_call(0); }
+static void w_jsmix(void) { js_call(1); }
+static void w_jsnew(void) { js_call(2); }
+
 static const struct { const char *name; void (*open)(void), (*run)(void); } works[] = {
     {"perl", perl_open, w_perl}, {"perlmy", perl_open, w_perlmy}, {"perlhash", perl_open, w_perlhash}, {"perlre", perl_open, w_perlre},
     {"perlcall", perl_open, w_perlcall}, {"gzip", gzip_open, w_gzip}, {"gunzip", gzip_open, w_gunzip}, {"sqlite", sql_open, w_sql}, {"objc", objc_open, w_objc},
+    {"jsobj", js_open, w_jsobj}, {"jsmix", js_open, w_jsmix}, {"jsnew", js_open, w_jsnew},
 };
 #define NWORKS (sizeof works / sizeof *works)
 
@@ -182,6 +226,17 @@ static void on_exception(HvCpu *c) {
         c->spsr_el1 = (c->spsr_el1 & ~(1ull << 29)) | carry << 29;
     } else if ((ec == HV_EC_DABT_LOWER || ec == HV_EC_IABT_LOWER) && add_window(c->far_el1)) {
         /* memory seen for the first time */
+    } else if (ec == HV_EC_UNKNOWN && ((insn = *(uint32_t *)(uintptr_t)c->elr_el1) & 0xffdfffe0u) == 0xd51ef1a0u) {
+        /* S3_6_C15_C1_5, a thread's MAP_JIT pages writable or executable: the stores are this thread's, so it is flipped for real.
+           The engine's own code must not be in such pages then (HV_JIT_SPLIT). */
+        uint64_t v = (insn & 31) == 31 ? 0 : c->x[insn & 31];
+        if (insn >> 21 & 1) {
+            __asm__ volatile("mrs %0, S3_6_C15_C1_5" : "=r"(v));
+            if ((insn & 31) != 31) c->x[insn & 31] = v;
+        } else __asm__ volatile("msr S3_6_C15_C1_5, %0\n isb" :: "r"(v));
+        c->elr_el1 += 4;
+    } else if (ec == HV_EC_BRK && (c->esr_el1 & 0xfffc) == 0xc470) { /* a signature is wrong: the guest does not sign, and native code did */
+        c->elr_el1 += 4;
     } else if (ec == HV_EC_UNKNOWN && ((insn = *(uint32_t *)(uintptr_t)c->elr_el1) & 0xfff00000u) == 0xd5300000u) { /* Apple's own counters */
         if ((insn & 31) != 31) c->x[insn & 31] = mach_absolute_time();
         c->elr_el1 += 4;
@@ -200,6 +255,7 @@ static uint8_t *vectors, *stack;
 #define DONE_PC ((uint64_t)(uintptr_t)vectors + 0x2000)
 
 static void guest_open(void) {
+    setenv("HV_JIT_SPLIT", "1", 1); /* see on_exception */
     if (hv_machine_init(&m, 256 << 20) != 0) exit(1);
     m.stats_interval = getenv("HV_USER_STATS") != NULL;
     /* The guest may hold malloc's locks when a block ends: nothing the dispatcher does then may need them. */
@@ -227,7 +283,7 @@ static void guest_run(void (*fn)(void)) {
     cpu.el = 0, cpu.spsel = 0;
     cpu.cpacr_el1 = 3u << 20;
     cpu.vbar_el1 = (uint64_t)(uintptr_t)vectors;
-    cpu.sp = (uint64_t)(uintptr_t)stack + STACK - 256;
+    cpu.sp = on_own_stack ? ((uint64_t)(uintptr_t)__builtin_frame_address(0) & ~15ull) - (1 << 20) : (uint64_t)(uintptr_t)stack + STACK - 256; /* well below what the engine uses */
     cpu.x[29] = 0, cpu.x[30] = DONE_PC;
     cpu.pc = (uint64_t)(uintptr_t)fn;
     uint64_t tp;
@@ -300,28 +356,35 @@ int main(int argc, char **argv) {
     if (clear_us) pthread_create(&ct, NULL, clearer, clear_us);
     void (*opened[NWORKS])(void);
     int nopen = 0;
+    /* The native runs first, each in a child, so that the guest finds the program as it was opened; and before anything is
+       opened here: a child does not get the parent's MAP_JIT memory. */
+    Count natives[NWORKS];
+    int wanted[NWORKS] = {0};
     for (size_t w = 0; w < NWORKS; w++) {
-        int wanted = argc < 2;
-        for (int i = 1; i < argc; i++) wanted |= !strcmp(argv[i], works[w].name);
-        if (!wanted) continue;
-        int seen = 0;
-        for (int i = 0; i < nopen; i++) seen |= opened[i] == works[w].open;
-        /* The native runs are a child's, so that the guest finds the program as it was opened. */
-        Count n;
+        wanted[w] = argc < 2;
+        for (int i = 1; i < argc; i++) wanted[w] |= !strcmp(argv[i], works[w].name);
+        if (!wanted[w]) continue;
         int fd[2];
         if (pipe(fd)) return 1;
         if (!fork()) {
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
             works[w].open();
-            measure(works[w].run, 0, 2);
-            n = measure(works[w].run, 0, rounds);
+            measure(works[w].run, 0, works[w].open == js_open ? 40 : 2); /* JavaScriptCore compiles again and again what runs often */
+            Count n = measure(works[w].run, 0, rounds);
             _exit(write(fd[1], &n, sizeof n) != sizeof n);
         }
         close(fd[1]);
-        if (read(fd[0], &n, sizeof n) != sizeof n) return 1;
+        if (read(fd[0], &natives[w], sizeof natives[w]) != sizeof natives[w]) { fprintf(stderr, "%s: no native run\n", works[w].name); return 1; }
         close(fd[0]);
+    }
+    for (size_t w = 0; w < NWORKS; w++) {
+        if (!wanted[w]) continue;
+        Count n = natives[w];
+        int seen = 0;
+        for (int i = 0; i < nopen; i++) seen |= opened[i] == works[w].open;
         /* Once here as well: what is looked up the first time (Objective-C methods) asks dyld, which the guest cannot run. */
         if (!seen) works[w].open(), works[w].run(), opened[nopen++] = works[w].open;
+        if (works[w].open == js_open) measure(works[w].run, 1, 40);
         printf("%-9s native %7.1fM cyc %7.1fM ins |", works[w].name, n.cyc / 1e6, n.ins / 1e6);
         if (!ab) {
             measure(works[w].run, 1, 3);

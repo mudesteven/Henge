@@ -44,6 +44,10 @@ typedef struct HvSite { uint64_t page; int64_t addend; } HvSite;
 /* As many as a load reaches from the HvCpu, with the TLB's first entries: a larger table takes one more instruction before each access,
    which cost 2-5%. Given out in turn: two instructions that run at the same time and share one take it from each other every time. */
 #define HV_SITES 1888
+/* HV_SITE_STAT: how often a site did not have its page (counted by translated code, on that way only), and how often that was because
+   another site had the entry meanwhile: whether the entries are too few for what runs. by: whose each is, the number of the round in
+   which it was given out. */
+typedef struct HvSiteStat { uint64_t misses, taken, drops; uint16_t by[HV_SITES]; } HvSiteStat;
 
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
    the mapping is what it was with one comparison. Given the addend it gives the VA back. */
@@ -214,6 +218,7 @@ typedef struct HvCpu {
     _Atomic int halted;      /* HvHaltReason; published across CPU and UI threads */
     int off;                 /* PSCI: powered off (a secondary not started yet, or CPU_OFF) until CPU_ON */
     int parked_off;          /* off, and its thread is waiting (so CPU_ON may reset it) */
+    HvSiteStat site_stat;    /* HV_SITE_STAT */
     /* The CPUs are one array (host/vm.c), so this end of one HvCpu sits right before the next one's registers, which
        its thread writes at every block exit. With under 1 KB between them, a CPU working on its own last fields
        (icount, pc_state, halted at every dispatcher entry) slowed its neighbour: 6 CPUs through the dispatcher took
@@ -405,6 +410,7 @@ static inline void hv_site_drop(HvCpu *cpu) {
     if (!cpu->sites_used) return;
     for (int i = 0; i < HV_SITES; i++) cpu->sites[i].page = HV_TLB_INVALID;
     cpu->sites_used = 0;
+    cpu->site_stat.drops++;
     __atomic_store_n(&cpu->sites_loose, 0, __ATOMIC_RELEASE);
 }
 

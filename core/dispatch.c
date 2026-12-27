@@ -1115,6 +1115,15 @@ static void print_stats(HvCpu *cpu, int force) {
             }
         }
         fprintf(stderr, "  user light fills: shared region %.0fK/s, elsewhere %.0fK/s\n", RATE(light_region[0]) / 1e3, RATE(light_region[1]) / 1e3);
+        if (hv_knob[HV_K_SITESTAT]) {
+            static uint64_t was[3];
+            uint64_t n[3] = {0};
+            for (int i = 0; i < m->ncpus; i++)
+                if (m->cpus[i]) n[0] += m->cpus[i]->site_stat.misses, n[1] += m->cpus[i]->site_stat.taken, n[2] += m->cpus[i]->site_stat.drops;
+            fprintf(stderr, "  sites: made %u for %d entries; misses %.2fM/s, %.2fM/s of them for another site having the entry; all dropped %.0f/s\n", m->next_site, HV_SITES,
+                    (double)(n[0] - was[0]) / dt / 1e6, (double)(n[1] - was[1]) / dt / 1e6, (double)(n[2] - was[2]) / dt);
+            memcpy(was, n, sizeof was);
+        }
         fprintf(stderr, "  code-page protects/s: none %.0f, one entry %.0f, whole-TLB scans %.0f\n", RATE(protect_kind[0]),
                 RATE(protect_kind[1]), RATE(protect_kind[2]));
         fprintf(stderr, "  fast resume refused/s: state %.0f, exit request %.0f, interrupt %.0f, timer %.0f, not cached %.0f\n", RATE(fr_fail[0]),

@@ -91,6 +91,7 @@ typedef struct {
 #define REGION_SPAN 256 /* bytes one group may cover: a range across a page end always runs the copy */
 
 typedef struct {
+    uint32_t site_round; /* of the site made last (HvSiteStat.by) */
     uint32_t hot[MAX_WORDS], cold[MAX_WORDS];
     uint32_t *w;        /* the part being written */
     uint32_t n;         /* its words so far */
@@ -1103,7 +1104,33 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
    and stand-ins for guest registers kept in the HvCpu. */
 /* A new site (HvCpu.sites): where it is. */
 static uint32_t site_new(Emit *e) {
-    return HV_CPU_SITES + __atomic_fetch_add(&e->m->next_site, 1, __ATOMIC_RELAXED) % HV_SITES * (uint32_t)sizeof(HvSite);
+    uint32_t n = __atomic_fetch_add(&e->m->next_site, 1, __ATOMIC_RELAXED);
+    e->site_round = n / HV_SITES & 0xffff;
+    return HV_CPU_SITES + n % HV_SITES * (uint32_t)sizeof(HvSite);
+}
+
+/* HV_SITE_STAT: counts a miss of the site made last (HvSiteStat). xP and xA are free; no flags. */
+static void put_site_stat(Emit *e, uint32_t site, int P, int A) {
+    uint32_t at = (uint32_t)offsetof(HvCpu, site_stat), lo = at & 0xfff, by = lo + (uint32_t)offsetof(HvSiteStat, by) + (site - HV_CPU_SITES) / (uint32_t)sizeof(HvSite) * 2, r = e->site_round;
+    put(e, 0x91400000u | (at >> 12) << 10 | 28 << 5 | (uint32_t)P);                      /* add xP, x28, #at & ~0xfff */
+    put(e, LDR_X(A, P, lo + offsetof(HvSiteStat, misses)));
+    put_add_imm(e, A, A, 1);
+    put(e, STR_X(A, P, lo + offsetof(HvSiteStat, misses)));
+    put(e, 0x79400000u | by / 2 << 10 | (uint32_t)P << 5 | (uint32_t)A);                 /* ldrh wA, [xP, #by]: whose it was */
+    put(e, 0xd1000000u | (r & 0xfff) << 10 | (uint32_t)A << 5 | (uint32_t)A);
+    put(e, 0xd1400000u | (r >> 12) << 10 | (uint32_t)A << 5 | (uint32_t)A);
+    uint32_t own = e->n;
+    put(e, CBZ_X(A));
+    put(e, 0xd2800000u | r << 5 | (uint32_t)A);                                           /* movz xA, #r */
+    put(e, 0x79000000u | by / 2 << 10 | (uint32_t)P << 5 | (uint32_t)A);                 /* strh */
+    put(e, LDR_X(A, 28, site));
+    uint32_t dropped = e->n;
+    put(e, 0xb7000000u | 31u << 19 | (uint32_t)A);                                        /* tbnz xA, #63: HV_TLB_INVALID, nobody's */
+    put(e, LDR_X(A, P, lo + offsetof(HvSiteStat, taken)));
+    put_add_imm(e, A, A, 1);
+    put(e, STR_X(A, P, lo + offsetof(HvSiteStat, taken)));
+    patch_branch(&e->w[own], (int64_t)e->n - own);
+    patch_branch(&e->w[dropped], (int64_t)e->n - dropped);
 }
 
 /* The site's check for the `bytes` bytes at the address in register addr: xA is their addend, unless it branches (the word returned) for
@@ -1121,6 +1148,7 @@ static uint32_t put_site_check(Emit *e, uint32_t site, int addr, int64_t bytes, 
 /* Its miss, in the cold part: the lookup, with a branch to `slow` for what the TLB does not have, and the site gets what it finds. Goes on
    to `hit` in the hot part. */
 static void put_site_miss(Emit *e, uint32_t site, int addr, int64_t bytes, int store, int P, int A, uint32_t hit, Ool slow) {
+    if (hv_knob[HV_K_SITESTAT]) put_site_stat(e, site, P, A);
     uint32_t tlb = put_tlb_slot(e, P, addr, 0, store);
     put(e, LDR_X(A, P, tlb));
     put(e, SUB_X(A, addr, A));
@@ -1405,8 +1433,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* Writeback forms change their base, and the retry recomputes it: those
        (and RMW, exclusive and vector forms) go straight to the helper. */
     int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
-    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
-    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1, bit 10 it must be aligned */
+    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 | (uint32_t)(op.align ? 1 : 0) << 10 : 0;
     uint8_t none[4];
     if (e->region && !e->nogroup && e->cl_end[e->cur_i]) { /* between accesses that rely on a check: on in the plain copy */
         if (need_spill(s, 3, none)) e->overflow = 1;
