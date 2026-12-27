@@ -253,12 +253,20 @@ static int put_mov_imm(Emit *e, int reg, uint64_t value, int max) {
 /* ldr xR, =value. The pool sits after the cold code, so a hot block's literal is a load from a line the data
    cache rarely holds (5% of translated-code samples on the Mac): values that take at most three MOVZ/MOVN/MOVK
    (nearly all addresses, user and kernel) can be built in the register instead, in as many words: HV_MOVIMM=1
-   (off: no measured gain on the Mac mix, 2026-11-08). */
+   (off: no measured gain on the Mac mix, 2026-11-08). On the iPad, starting processes, 7.9% of translated-code samples were
+   such loads: 6.5% the guest's ADRP and ADR, 1.2% the keys of exits to other pages, which take four (put_key). */
 static void put_lit(Emit *e, int reg, uint64_t value) {
     if (hv_knob[HV_K_MOVIMM] && put_mov_imm(e, reg, value, 3)) return;
     e->pool[e->npool] = value;
     e->fix[e->nfix++] = (LitFix){e->n, FIX_LDR, e->npool++, (uint8_t)(e->in_cold && !e->flat)};
     put(e, 0x58000000u | reg);
+}
+
+/* The same for a hv_exec_key, whose four halfwords are all something: HV_MOVIMM=2 builds one too, a word more in all
+   than a load of it. */
+static void put_key(Emit *e, int reg, uint64_t value) {
+    if (hv_knob[HV_K_MOVIMM] > 1 && put_mov_imm(e, reg, value, 4)) return;
+    put_lit(e, reg, value);
 }
 
 /* adr xR, <16-byte HvHelperInfo in the pool> */
@@ -547,7 +555,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         uint32_t off = HV_CPU_TLB + HV_TLB_X_OFF + hv_tlb_code((uint32_t)(target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table) * 8u;
         put(e, 0x91400000u | (off >> 12) << 10 | 28 << 5 | 7);  /* add x7, x28, #off & ~0xfff */
         put(e, LDR_X(7, 7, off & 0xfff));
-        put_lit(e, 15, hv_exec_key(target & ~((1ull << HV_TLB_PAGE_BITS) - 1), (int64_t)xa));
+        put_key(e, 15, hv_exec_key(target & ~((1ull << HV_TLB_PAGE_BITS) - 1), (int64_t)xa));
         put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15 */
         to_miss = e->n;
         put(e, CBNZ_X(7));                                      /* not mapped so now: the branch cache */
