@@ -34,6 +34,7 @@
 #define CPU_MISS_SITE 0x3e8
 #define CPU_PAGE_VA 0x518
 #define IJC_BITS 18
+#define CPU_GROUP_PAGES 0x405 // group_try, in 4 KB; group_skips is 0x100 on
 
     .text
     .p2align 2
@@ -44,6 +45,7 @@
     .globl _hv_chain_thunk
     .globl _hv_ijc_thunk
     .globl _hv_xjump_thunk
+    .globl _hv_group_thunk
     .globl _hv_fp_enter
     .globl _hv_fp_leave
 
@@ -306,6 +308,73 @@ Llight:
     b _hv_helper_entry
 3:  ldr x15, [x28, #CPU_EXIT]     // x0, x1 and pc are in the HvCpu
     br x15
+
+// hv_group_thunk: the check of a group of accesses failed (HV_NO_COPIES). x7 = the address of its first byte, x6 = its
+// HvHelperInfo (first word: the last offset in a page at which the check can pass; the op word's bits 18..8: the refill's
+// flags, 31..19: how many words before the site's return address the check starts), x30 = the site's return address, guest
+// x30 saved. Back to the check once the TLB has the page (hv_group_refill); else on after the site, where the exit to the
+// block without groups is. What cannot pass (a range across pages), or did not when it was last tried, goes there at once.
+_hv_group_thunk:
+    str x30, [x28, #CPU_REFILL_RET]
+    ldr w15, [x6]
+    and x30, x7, #0x3fff
+    sub x15, x15, x30
+    tbnz x15, #63, 8f
+    eor x15, x6, x7, lsr #14
+    orr x15, x15, #0x8000000000000000
+    ubfx x30, x6, #4, #4
+    add x30, x28, x30, lsl #4
+    add x30, x30, #CPU_GROUP_PAGES, lsl #12
+    ldr x30, [x30]
+    sub x30, x30, x15
+    cbz x30, 8f
+    str x6, [x28, #0x130]         // spill[3], as in hv_helper_thunk
+    stp x0, x1, [x28, #0]
+    stp x2, x3, [x28, #16]
+    stp x4, x5, [x28, #32]
+    stp x8, x9, [x28, #64]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+    stp x16, x17, [x28, #128]
+    mrs x15, nzcv
+    str x15, [x28, #CPU_NZCV]
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    mov x0, x28
+    mov x1, x7
+    mov x2, x6
+    bl _hv_group_refill
+    mov x7, x0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x6, [x28, #0x130]
+    cbnz w7, 9f
+    ldr w15, [x6, #12]
+    lsr w15, w15, #19
+    ldr x6, [x28, #CPU_REFILL_RET]
+    sub x6, x6, x15, lsl #2
+    ldr x30, [x28, #240]
+    ret x6
+8:  add x30, x28, #CPU_GROUP_PAGES, lsl #12
+    ldr x15, [x30, #0x100]
+    add x15, x15, #1
+    str x15, [x30, #0x100]
+9:  ldr x6, [x28, #CPU_REFILL_RET]
+    ldr x30, [x28, #240]
+    ret x6
 
 // hv_chain_thunk: a chainable exit's slow side. The site did `str x30, [x28, #x30]`
 // and `blr`; x30 points at {slot address, target VA}. Follows the slot when

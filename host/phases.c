@@ -22,7 +22,7 @@
 
 uint64_t hv_light(HvCpu *cpu, const HvHelperInfo *info);
 uint32_t hv_helper(HvCpu *cpu, const HvHelperInfo *info);
-extern void hv_helper_entry(void), hv_helper_thunk(void), hv_chain_thunk(void), hv_ijc_thunk(void), hv_xjump_thunk(void), hv_exit(void);
+extern void hv_helper_entry(void), hv_helper_thunk(void), hv_chain_thunk(void), hv_ijc_thunk(void), hv_xjump_thunk(void), hv_group_thunk(void), hv_exit(void);
 
 enum {
     IDLE,
@@ -41,7 +41,7 @@ static const char *const names[KINDS] = {
 
 /* A function of ours that says what its callees are for. The innermost one on the stack counts. */
 static const struct { const void *fn; int kind; } known[] = {
-    {(const void *)hv_tlb_refill, REFILL}, {(const void *)hv_ijc_resolve, IJC}, {(const void *)hv_ijc_fill_at, IJC}, {(const void *)hv_ijc_fill_checked, IJC}, {(const void *)hv_ijc_thunk, IJC},
+    {(const void *)hv_tlb_refill, REFILL}, {(const void *)hv_group_refill, REFILL}, {(const void *)hv_ijc_resolve, IJC}, {(const void *)hv_ijc_fill_at, IJC}, {(const void *)hv_ijc_fill_checked, IJC}, {(const void *)hv_ijc_thunk, IJC},
     {(const void *)hv_light, EXC}, {(const void *)hv_take_exception, EXC}, {(const void *)hv_eret, EXC}, {(const void *)hv_fast_resume, EXC}, {(const void *)hv_exception_insn, EXC}, {(const void *)hv_check_interrupts, EXC},
     {(const void *)hv_tlb_switch_user, SWITCH}, {(const void *)hv_ijc_switch, SWITCH},
     {(const void *)hv_sysreg_sys, TLBI}, {(const void *)hv_tlbi_apply, TLBI}, {(const void *)hv_tlbi_drop_remote_va, TLBI}, {(const void *)hv_tlbi_drop_remote_range, TLBI},
@@ -49,7 +49,7 @@ static const struct { const void *fn; int kind; } known[] = {
     {(const void *)hv_mem_emulate, SLOW}, {(const void *)hv_sysreg_mrs, SYSREG}, {(const void *)hv_sysreg_msr, SYSREG},
     {(const void *)hv_mmu_fetch, FETCH}, {(const void *)hv_translate_emit, TRANSLATE}, {(const void *)hv_translate_place, TRANSLATE}, {(const void *)hv_translate_commit_slots, TRANSLATE},
     {(const void *)hv_invalidate_code, INVALIDATE}, {(const void *)hv_tlb_protect_code_page, INVALIDATE}, {(const void *)hv_evict_blocks, INVALIDATE}, {(const void *)hv_flush_blocks, INVALIDATE},
-    {(const void *)hv_enter, THUNK}, {(const void *)hv_exit, THUNK}, {(const void *)hv_helper_entry, THUNK}, {(const void *)hv_helper_thunk, THUNK}, {(const void *)hv_chain_thunk, THUNK}, {(const void *)hv_xjump_thunk, THUNK},
+    {(const void *)hv_enter, THUNK}, {(const void *)hv_exit, THUNK}, {(const void *)hv_helper_entry, THUNK}, {(const void *)hv_helper_thunk, THUNK}, {(const void *)hv_chain_thunk, THUNK}, {(const void *)hv_xjump_thunk, THUNK}, {(const void *)hv_group_thunk, THUNK},
     {(const void *)hv_run, DISPATCH}, {(const void *)hv_run_one, DISPATCH}, {(const void *)hv_helper, DISPATCH}};
 #define NKNOWN (sizeof known / sizeof known[0])
 

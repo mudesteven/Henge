@@ -72,6 +72,7 @@ _Static_assert(HV_TLB_INVALID >> (64 - HV_TLB_PAGE_BITS) != 0, "no page has the 
 #define HV_TLB_X_OFF (HV_TLB_CODES * 32u) /* from tlb_r to tlb_x */
 #define HV_TLB_BYTES (HV_TLB_CODES * 40u)
 #define HV_IJC_TABLES 16
+#define HV_GROUP_TRIES 16
 #define HV_RET_BITS 13 /* entries in a return table */
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
 #define HV_CPU_TLB 0x7c00
@@ -157,7 +158,7 @@ typedef struct HvCpu {
     uint64_t sites_used;     /* 0x590: not 0 once translated code has put something in sites */
     uint64_t sites_loose;    /* 0x598 */
     uint64_t memstat;        /* 0x5a0: HV_MEMSTAT: how far the counters are from the TLB entries (memstat.h) */
-    uint64_t pad5a8;
+    uint64_t group_thunk;    /* 0x5a8: hv_group_thunk */
     /* HV_KSTACK: the same as stack_page for accesses off SP at EL1, by TLB table (1; 2, with PAN): a copy of a live write entry
        of that table. Entries of other pages coming and going leave it (hv_tlb_set). */
     HvSite kstack[2];        /* 0x5b0 */
@@ -176,6 +177,13 @@ typedef struct HvCpu {
        translated code adds it with one ADD. */
     char ret_pad[HV_CPU_RET_TAB - HV_CPU_TLB - HV_TLB_BYTES];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
+    /* HV_NO_COPIES: the groups whose check failed last (hv_group_refill), by where their HvHelperInfo is: which one, with the
+       page (bit 63: and a refill was no use), and fill_seq after that refill. */
+    struct { uint64_t key, seq; } group_try[HV_GROUP_TRIES]; /* 0x405000 */
+    uint64_t group_skips;    /* 0x405100: failures sent on at once: a page crossed, or one known to be no use */
+    uint64_t group_stat[3];  /* refilled; failed again with no other refill since (at once, or its page went later); the refill was no use */
+    uint64_t fill_seq;       /* light refills so far */
+    uint64_t plain_pc;       /* the next block, if it is there, is to be one without groups (HV_BLOCK_PLAIN); or ~0 */
 
     /* The rest is only touched by C. */
     struct HvMachine *m;
@@ -283,6 +291,8 @@ typedef struct HvCpu {
 #define HV_CPU_STACK_ADDEND 0x588
 #define HV_CPU_SITES_USED  0x590
 #define HV_CPU_KSTACK      0x5b0
+#define HV_CPU_GROUP_THUNK 0x5a8
+#define HV_CPU_GROUP_TRY   0x405000
 #define HV_CPU_SITES       0x600
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
@@ -324,6 +334,8 @@ _Static_assert(offsetof(HvCpu, helper_routine) == HV_CPU_HELPER, "HvCpu layout")
 _Static_assert(offsetof(HvCpu, helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, stack_page) == HV_CPU_STACK_PAGE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, kstack) == HV_CPU_KSTACK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, group_thunk) == HV_CPU_GROUP_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, group_try) == HV_CPU_GROUP_TRY && offsetof(HvCpu, group_skips) == HV_CPU_GROUP_TRY + 0x100, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, stack_addend) == HV_CPU_STACK_ADDEND, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sites_used) == HV_CPU_SITES_USED, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sites) == HV_CPU_SITES, "HvCpu layout");

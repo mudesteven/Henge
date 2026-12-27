@@ -97,9 +97,9 @@ int main(void) {
                 cpu.x[20] = STOP_VA;
                 cpu.x[22] = 0x300000000ull;
                 cpu.pc = at[s];
-                uint64_t made = m.stats.translations;
+                uint64_t made = m.stats.translations - m.stats.plain_blocks; /* HV_NO_COPIES: those are made where a check first fails, which goes by the data */
                 int r = hv_run(&cpu);
-                made = m.stats.translations - made;
+                made = m.stats.translations - m.stats.plain_blocks - made;
                 checks++;
                 if (r != HV_EXIT_HALT || cpu.x[0] < DATA_VA + 3 * 8 * 30) {
                     printf("  FAIL anyva %d at %llx: run returned %d at pc %llx, %llu results\n", on, (unsigned long long)at[s], r, (unsigned long long)cpu.pc, (unsigned long long)(cpu.x[0] - DATA_VA) / 8);

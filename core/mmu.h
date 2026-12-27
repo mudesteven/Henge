@@ -65,6 +65,7 @@ int hv_tlb_check_all(HvCpu *cpu); /* one page: stashes lose only its entries */
 void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid);
 /* Translated code's TLB miss: walk and fill without the full helper (see mmu.c). */
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags);
+int hv_group_refill(HvCpu *cpu, uint64_t va, const uint32_t *info); /* a group's check failed (hv_group_thunk): 0, try it again; 1, no use */
 struct HvBlock;
 void hv_ijc_fill(HvCpu *cpu, struct HvBlock *b);
 int hv_ijc_fill_at(HvCpu *cpu, struct HvBlock *b, uint64_t va); /* hv_ijc_fill_checked for the VA b runs at (HV_BLOCK_ANYVA) */
