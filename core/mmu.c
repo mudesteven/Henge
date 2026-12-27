@@ -5,6 +5,7 @@
 
 #include "exception.h"
 #include "machine.h"
+#include "memstat.h"
 
 /* VMSAv8-64 stage 1 translation for the EL1&0 regime, 4 KB, 16 KB and 64 KB
    granules, 48-bit VA and PA. There is no stage 2: HengeVM is the hypervisor. */
@@ -1015,6 +1016,7 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     if (cpu->m->watch_pa && (cpu->m->watch_pa & ~PAGE_MASK) == page_pa) e.write_tag = HV_TLB_INVALID;
     e.exec_tag = w->x ? hv_exec_key(page_va, e.addend) : HV_TLB_INVALID;
     hv_tlb_set(cpu, code, e);
+    if (cpu->m->memstat) hv_memstat_fill(cpu, code, va, w->pa, w->w, w->x, w->ng);
     if (e.write_tag != HV_TLB_INVALID) write_guard(cpu, ram, pg, code);
 }
 
@@ -1743,6 +1745,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             }
             if (from->exec_tag != HV_TLB_INVALID) ran_note(p, entry_va(from));
             hv_tlb_set(cpu, code, *from);
+            if (m->memstat) hv_memstat_restore(cpu, code, entry_va(from));
             cpu->user_fills[cpu->nuser_fills++] = code;
             if (from->write_tag != HV_TLB_INVALID) {
                 const uint8_t *host = (const uint8_t *)(uintptr_t)(from->write_tag + HV_TLB_ADJ + from->addend);

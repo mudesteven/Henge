@@ -11,7 +11,9 @@
 
 #include "exception.h"
 #include "memop.h"
+#include "memstat.h"
 #include "mmu.h"
+#include "phases.h"
 #include "sysreg.h"
 #include "translate.h"
 
@@ -65,6 +67,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->stack = hv_knob[HV_K_STACK];
     m->sites = hv_knob[HV_K_SITES];
     m->gsites = hv_knob[HV_K_GSITES];
+    hv_memstat_setup(m);
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
@@ -1179,6 +1182,8 @@ static void print_stats(HvCpu *cpu, int force) {
                 100 * RATE(why[3]) / tot, 100 * RATE(why[4]) / tot, 100 * RATE(why[5]) / tot);
     }
 #undef RATE
+    hv_memstat_report(m, (now - last_t) / 24000);
+    hv_phases_report(m, s, &last, dt);
     if (m->prof) print_profile(m);
     /* The five busiest system registers or SYS operations (reads + writes) this interval. */
     for (int k = 0; k < 14; k++) {

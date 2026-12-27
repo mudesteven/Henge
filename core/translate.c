@@ -1446,6 +1446,15 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .tag_off = tlb, .retry = retry, .rflags = rflags});
     slow = e->nool - 1;
+    if (e->m->memstat && !(e->flags & HV_BLOCK_EL1)) { /* HV_MEMSTAT: one more for this entry (HV_MEMSTAT_WORDS) */
+        put(e, LDR_X(U, 28, HV_CPU_MEMSTAT));
+        put(e, ADD_LSL(T, T, U, 0));
+        put(e, LDR_X(U, T, tlb));
+        put_add_imm(e, U, U, 1);
+        put(e, STR_X(U, T, tlb));
+        put(e, LDR_X(U, 28, HV_CPU_MEMSTAT));
+        put(e, SUB_X(T, T, U));
+    }
     put(e, LDR_X(U, T, tlb + 8));
     }
     /* Single loads and stores take [addr, addend] directly; the rest want the host address in A. */
@@ -2579,7 +2588,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
     /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
        plain copies make the code about 15% bigger, so the JIT region fills sooner). */
-    if (hv_knob[HV_K_GROUPS] || m->regions > 0) {
+    if ((hv_knob[HV_K_GROUPS] || m->regions > 0) && !m->memstat) {
         if (translate_emit(m, b, code, avail, 0) == 0) return 0;
         hv_translate_discard_slots(m);
     }

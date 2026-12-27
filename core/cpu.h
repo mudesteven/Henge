@@ -153,6 +153,7 @@ typedef struct HvCpu {
     int64_t stack_addend;    /* 0x588 */
     uint64_t sites_used;     /* 0x590: not 0 once translated code has put something in sites */
     uint64_t sites_loose;    /* 0x598 */
+    uint64_t memstat;        /* 0x5a0: HV_MEMSTAT: how far the counters are from the TLB entries (memstat.h) */
     HvSite sites[HV_SITES] __attribute__((aligned(128))); /* 0x600 */
     /* 0x7c00: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing. Each entry (by its code,
@@ -230,6 +231,7 @@ typedef struct HvCpu {
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)
+#define HV_CPU_MEMSTAT     0x5a0
 #define HV_CPU_SP          0x0f8
 #define HV_CPU_PC          0x100
 #define HV_CPU_NZCV        0x108
@@ -315,6 +317,7 @@ _Static_assert(offsetof(HvCpu, stack_page) == HV_CPU_STACK_PAGE, "HvCpu layout")
 _Static_assert(offsetof(HvCpu, stack_addend) == HV_CPU_STACK_ADDEND, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sites_used) == HV_CPU_SITES_USED, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sites) == HV_CPU_SITES, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, memstat) == HV_CPU_MEMSTAT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_r) == HV_CPU_TLB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_w) == HV_CPU_TLB + HV_TLB_W_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_x) == HV_CPU_TLB + HV_TLB_X_OFF, "HvCpu layout");
