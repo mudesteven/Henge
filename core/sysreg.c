@@ -7,6 +7,7 @@
 #include "exception.h"
 #include "machine.h"
 #include "memop.h"
+#include "memstat.h"
 #include "mmu.h"
 #include <stdlib.h>
 
@@ -505,6 +506,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
            it to its own TLB, and this one waits until they have (a TLBI has
            finished for everyone once the DSB after it completes). */
         HvMachine *m = cpu->m;
+        if (m && m->memstat) hv_memstat_tlbi(cpu, op1, crn, crm, op2, xt);
         hv_tlbi_apply(cpu, op1, crn, crm, op2, xt);
         int broadcast = (crm == 1 || crm == 2 || crm == 3 || crm == 5) && m && m->ncpus > 1;
         if (broadcast) {

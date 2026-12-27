@@ -1,0 +1,346 @@
+/* HV_PHASES, see phases.h. Nothing here needs symbols on the device: where functions start is in the app's own load
+   commands (LC_FUNCTION_STARTS, which stripping keeps), and the functions that name a kind are looked up by address. */
+#include "phases.h"
+#include <dlfcn.h>
+#include <mach-o/loader.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+#include "dispatch.h"
+#include "exception.h"
+#include "memop.h"
+#include "mmu.h"
+#include "sysreg.h"
+#include "translate.h"
+
+uint64_t hv_light(HvCpu *cpu, const HvHelperInfo *info);
+uint32_t hv_helper(HvCpu *cpu, const HvHelperInfo *info);
+extern void hv_helper_entry(void), hv_helper_thunk(void), hv_chain_thunk(void), hv_ijc_thunk(void), hv_xjump_thunk(void), hv_exit(void);
+
+enum {
+    IDLE,
+    USER_CODE, USER_MEM, USER_CHECK, USER_REGS, USER_GLUE, KERN_CODE, KERN_MEM, KERN_CHECK, KERN_REGS, KERN_GLUE, /* translated code, by what the word is */
+    REFILL, IJC, EXC, SWITCH, TLBI, REQUESTS, SLOW, SYSREG, WFE, FETCH, TRANSLATE, INVALIDATE, THUNK, DISPATCH, SLEEP, OTHER, /* C, running */
+    W_ACK, W_FLUSH, W_LOCK, /* not running: waiting for something of ours */
+    KINDS
+};
+static const char *const names[KINDS] = {
+    "asleep in WFI, or off",
+    "user code: the guest's own instructions", "user code: loads and stores themselves", "user code: address checks", "user code: guest registers kept in memory", "user code: branches out, other glue",
+    "kernel code: the guest's own instructions", "kernel code: loads and stores themselves", "kernel code: address checks", "kernel code: guest registers kept in memory", "kernel code: branches out, other glue",
+    "TLB refill (light)", "branch-cache fill", "exceptions, returns, timer registers (light)", "process switch", "TLBI: done here and for other CPUs", "TLBI: asked by other CPUs", "slow loads and stores, devices", "system registers, by the full helper", "WFE",
+    "dispatcher: finding the page of the next block", "translating", "code pages: dropping translations", "saving and loading registers around C", "dispatcher: the rest", "going to sleep and waking up", "other",
+    "waiting: another CPU's TLBI ack", "waiting: everyone to stop for a code-cache flush", "waiting: a lock"};
+
+/* A function of ours that says what its callees are for. The innermost one on the stack counts. */
+static const struct { const void *fn; int kind; } known[] = {
+    {(const void *)hv_tlb_refill, REFILL}, {(const void *)hv_ijc_resolve, IJC}, {(const void *)hv_ijc_fill_at, IJC}, {(const void *)hv_ijc_fill_checked, IJC}, {(const void *)hv_ijc_thunk, IJC},
+    {(const void *)hv_light, EXC}, {(const void *)hv_take_exception, EXC}, {(const void *)hv_eret, EXC}, {(const void *)hv_fast_resume, EXC}, {(const void *)hv_exception_insn, EXC}, {(const void *)hv_check_interrupts, EXC},
+    {(const void *)hv_tlb_switch_user, SWITCH}, {(const void *)hv_ijc_switch, SWITCH},
+    {(const void *)hv_sysreg_sys, TLBI}, {(const void *)hv_tlbi_apply, TLBI}, {(const void *)hv_tlbi_drop_remote_va, TLBI}, {(const void *)hv_tlbi_drop_remote_range, TLBI},
+    {(const void *)hv_cpu_process_requests, REQUESTS}, {(const void *)hv_cpu_sync, W_ACK},
+    {(const void *)hv_mem_emulate, SLOW}, {(const void *)hv_sysreg_mrs, SYSREG}, {(const void *)hv_sysreg_msr, SYSREG},
+    {(const void *)hv_mmu_fetch, FETCH}, {(const void *)hv_translate_emit, TRANSLATE}, {(const void *)hv_translate_place, TRANSLATE}, {(const void *)hv_translate_commit_slots, TRANSLATE},
+    {(const void *)hv_invalidate_code, INVALIDATE}, {(const void *)hv_tlb_protect_code_page, INVALIDATE}, {(const void *)hv_evict_blocks, INVALIDATE}, {(const void *)hv_flush_blocks, INVALIDATE},
+    {(const void *)hv_enter, THUNK}, {(const void *)hv_exit, THUNK}, {(const void *)hv_helper_entry, THUNK}, {(const void *)hv_helper_thunk, THUNK}, {(const void *)hv_chain_thunk, THUNK}, {(const void *)hv_xjump_thunk, THUNK},
+    {(const void *)hv_run, DISPATCH}, {(const void *)hv_run_one, DISPATCH}, {(const void *)hv_helper, DISPATCH}};
+#define NKNOWN (sizeof known / sizeof known[0])
+
+static uintptr_t image, *starts; /* our image, and where its functions start (offsets, rising) */
+static uint32_t nstarts;
+static int8_t *kind_of_start;    /* by index in starts: its kind, or -1 */
+
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; /* the counts: the sampler takes it with no thread stopped */
+static uint64_t count[KINDS], samples, cost_ticks;
+#define TOPS 512
+static struct { uintptr_t start; uint32_t kind, n; const char *name; } tops[TOPS]; /* by function and kind, C only */
+static _Atomic int rate;
+static HvMachine *_Atomic machine;
+
+static int read_starts(void) {
+    Dl_info info;
+    if (!dladdr((const void *)hv_phases_report, &info)) return -1;
+    image = (uintptr_t)info.dli_fbase;
+    const struct mach_header_64 *h = (const void *)image;
+    const struct linkedit_data_command *fs = NULL;
+    uint64_t text = 0, link_va = 0, link_off = 0;
+    const struct load_command *lc = (const void *)(h + 1);
+    for (uint32_t i = 0; i < h->ncmds; i++, lc = (const void *)((const char *)lc + lc->cmdsize)) {
+        if (lc->cmd == LC_FUNCTION_STARTS) fs = (const void *)lc;
+        if (lc->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *s = (const void *)lc;
+        if (!strcmp(s->segname, "__TEXT")) text = s->vmaddr;
+        if (!strcmp(s->segname, "__LINKEDIT")) link_va = s->vmaddr, link_off = s->fileoff;
+    }
+    if (!fs || !fs->datasize) return -1;
+    const uint8_t *p = (const uint8_t *)(image + (link_va - text) + (fs->dataoff - link_off)), *e = p + fs->datasize;
+    starts = malloc(fs->datasize * sizeof *starts);
+    if (!starts) return -1;
+    uint64_t at = 0;
+    while (p < e && *p) { /* each the distance from the one before, ULEB128 */
+        uint64_t d = 0;
+        for (int sh = 0; p < e; sh += 7) {
+            d |= (uint64_t)(*p & 0x7f) << sh;
+            if (!(*p++ & 0x80)) break;
+        }
+        starts[nstarts++] = at += d;
+    }
+    return nstarts ? 0 : -1;
+}
+static int start_of(uintptr_t pc) { /* index of the function pc is in, or -1: not ours */
+    if (pc < image || !nstarts) return -1;
+    uintptr_t off = pc - image;
+    if (off < starts[0] || off > starts[nstarts - 1] + (1u << 20)) return -1;
+    uint32_t lo = 0, hi = nstarts - 1;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi + 1) / 2;
+        if (starts[mid] <= off) lo = mid;
+        else hi = mid - 1;
+    }
+    return (int)lo;
+}
+static int setup(void) { /* 1: ready */
+    static int done;
+    if (done) return done > 0;
+    done = -1;
+    if (read_starts() != 0 || !(kind_of_start = malloc(nstarts))) {
+        fprintf(stderr, "phases: cannot tell our functions apart; off\n");
+        return 0;
+    }
+    memset(kind_of_start, -1, nstarts);
+    for (uint32_t i = 0; i < NKNOWN; i++) {
+        int s = start_of((uintptr_t)known[i].fn);
+        if (s >= 0 && starts[s] == (uintptr_t)known[i].fn - image) kind_of_start[s] = (int8_t)known[i].kind;
+        else fprintf(stderr, "phases: function %u of the list has no start of its own; its time goes to its neighbours\n", i);
+    }
+    done = 1;
+    return 1;
+}
+
+/* What a word of translated code is there for, from the registers it uses: x28 is the HvCpu, x6, x7 and x15 the
+   translator's scratch (operands.h). A guess for the few words that look like the guest's. */
+static int word_kind(uint32_t w) {
+    uint32_t rd = w & 31, rn = w >> 5 & 31;
+#define SCRATCH(r) ((r) == 6 || (r) == 7 || (r) == 15)
+    if ((w & 0x0a000000) == 0x08000000) { /* loads and stores */
+        if ((w & 0x3b000000) == 0x18000000) return USER_GLUE; /* literal: a constant or an exit's slot */
+        uint32_t off = (w >> 10 & 0xfff) << 3;
+        int x_imm = (w & 0xff800000) == 0xf9000000;
+        if (rn == 28) return x_imm && off < HV_CPU_X(31) ? USER_REGS : x_imm && off >= HV_CPU_SITES && off < HV_CPU_TLB ? USER_CHECK : USER_GLUE;
+        if (x_imm && SCRATCH(rn) && (off == HV_CPU_TLB || off == HV_CPU_TLB + 8)) return USER_CHECK;
+        return USER_MEM;
+    }
+    if ((w & 0x7c000000) == 0x14000000 || (w & 0xfe000000) == 0xd6000000) return USER_GLUE; /* B, BR, RET: between blocks */
+    if ((w & 0x7e000000) == 0x34000000) return SCRATCH(rd) ? USER_CHECK : USER_CODE; /* CBZ, CBNZ */
+    if (((w & 0x1c000000) == 0x10000000 || (w & 0x0e000000) == 0x0a000000) && SCRATCH(rd)) return USER_CHECK; /* arithmetic into scratch */
+    return USER_CODE;
+#undef SCRATCH
+}
+
+#define DEPTH 32
+typedef struct {
+    int state, el, active, waiting, stw, in_jit, n;
+    uint32_t word;
+    uintptr_t at[DEPTH]; /* pc, lr, then each frame's return address */
+} Sample;
+
+/* The thread is stopped: only copy (it may hold any lock there is). */
+static int look(HvMachine *m, int i, thread_act_t th, uintptr_t lo, uintptr_t hi, Sample *s) {
+    HvCpu *cpu = m->cpus[i];
+    HvPerCpu *p = &m->percpu[i];
+    arm_thread_state64_t st;
+    mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(th, ARM_THREAD_STATE64, (thread_state_t)&st, &n) != KERN_SUCCESS) return -1;
+    uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(st), base = (uintptr_t)m->jit.base;
+    s->el = (int)cpu->el, s->active = p->active, s->stw = m->stw_active;
+    s->waiting = p->cond_waiting || p->wake_pending == HV_WAKE_ASLEEP;
+    s->n = 0, s->in_jit = pc >= base && pc < base + m->jit.capacity * 4;
+    s->at[s->n++] = pc;
+    if (s->in_jit) {
+        s->word = *(const volatile uint32_t *)(pc + (uintptr_t)m->jit.rw_diff);
+        return 0;
+    }
+    const uintptr_t mask = 0x00007fffffffffffull; /* the system's libraries sign return addresses */
+    s->at[s->n++] = (uintptr_t)arm_thread_state64_get_lr(st) & mask;
+    uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(st);
+    while (s->n < DEPTH && fp >= lo && fp + 16 <= hi && !(fp & 7)) { /* a guest x29 is not in our stack, or harmless */
+        const uintptr_t *f = (const uintptr_t *)fp;
+        s->at[s->n++] = f[1] & mask;
+        if (f[0] <= fp) break;
+        fp = f[0];
+    }
+    return 0;
+}
+
+static int classify(const Sample *s, int *fn) {
+    *fn = -1;
+    if (s->in_jit) return word_kind(s->word) + (s->el ? KERN_CODE - USER_CODE : 0);
+    int kind = -1;
+    for (int i = 0; i < s->n && kind < 0; i++) {
+        int f = start_of(i ? s->at[i] - 4 : s->at[i]); /* a return address: the call before it */
+        if (f < 0) continue;
+        if (*fn < 0) *fn = f;
+        kind = kind_of_start[f];
+    }
+    if (kind < 0) kind = OTHER;
+    if (s->state != TH_STATE_RUNNING) {
+        if (s->waiting) return IDLE;
+        return kind == W_ACK ? W_ACK : s->stw ? W_FLUSH : W_LOCK;
+    }
+    if (kind == W_ACK) return W_ACK; /* it spins before it sleeps */
+    if (!s->active && (kind == DISPATCH || kind == OTHER)) return s->stw ? W_FLUSH : SLEEP;
+    return kind;
+}
+
+static void *sampler(void *unused) {
+    (void)unused;
+    pthread_setname_np("henge phases");
+    uint32_t x = 1;
+    static struct { thread_act_t th; uintptr_t lo, hi; } seen[HV_MAX_CPUS];
+    for (;;) {
+        int hz = atomic_load(&rate);
+        if (hz <= 0) {
+            usleep(100000);
+            continue;
+        }
+        x = x * 1664525u + 1013904223u; /* not in step with the 1 ms kicker */
+        uint32_t period = 1000000u / (uint32_t)hz;
+        usleep(period / 2 + (uint32_t)(((uint64_t)x * period) >> 32));
+        HvMachine *m = atomic_load(&machine);
+        if (!m) continue;
+        uint64_t t0 = mach_absolute_time();
+        for (int i = 0; i < m->ncpus; i++) {
+            thread_act_t th = m->percpu[i].thread;
+            if (!th || !m->cpus[i]) continue;
+            if (seen[i].th != th) { /* its stack */
+                pthread_t pt = pthread_from_mach_thread_np(th);
+                if (!pt) continue;
+                seen[i].hi = (uintptr_t)pthread_get_stackaddr_np(pt), seen[i].lo = seen[i].hi - pthread_get_stacksize_np(pt), seen[i].th = th;
+            }
+            Sample s;
+            thread_basic_info_data_t ti;
+            mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+            if (thread_info(th, THREAD_BASIC_INFO, (thread_info_t)&ti, &n) != KERN_SUCCESS) continue;
+            s.state = ti.run_state; /* before it is stopped, which changes it */
+            if (thread_suspend(th) != KERN_SUCCESS) continue;
+            int ok = look(m, i, th, seen[i].lo, seen[i].hi, &s) == 0;
+            thread_resume(th);
+            if (!ok) continue;
+            int fn, k = classify(&s, &fn);
+            pthread_mutex_lock(&mu);
+            samples++, count[k]++;
+            if (k != IDLE && fn >= 0) {
+                uint32_t h = ((uint32_t)starts[fn] >> 2) * 2654435761u % TOPS;
+                for (int t = 0; t < 32; t++, h = (h + 1) % TOPS) {
+                    if (tops[h].n && (tops[h].start != starts[fn] || tops[h].kind != (uint32_t)k)) continue;
+                    tops[h].start = starts[fn], tops[h].kind = (uint32_t)k, tops[h].n++;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&mu);
+        }
+        pthread_mutex_lock(&mu);
+        cost_ticks += mach_absolute_time() - t0;
+        pthread_mutex_unlock(&mu);
+    }
+    return NULL;
+}
+
+uint64_t hv_phases_samples(void) {
+    pthread_mutex_lock(&mu);
+    uint64_t n = samples;
+    pthread_mutex_unlock(&mu);
+    return n;
+}
+const char *hv_phases_kind_at(const void *pc) {
+    int f = setup() ? start_of((uintptr_t)pc) : -1;
+    return f < 0 || kind_of_start[f] < 0 ? NULL : names[kind_of_start[f]];
+}
+
+static int by_count(const void *a, const void *b) {
+    const __typeof__(tops[0]) *x = a, *y = b;
+    return x->n < y->n ? 1 : x->n > y->n ? -1 : 0;
+}
+
+/* The guest CPUs' threads: seconds they ran, in user mode and in the host's kernel. */
+static void cpu_time(HvMachine *m, double *user, double *sys) {
+    *user = *sys = 0;
+    for (int i = 0; i < m->ncpus; i++) {
+        thread_basic_info_data_t ti;
+        mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+        if (!m->percpu[i].thread || thread_info(m->percpu[i].thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &n) != KERN_SUCCESS) continue;
+        *user += ti.user_time.seconds + ti.user_time.microseconds / 1e6, *sys += ti.system_time.seconds + ti.system_time.microseconds / 1e6;
+    }
+}
+
+void hv_phases_report(HvMachine *m, const HvStats *now, const HvStats *last, double dt) {
+    static int on;
+    static double user0, sys0, all0;
+    int hz = hv_knob[HV_K_PHASES] <= 0 ? 0 : hv_knob[HV_K_PHASES] == 1 ? 1000 : hv_knob[HV_K_PHASES] > 4000 ? 4000 : hv_knob[HV_K_PHASES];
+    if (!hz && !on) return;
+    if (!setup()) return;
+    static __typeof__(tops[0]) top[TOPS];
+    uint64_t c[KINDS], n, ticks;
+    pthread_mutex_lock(&mu);
+    memcpy(c, count, sizeof c), memcpy(top, tops, sizeof top);
+    n = samples, ticks = cost_ticks;
+    memset(count, 0, sizeof count), memset(tops, 0, sizeof tops);
+    samples = cost_ticks = 0;
+    pthread_mutex_unlock(&mu);
+    double user, sys, all;
+    struct rusage ru;
+    cpu_time(m, &user, &sys);
+    getrusage(RUSAGE_SELF, &ru);
+    all = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6 + ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6;
+    if (on && n) {
+#define PER_S(f) ((double)(now->f - last->f) / dt)
+        double each[KINDS] = {0}; /* events a second of the kinds that are made of them */
+        each[REFILL] = PER_S(refills), each[IJC] = PER_S(ijc_light) + PER_S(ijc_fills), each[EXC] = PER_S(exceptions) + PER_S(fast_resumes);
+        each[SWITCH] = PER_S(stash_saves), each[TLBI] = PER_S(helper[HV_OP_SYS]), each[SLOW] = PER_S(helper[HV_OP_MEM]);
+        each[SYSREG] = PER_S(helper[HV_OP_MRS]) + PER_S(helper[HV_OP_MSR]), each[FETCH] = each[DISPATCH] = PER_S(blocks);
+        each[TRANSLATE] = PER_S(translated_insns), each[SLEEP] = PER_S(wfi), each[W_ACK] = PER_S(syncs), each[REQUESTS] = PER_S(kick_src[0]);
+#undef PER_S
+        static const char *const what[KINDS] = {[REFILL] = "refill", [IJC] = "fill", [EXC] = "exception or resume", [SWITCH] = "switch", [TLBI] = "TLBI", [SLOW] = "access", [SYSREG] = "register",
+                                                [FETCH] = "dispatch", [DISPATCH] = "dispatch", [TRANSLATE] = "instruction", [SLEEP] = "WFI", [W_ACK] = "wait", [REQUESTS] = "request"};
+        double cpus = m->ncpus * 100.0, busy = (double)(n - c[IDLE]), per = cpus / n; /* one sample, in % of one CPU */
+        if (busy < 1) busy = 1;
+        fprintf(stderr, "phases: %llu samples of %d CPUs (%.0f us for all of them); busy %.0f%% of %.0f%%; iOS ran them %.0f%% (%.0f%% in its kernel), the app's other threads %.0f%%\n",
+                (unsigned long long)n, m->ncpus, ticks / 24.0 / ((double)n / m->ncpus), busy * per, cpus, 100 * (user + sys - user0 - sys0) / dt, 100 * (sys - sys0) / dt,
+                100 * (all - all0 - (user + sys - user0 - sys0)) / dt);
+        fprintf(stderr, "phases:  %% of busy  %% of a CPU\n");
+        double sum = 0;
+        for (int k = 1; k < KINDS; k++) {
+            if (!c[k]) continue;
+            sum += 100 * c[k] / busy;
+            fprintf(stderr, "phases: %9.1f%% %9.1f%%   %s", 100 * c[k] / busy, c[k] * per, names[k]);
+            if (what[k] && each[k] > 0) fprintf(stderr, ": %.0f/s, %.0f ns each %s", each[k], c[k] * per * 1e7 / each[k], what[k]);
+            fprintf(stderr, "\n");
+        }
+        fprintf(stderr, "phases: %9.1f%% in all\n", sum);
+        qsort(top, TOPS, sizeof top[0], by_count);
+        fprintf(stderr, "phases: most in these functions (offset in the app%s):", "");
+        for (int i = 0; i < 16 && top[i].n; i++) {
+            Dl_info info;
+            const char *name = dladdr((const void *)(image + top[i].start), &info) && info.dli_saddr == (void *)(image + top[i].start) ? info.dli_sname : NULL;
+            fprintf(stderr, "%s +%#lx%s%s %.1f%% [%s]", i ? ";" : "", (unsigned long)top[i].start, name ? " " : "", name ? name : "", 100 * top[i].n / busy, names[top[i].kind]);
+        }
+        fprintf(stderr, "\n");
+    }
+    user0 = user, sys0 = sys, all0 = all;
+    atomic_store(&machine, m);
+    atomic_store(&rate, hz);
+    static int started;
+    if (hz && !started) {
+        pthread_t t;
+        started = pthread_create(&t, NULL, sampler, NULL) == 0;
+        fprintf(stderr, "phases: sampling each CPU %d times a second from here\n", hz);
+    }
+    on = hz > 0;
+}

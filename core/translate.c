@@ -72,6 +72,7 @@ typedef struct {
 #define MAX_GROUPS 8
 #define GROUP_SLOTS 4
 #define GROUP_SPAN 4096   /* bytes one group may cover */
+_Static_assert(GROUP_SPAN <= HV_TLB_REACH, "no address may hit an empty TLB entry (hv_tlb_empty)");
 #define GROUP_INSNS 48    /* and instructions */
 typedef struct {
     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
@@ -1469,6 +1470,15 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .tag_off = tlb, .retry = retry, .rflags = rflags});
     slow = e->nool - 1;
+    if (e->m->memstat && !(e->flags & HV_BLOCK_EL1)) { /* HV_MEMSTAT: one more for this entry (HV_MEMSTAT_WORDS) */
+        put(e, LDR_X(U, 28, HV_CPU_MEMSTAT));
+        put(e, ADD_LSL(T, T, U, 0));
+        put(e, LDR_X(U, T, tlb));
+        put_add_imm(e, U, U, 1);
+        put(e, STR_X(U, T, tlb));
+        put(e, LDR_X(U, 28, HV_CPU_MEMSTAT));
+        put(e, SUB_X(T, T, U));
+    }
     put(e, LDR_X(U, T, tlb + 8));
     }
     /* Single loads and stores take [addr, addend] directly; the rest want the host address in A. */
@@ -2606,7 +2616,7 @@ static int emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) 
     e->sites = all ? m->sites : 0, e->gsites = all ? m->gsites : 0, e->regions = all ? m->regions : 0, e->stack = all ? m->stack : 0;
     /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
        plain copies make the code about 15% bigger, so the JIT region fills sooner). */
-    if (for_this(e, hv_knob[HV_K_GROUPS]) || e->regions > 0) {
+    if ((for_this(e, hv_knob[HV_K_GROUPS]) || e->regions > 0) && !m->memstat) {
         if (translate_emit(m, b, code, avail, 0) == 0) return 0;
         hv_translate_discard_slots(m);
         if (e->again) hv_hot_sites_drop(m, e->again);
