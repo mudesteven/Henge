@@ -35,6 +35,7 @@ static void check(int ok, const char *what) {
 static void setup(void) {
     memset(pt, 0, 5 * PAGE), memset(ram, 0, 8 * PAGE);
     if (hv_machine_init(&m, 16 << 20)) exit(1);
+    if (hv_knob[HV_K_HOT] > 0) hv_knob[HV_K_HOT] = -1; /* this is about what only hot code has: all of it at once */
     hv_knob[HV_K_REGIONS] = 64, hv_knob[HV_K_STACK] = !getenv("NO_STACK");
     hv_machine_add_ram(&m, PT, 5 * PAGE, pt, 0);
     hv_machine_add_ram(&m, RAM, 8 * PAGE, ram, 0);

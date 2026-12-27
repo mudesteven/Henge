@@ -54,6 +54,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     pt = aligned_alloc(PAGE, 5 * PAGE), pt2 = aligned_alloc(PAGE, 5 * PAGE), ram = aligned_alloc(PAGE, 8 * PAGE);
     if (hv_machine_init(&m, 16 << 20)) return 1;
+    if (hv_knob[HV_K_HOT] > 0) hv_knob[HV_K_HOT] = -1; /* this is about what only hot code has: all of it at once */
     hv_knob[HV_K_SITES] = 2;
     hv_machine_add_ram(&m, PT, 5 * PAGE, pt, 0), hv_machine_add_ram(&m, PT2, 5 * PAGE, pt2, 0), hv_machine_add_ram(&m, RAM, 8 * PAGE, ram, 0);
     hv_flush_blocks(&m);
@@ -164,6 +165,14 @@ int main(void) {
             check(!memcmp(got, want, bytes), "what a load at a page's end returns", d);
         }
     }
+    /* An address that differs from the page remembered, or from what stands for none, in every bit but the last few: the check's
+       sum must not come round to a small number. The kernel's half, or no address at all: a fault, whatever is remembered. */
+    for (int size = 0; size < 3; size++) for (int none = 0; none < 2; none++) for (uint64_t d = 1; d <= 24; d++) {
+        uint32_t entry = size == 0 ? 96 : size == 1 ? 0 : 64;
+        hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
+        if (!none) go(entry, P, 0), go(entry, P, 0); /* remembers P */
+        check(go(entry, ~(none ? HV_TLB_INVALID : P) - d + 1, 0) == 0x24, "an address with every bit the other way", (int)d);
+    }
     /* A load that only ever finds its address in a page's last bytes: once the page is in the TLB no helper is needed. */
     for (int size = 0; size < 3; size++) for (int d = 1; d <= 16; d++) {
         uint32_t entry = size == 0 ? 96 : size == 1 ? 0 : 64, bytes = size == 0 ? 1 : size == 1 ? 8 : 16;
@@ -176,7 +185,7 @@ int main(void) {
     }
     /* HV_SITE_STAT: two loads in turn, of two pages, with an entry each and with one between them. */
     hv_knob[HV_K_SITESTAT] = 1;
-    for (int shared = 0; shared < 2; shared++) {
+    for (int shared = 0; shared < (hv_knob[HV_K_HOT] ? 1 : 2); shared++) { /* with HV_HOT no two blocks ever share one */
         hv_flush_blocks(&m), hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
         m.next_site[0] = 5;
         for (int i = 0; i < 3; i++) go(0, P, 0);

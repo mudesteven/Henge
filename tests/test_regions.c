@@ -176,6 +176,7 @@ int main(void) {
     int failures = 0, faults = 0, grouped = 0, stacks = 0, programs = getenv("FUZZ") ? atoi(getenv("FUZZ")) : 3000;
     setvbuf(stdout, NULL, _IONBF, 0);
     if (hv_machine_init(&m, 8 << 20) != 0) return 1;
+    if (hv_knob[HV_K_HOT] > 0) hv_knob[HV_K_HOT] = -1; /* this is about what only hot code has: all of it at once */
     pt = aligned_alloc(PAGE, PT_SIZE), data = aligned_alloc(PAGE, DATA_SIZE), code = aligned_alloc(PAGE, PAGE);
     hv_machine_add_ram(&m, PT_PA, PT_SIZE, pt, 0);
     hv_machine_add_ram(&m, CODE_PA, PAGE, code, 0);
