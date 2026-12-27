@@ -258,6 +258,9 @@ typedef struct HvPerCpu {
     /* The global user pages (nG clear: macOS's shared region) it ever mapped, by the low 18 bits of the page number, and
        the lowest and highest. A TLBI that names an ASID drops them for every one (page_global). */
     uint64_t global_pages[1 << 12], global_lo, global_hi;
+    /* The pages it may be running code from, hashed: the executable ones it mapped, of the process that runs (since it was
+       switched to) and of the kernel (ever). See may_run. */
+    uint64_t ran_user[1 << 10], ran_kernel[1 << 12];
     uint32_t drops_open;         /* CPUs that dropped entries of its TLB from outside and have not seen it leave its block since (hv_tlbi_drop_remote_va) */
     uint32_t ack_waiters;        /* CPUs asleep in hv_cpu_sync waiting for ack_seq to move (HV_SYNC_WAIT) */
     uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
@@ -283,6 +286,7 @@ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHAS
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
 #define HV_REQ_IJC_RESET 2u /* drop the branch cache (code changed) */
 #define HV_REQ_SITES 4u     /* drop its load sites (HvCpu.sites) */
+#define HV_REQ_RET 8u       /* forget its return predictions */
 
 typedef struct HvMachine {
     int locks_initialized;

@@ -354,6 +354,27 @@ static void global_note(HvPerCpu *p, uint64_t va) { /* before the page's entry, 
     if (n > p->global_hi) __atomic_store_n(&p->global_hi, n, __ATOMIC_RELAXED);
 }
 
+/* ---- pages a CPU may run code from ----
+   Its TLB need not have an entry for the page it runs: another page took the slot, and jumps within a page look at nothing.
+   Nor for one that a cached target or a return prediction, already read, is about to lead to. But an entry for execution
+   there once was, since the switch to this process; or a cached target was from before it (ijc_drop_va says). */
+static uint64_t *ran_word(HvPerCpu *p, uint64_t va, uint64_t *bit) {
+    uint64_t h = page_number(va) * 0x9e3779b97f4a7c15ull;
+    int kernel = (va >> 55) & 1;
+    h >>= kernel ? 46 : 48;
+    *bit = 1ull << (h & 63);
+    return (kernel ? p->ran_kernel : p->ran_user) + (h >> 6);
+}
+static void ran_note(HvPerCpu *p, uint64_t va) { /* like global_note */
+    uint64_t bit, *w = ran_word(p, va, &bit);
+    if (!(*w & bit)) __atomic_store_n(w, *w | bit, __ATOMIC_RELAXED);
+}
+
+static int ran_page(HvPerCpu *p, uint64_t va) {
+    uint64_t bit, *w = p ? ran_word(p, va, &bit) : NULL;
+    return !p || (__atomic_load_n(w, __ATOMIC_RELAXED) & bit) != 0;
+}
+
 /* May one of the npages user pages from va be one? */
 static int page_global(HvPerCpu *p, uint64_t va, uint64_t npages) {
     if (!npages) return 0;
@@ -709,11 +730,18 @@ static void ijc_clear_page_all(HvCpu *cpu, uint64_t page) {
     }
 }
 
+/* Something of p's TLB or cached targets goes, from outside: until this TLBI is over, others' of the page may not be either. */
+static void drop_open(HvPerCpu *p, int *wait) {
+    if (!(*wait & HV_DROP_OPEN)) __atomic_add_fetch(&p->drops_open, 1, __ATOMIC_SEQ_CST);
+    *wait |= HV_DROP_OPEN | HV_DROP_WAIT;
+}
+
 /* The page may hold cached branch targets even if its TLB entry is gone: forget
    them, if the filters say it has any. */
-/* remote: another CPU doing it (hv_tlbi_drop_remote_va): returns 0 instead of
-   starting the user half over, which only cpu itself may do. */
-static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
+/* wait: another CPU doing it (hv_tlbi_drop_remote_va; NULL: cpu itself): returns 0 instead of
+   starting the user half over, which only cpu itself may do. 2: there may have been targets in the page. */
+static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int *wait) {
+    const int remote = wait != NULL;
     int kernel = (va >> 55) & 1;
     HvMachine *m = cpu->m;
     HvPerCpu *p = cpu->pc_state;
@@ -727,9 +755,7 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
            xnu remaps data all the time and its code hardly ever. For a process only if it is the
            one running: a switch forgets the returns of the others anyway. */
         uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-        uint32_t sl = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
-        HvTlbEntry t1 = hv_tlb_at(cpu, sl, 1), t2 = hv_tlb_at(cpu, sl, 2);
-        int some = kernel ? t1.exec_tag == hv_exec_key(page, t1.addend) || t2.exec_tag == hv_exec_key(page, t2.addend) : asid < 0 || asid == current_asid(cpu) || current_asid(cpu) < 0;
+        int some = kernel ? ran_page(p, page) : asid < 0 || asid == current_asid(cpu) || current_asid(cpu) < 0;
         if (some) {
             if (!remote) ret_new(cpu, kernel);
             else if (!ret_new_remote(cpu, kernel)) return 0;
@@ -749,18 +775,20 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
         }
         if (drop) {
             if (remote && !kernel && asid < 0) return 0;
+            if (remote) drop_open(p, wait); /* a third CPU's TLBI finds none now, but cpu may be on its way to one */
             m->stats.reset_why[kernel ? 3 : 2]++;
             uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
             if (kernel) ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], !remote);
             else if (asid < 0) ijc_clear_page_all(cpu, page);
             else ijc_clear_page(cpu, page, 0, current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48, !remote);
+            return 2;
         }
     }
     return 1;
 }
 
 void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid) {
-    ijc_drop_va(cpu, va, asid, 0);
+    ijc_drop_va(cpu, va, asid, NULL);
 }
 
 static void stash_drop_va(HvPerCpu *p, uint64_t va, int asid);
@@ -953,6 +981,10 @@ void hv_kva_hist_dump(FILE *f) {
 }
 
 static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
+    if (cpu->pc_state) { /* also a small guest page, that gets no entry */
+        if (w->x) ran_note(cpu->pc_state, va);
+        if (!w->ng && !((va >> 55) & 1)) global_note(cpu->pc_state, va);
+    }
     if ((va >> 55) & 1) kva_note(va & ~(uint64_t)PAGE_MASK);
     if (w->block_size < (1ull << HV_TLB_PAGE_BITS)) return; /* smaller guest pages: slow path only */
     HvRam *ram = ram_of(cpu->m, w->pa);
@@ -961,7 +993,6 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     if (page_pa < ram->pa || page_pa + PAGE_MASK + 1 - ram->pa > ram->size) return;
     uint64_t pg = (page_pa - ram->pa) >> HV_TLB_PAGE_BITS;
     uint64_t page_va = va & ~PAGE_MASK;
-    if (!w->ng && !((va >> 55) & 1) && cpu->pc_state) global_note(cpu->pc_state, va);
     int table = hv_tlb_table(cpu, el);
     uint32_t slot = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     uint32_t code = hv_tlb_code(slot, table);
@@ -1070,8 +1101,7 @@ static int walks_elsewhere(HvCpu *target, uint32_t s1, uint32_t s2, uint64_t va,
    *wait: 0, or HV_DROP_WAIT once target must be waited for, | HV_DROP_OPEN once this CPU counts in drops_open: both stay
    over a drop tried again, which finds the entries gone. HV_TLBI_ACK: 1, this; 2, always wait; 0, never (wrong: to compare). */
 static void drop_tag(HvPerCpu *p, uint64_t *tag, uint64_t have, int *wait) {
-    if (!(*wait & HV_DROP_OPEN)) __atomic_add_fetch(&p->drops_open, 1, __ATOMIC_SEQ_CST);
-    *wait |= HV_DROP_OPEN | HV_DROP_WAIT;
+    drop_open(p, wait);
     __atomic_compare_exchange_n(tag, &have, HV_TLB_INVALID, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED); /* else target just put another there: a walk of its */
 }
 
@@ -1097,9 +1127,11 @@ static int drop_remote_slot(HvCpu *target, uint32_t idx, uint64_t va, uint64_t s
 }
 
 /* After the drops and a full fence. */
+static int others_open(HvPerCpu *p, int wait) { return __atomic_load_n(&p->drops_open, __ATOMIC_SEQ_CST) > (wait & HV_DROP_OPEN ? 1u : 0u); }
+
 static void drop_others(HvCpu *target, uint64_t va, uint64_t span, int *wait) {
     HvPerCpu *p = target->pc_state;
-    if (__atomic_load_n(&p->drops_open, __ATOMIC_SEQ_CST) > (*wait & HV_DROP_OPEN ? 1u : 0u)) *wait |= HV_DROP_WAIT | HV_DROP_SITES;
+    if (others_open(p, *wait)) *wait |= HV_DROP_WAIT | HV_DROP_SITES;
     if (__atomic_load_n(&target->sites_loose, __ATOMIC_ACQUIRE) & hv_site_bits(va, span)) *wait |= HV_DROP_WAIT | HV_DROP_SITES;
     for (int k = 0; k < WALK_LOG; k++) {
         uint64_t pg = __atomic_load_n(&p->walk_page[k], __ATOMIC_RELAXED);
@@ -1110,6 +1142,16 @@ static void drop_others(HvCpu *target, uint64_t va, uint64_t span, int *wait) {
 /* The TLBI that *wait is about is over for target (it was waited for, if it had to be). */
 void hv_tlbi_drop_over(HvCpu *target, int wait) {
     if (wait & HV_DROP_OPEN) __atomic_sub_fetch(&target->pc_state->drops_open, 1, __ATOMIC_SEQ_CST);
+}
+
+/* May target be running code from va's page, or be about to (its cached targets and return predictions there are gone)?
+   had: it had such targets. Then it must be seen to leave its block, as for an entry; and only then are the predictions gone
+   for good, since a call from the page until then makes another one back into it (HV_DROP_RET). */
+static int may_run(HvCpu *target, uint64_t va, int asid, int had) {
+    int ran = ran_page(target->pc_state, va);
+    if ((va >> 55) & 1) return ran;
+    int now = current_asid(target);
+    return (ran || had) && (asid < 0 || now < 0 || asid == now);
 }
 
 int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid, int *wait) {
@@ -1132,8 +1174,10 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid, int *wait) {
     /* Its cached branch targets in the page too: a cache fill checks the TLB
        entry first (hv_ijc_fill_checked), so one after this sees it gone, and one
        during it changed ijc_seq. */
-    if (!ijc_drop_va(target, va, asid, 1)) return -1; /* only target can do it: no use trying again */
+    int had = ijc_drop_va(target, va, asid, wait);
+    if (!had) return -1; /* only target can do it: no use trying again */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (may_run(target, va, asid, had == 2) || others_open(p, *wait)) *wait |= HV_DROP_WAIT | HV_DROP_RET, fetched = 1;
     int ok = walks_elsewhere(target, s1, __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST), va, 1) && /* no fill of it in between */
              __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST) == c1;
     if (!ok) {
@@ -1165,9 +1209,16 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
     }
     drop_others(target, va, npages << HV_TLB_PAGE_BITS, wait);
-    for (uint64_t i = 0; i < npages; i++)
-        if (!ijc_drop_va(target, va + (i << HV_TLB_PAGE_BITS), asid, 1)) return -1;
+    uint64_t had[4] = {0}; /* by page, folded */
+    for (uint64_t i = 0; i < npages; i++) {
+        int r = ijc_drop_va(target, va + (i << HV_TLB_PAGE_BITS), asid, wait);
+        if (!r) return -1;
+        if (r == 2) had[(i & 255) >> 6] |= 1ull << (i & 63);
+    }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (others_open(p, *wait)) *wait |= HV_DROP_WAIT | HV_DROP_RET, fetched = 1;
+    for (uint64_t i = 0; i < npages; i++)
+        if (may_run(target, va + (i << HV_TLB_PAGE_BITS), asid, had[(i & 255) >> 6] >> (i & 63) & 1)) *wait |= HV_DROP_WAIT | HV_DROP_RET, fetched = 1;
     int ok = walks_elsewhere(target, s1, __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST), va, npages) &&
              __atomic_load_n(&p->ijc_seq, __ATOMIC_SEQ_CST) == c1;
     if (!ok) {
@@ -1611,6 +1662,8 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     HvMachine *m = cpu->m;
     if (old == now) return; /* the same address space: a TLB tagged by ASID would keep everything too */
     hv_site_drop(cpu);
+    if (p) memset(p->ran_user, 0, sizeof p->ran_user); /* in the kernel now: no user page's code runs */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* TTBR0 is now's before anything of now's is read: against may_run's */
     static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */
     if (no_stash < 0) no_stash = getenv("HV_NO_STASH") != NULL;
     if (!p || current_asid(cpu) < 0 || m->watch_va || m->watch_pa || no_stash) {
@@ -1685,6 +1738,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                 *from = reval_entry(cpu, *from, code >> HV_TLB_BITS, &wc);
                 if (entry_empty(from)) continue;
             }
+            if (from->exec_tag != HV_TLB_INVALID) ran_note(p, entry_va(from));
             hv_tlb_set(cpu, code, *from);
             cpu->user_fills[cpu->nuser_fills++] = code;
             if (from->write_tag != HV_TLB_INVALID) {
