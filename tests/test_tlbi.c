@@ -14,6 +14,7 @@
 #include "dispatch.h"
 #include "machine.h"
 #include "mmu.h"
+#include "sysreg.h"
 
 #define PT 0x80000000ull
 #define RAM 0x90000000ull
@@ -31,6 +32,9 @@ __asm__(
     "_g_offset:\n 1:\n mov x9, #64\n str x5, [x1]\n ldr x6, [x1, x9]\n ldr x7, [x1, x9]\n cmp x7, x2\n csel x6, x7, x6, eq\n AGAIN\n"
     "_g_displaced:\n 1:\n ldr x6, [x1, #64]\n str x5, [x10]\n AGAIN\n" /* x10: a page of the same TLB slot, so x1's is known only to the load (HV_SITES) */
     "_g_atomic:\n 1:\n ldr x6, [x1, #64]\n swpal x5, x8, [x1]\n AGAIN\n"
+    /* The same but for the register they count in */
+    "_g_copy1:\n 1:\n .rept 100\n add x1, x1, #1\n b . + 8\n nop\n .endr\n b 1b\n .long 0\n"
+    "_g_copy2:\n 1:\n .rept 100\n add x2, x2, #1\n b . + 8\n nop\n .endr\n b 1b\n .long 0\n"
     /* x0: the PTE, x1, x2: its values, x3, x4: the memory of x1's and x2's page (EL1's own mapping), x5: the TLBI's operand,
        x6: results {late stores, moves}, x7: POISON, x12: the offset used in the page */
     ".macro MOVER name, tlbi:vararg\n _\\name:\n 1:\n str x1, [x0]\n dsb ish\n \\tlbi\n dsb ish\n"
@@ -54,7 +58,7 @@ __asm__(
     " ldr x11, [x9]\n cmp x11, x7\n ldr x11, [x6]\n cinc x11, x11, ne\n str x11, [x6]\n str xzr, [x9]\n str xzr, [x9, #64]\n"
     " ldr x11, [x6, #8]\n add x11, x11, #1\n str x11, [x6, #8]\n mov x11, x3\n mov x3, x4\n mov x4, x11\n"
     " add x10, x10, #1\n stlr x10, [x13]\n b 1b\n .long 0\n");
-extern const uint32_t g_plain[], g_pair[], g_offset[], g_atomic[], g_displaced[], g_vae1is[], g_vaae1is[], g_vale1is[], g_rvae1is[], g_aside1is[], g_vmalle1is[], g_first[], g_second[];
+extern const uint32_t g_copy1[], g_copy2[], g_plain[], g_pair[], g_offset[], g_atomic[], g_displaced[], g_vae1is[], g_vaae1is[], g_vale1is[], g_rvae1is[], g_aside1is[], g_vmalle1is[], g_first[], g_second[];
 
 static HvMachine m;
 static HvCpu cpus[3];
@@ -154,6 +158,47 @@ static int round_of(const char *name, const uint32_t *user, uint32_t off, const 
     return bad;
 }
 
+/* A TLBI done after a block was left through an exit to its own page, and before the target is looked up: the exit must not
+   be tied to the page that is there now. The tick, between the two, is the other CPU here: the
+   first is at the dispatcher's 64th round, one of the 100 exits not taken before. */
+static uint64_t *remapped, copy2_runs, strays;
+static int step;
+static uint64_t remap_tick(struct HvMachine *mm, HvCpu *c) {
+    __atomic_store_n(&c->exit_req, 1, __ATOMIC_RELAXED); /* from now on at every checked exit */
+    if (step == 0 || step == 100) {
+        *remapped ^= 1ull << 14;
+        hv_tlbi_apply(c, 0, 8, 3, 1, VA >> 12);
+        copy2_runs = c->x[2];
+    } else if (step == 200) {
+        strays = c->x[2] - copy2_runs;
+        hv_machine_halt(mm, HV_HALT_HOST);
+    }
+    step++;
+    return 0;
+}
+static int exits_stay_in_their_page(void) {
+    memset(pt, 0, 4 * PAGE), memset(ram, 0, 8 * PAGE);
+    if (hv_machine_init(&m, 16 << 20)) return 1;
+    hv_machine_add_ram(&m, PT, 4 * PAGE, pt, 0);
+    hv_machine_add_ram(&m, RAM, 8 * PAGE, ram, 0);
+    hv_flush_blocks(&m);
+    uint64_t *t = (uint64_t *)(void *)pt;
+    t[VA >> 47] = (PT + PAGE) | 3, t[2048 + (VA >> 36 & 0x7ff)] = (PT + 2 * PAGE) | 3, t[4096 + (VA >> 25 & 0x7ff)] = (PT + 3 * PAGE) | 3;
+    remapped = t + 6144 + (VA >> 14 & 0x7ff), *remapped = RAM | 3 | 3u << 8 | 1u << 10 | 2u << 6;
+    put_code(0, g_copy1), put_code(1, g_copy2);
+    HvCpu *c = &cpus[0];
+    hv_cpu_reset_index(c, &m, 0);
+    c->mair_el1 = 0xff, c->tcr_el1 = 16 | 2u << 14 | 1u << 23 | 5ull << 32, c->ttbr0_el1 = PT, c->sctlr_el1 |= 1 | 1u << 2 | 1u << 12;
+    hv_tlb_flush(c);
+    c->pc = VA, c->timer_due = 1, step = 0, strays = 0;
+    m.stop_pc = ~0ull, m.tick = remap_tick;
+    run_cpu(c);
+    int bad = strays || step < 200 || !c->x[1] || !c->x[2];
+    printf("  remapped between an exit and its target: %llu runs of the other page's code%s\n", (unsigned long long)strays, bad ? "  FAIL" : "");
+    hv_machine_free(&m);
+    return bad;
+}
+
 int main(void) {
     int f = 0;
     double s = getenv("SECS") ? atof(getenv("SECS")) : 0.7;
@@ -173,6 +218,7 @@ int main(void) {
     f += round_of("ASIDE1IS", g_plain, 0, g_aside1is, NULL, 1, s);
     f += round_of("VMALLE1IS", g_plain, 0, g_vmalle1is, NULL, 1, s);
     f += round_of("two CPUs' VAE1IS of one change", g_plain, 0, g_second, g_first, 1, s);
+    f += exits_stay_in_their_page();
     printf("TLBI: %d failures\n", f);
     return f != 0;
 }

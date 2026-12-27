@@ -1196,6 +1196,12 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         fprintf(stderr, "hengevm: chain slot %u site %p to rx+%llx va %llx: block gen %u now %u\n", idx, (void *)site, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen);
     uint64_t xa = m->slot_xa[idx];
     uint64_t page_pa = b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+    if (xa & 1) {
+        /* Within a page: b must be in the exit's own. Its VA may have been mapped to another since the exit was left (a
+           TLBI done on the way here), and nothing would ever check again. */
+        if (page_pa != (xa & ~1ull)) return;
+        xa = 0;
+    }
     if (xa) {
         /* From another page: only to the block in the physical page the exit's
            check names, and not a stale one (see hv_invalidate_code). */
