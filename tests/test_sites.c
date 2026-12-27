@@ -178,9 +178,9 @@ int main(void) {
     hv_knob[HV_K_SITESTAT] = 1;
     for (int shared = 0; shared < 2; shared++) {
         hv_flush_blocks(&m), hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
-        m.next_site = 5;
+        m.next_site[0] = 5;
         for (int i = 0; i < 3; i++) go(0, P, 0);
-        m.next_site = 5 + HV_SITES + !shared;
+        m.next_site[0] = 5 + HV_SITES_READ + !shared;
         for (int i = 0; i < 3; i++) go(32, P + PAGE, 0), go(0, P, 0);
         HvSiteStat was = cpu.site_stat;
         for (int i = 0; i < 10; i++) {

@@ -1120,7 +1120,7 @@ static void print_stats(HvCpu *cpu, int force) {
             uint64_t n[3] = {0};
             for (int i = 0; i < m->ncpus; i++)
                 if (m->cpus[i]) n[0] += m->cpus[i]->site_stat.misses, n[1] += m->cpus[i]->site_stat.taken, n[2] += m->cpus[i]->site_stat.drops;
-            fprintf(stderr, "  sites: made %u for %d entries; misses %.2fM/s, %.2fM/s of them for another site having the entry; all dropped %.0f/s\n", m->next_site, HV_SITES,
+            fprintf(stderr, "  sites: made %u for %d entries; misses %.2fM/s, %.2fM/s of them for another site having the entry; all dropped %.0f/s\n", m->next_site[0] + m->next_site[1], HV_SITES,
                     (double)(n[0] - was[0]) / dt / 1e6, (double)(n[1] - was[1]) / dt / 1e6, (double)(n[2] - was[2]) / dt);
             memcpy(was, n, sizeof was);
         }

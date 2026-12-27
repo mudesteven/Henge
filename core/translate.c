@@ -1102,11 +1102,11 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
 
 /* An access of a live group in a region (HV_REGIONS): role 1 checks the whole range first. x15: H; x6, x7: the check's,
    and stand-ins for guest registers kept in the HvCpu. */
-/* A new site (HvCpu.sites): where it is. */
-static uint32_t site_new(Emit *e) {
-    uint32_t n = __atomic_fetch_add(&e->m->next_site, 1, __ATOMIC_RELAXED);
-    e->site_round = n / HV_SITES & 0xffff;
-    return HV_CPU_SITES + n % HV_SITES * (uint32_t)sizeof(HvSite);
+/* A new site (HvCpu.sites): where it is. store: what it is for writes, if only in part. */
+static uint32_t site_new(Emit *e, int store) {
+    uint32_t n = __atomic_fetch_add(&e->m->next_site[store], 1, __ATOMIC_RELAXED), of = store ? HV_SITES - HV_SITES_READ : HV_SITES_READ;
+    e->site_round = n / of & 0xffff;
+    return HV_CPU_SITES + (n % of + (store ? HV_SITES_READ : 0)) * (uint32_t)sizeof(HvSite);
 }
 
 /* HV_SITE_STAT: counts a miss of the site made last (HvSiteStat). xP and xA are free; no flags. */
@@ -1220,7 +1220,7 @@ static void translate_grouped(Emit *e, const HvMemOp *op, const Group *g, int ro
         else at = op->rn;
         if (sites_here(e) && e->m->gsites & (g->store ? HV_GSITES_STORE_GROUPS : HV_GSITES_LOAD_GROUPS)) {
             /* HV_GSITES: the page this group was last in first, as a single load does (see translate_mem). */
-            uint32_t site = site_new(e);
+            uint32_t site = site_new(e, g->store ? 1 : 0);
             uint32_t to_miss = put_site_check(e, site, at, len, 7, 15);
             uint32_t hit = e->n;
             put(e, ADD_LSL(15, at, 15, 0));
@@ -1412,7 +1412,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                (op.mode == HV_ADDR_REG || e->m->sites > 1) && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST;
     uint32_t site_miss = 0, site_hit = 0, site_no = 0;
     if (site) {
-        site_no = site_new(e);
+        site_no = site_new(e, op.store ? 1 : 0);
         site_miss = put_site_check(e, site_no, addr, op.bytes, T, U);
         site_hit = e->n;
     } else if (!role) {
