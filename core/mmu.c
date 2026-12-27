@@ -1362,7 +1362,7 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
    fill that would reset the cache's filters goes to the dispatcher instead.
    flags: the block flags the branch was translated under (the target's too). */
 /* Does this CPU's TLB (the table for flags) map b's page where b came from? */
-static int tlb_maps_block(HvCpu *cpu, const HvBlock *b) {
+int hv_tlb_maps_block(HvCpu *cpu, const HvBlock *b) {
     int table = !(b->flags & HV_BLOCK_EL1) ? 0 : (b->flags & HV_BLOCK_PAN) ? 2 : 1;
     uint32_t code = hv_tlb_code((b->va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t page_va = b->va & ~(uint64_t)PAGE_MASK, page_pa = b->pa & ~(uint64_t)PAGE_MASK;
@@ -1424,7 +1424,7 @@ int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b) {
     }
     if (!ijc_note_page(b)) return 0;
     __atomic_add_fetch(&p->ijc_seq, 1, __ATOMIC_SEQ_CST);
-    int ok = tlb_maps_block(cpu, b);
+    int ok = hv_tlb_maps_block(cpu, b);
     if (ok) hv_ijc_fill(cpu, b);
     __atomic_add_fetch(&p->ijc_seq, 1, __ATOMIC_RELEASE);
     return ok;

@@ -45,11 +45,13 @@ typedef struct HvBlock {
     uint16_t flags;      /* HV_BLOCK_* state the translation depends on */
     uint16_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
     uint32_t gen;        /* page_gen of its page when translated */
-    uint32_t ninsns;
+    uint16_t ninsns;
+    uint16_t hot;        /* HV_HOT: 0, its HvHot + 1 once it was translated again, or HV_HOT_NEVER */
     uint32_t jit_gen;    /* full flushes when it was made */
     struct HvRam *ram;   /* where its page lives, for a quick staleness check */
-    uint64_t pg;
-    uint32_t *code;
+    uint32_t pg;
+    uint32_t below;      /* HV_HOT: the block whose code starts before its own in the same 4 KB (index + 1; see HvMachine.hot_map) */
+    uint32_t *code;      /* HV_HOT: its second translation's, from then on */
     struct HvBlock *next;
 } HvBlock;
 
@@ -266,6 +268,7 @@ typedef struct HvPerCpu {
     uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
     uint64_t walk_page[8];       /* the page walk k (walk_seq 2k -> 2k+1) fills, at [k % 8]; HV_WALK_ANY: a process switch */
     uint32_t ijc_seq;            /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
+    uint64_t hot_pc;             /* HV_HOT: where the kicker last found it, for the dispatcher to look at; 0: nothing */
     uint32_t thread;             /* its host thread (mach_port_t), for --stats: is a CPU waited for running at all */
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
@@ -280,6 +283,21 @@ typedef struct HvPerCpu {
     HvHotStats hot;
     uint8_t own_pad1[128];
 } HvPerCpu;
+
+/* HV_HOT=N: a block found running in N samples of about the last ten seconds is translated again, with what only pays for code that
+   runs a lot: HV_SITES, HV_GSITES, HV_REGIONS and HV_STACK are for those alone then (and HV_GROUPS and HV_SUPERBLOCKS when 2).
+   Below 0 (testing): every block, the first time it is entered from the dispatcher. See hot.c. */
+typedef struct HvHot {
+    HvBlock *b;              /* NULL: free */
+    uint32_t *code, *first;  /* the second translation, and the one before it */
+    uint32_t below;          /* as HvBlock.below, among these (index + 1) */
+    uint32_t seen;           /* when it was last found running (seconds, HvMachine.hot_now) */
+} HvHot;
+#define HV_HOT_MAX 8192
+#define HV_HOT_NEVER 0xffffu
+#define HV_HOT_COUNTS 4096
+#define HV_HOT_SLOTS 16384
+#define HV_HOT_PIECE (256u * 1024) /* words: the parts of a block reach each other within it */
 
 enum { HV_WAKE_POSTED = 1, HV_WAKE_ASLEEP = 2 };
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
@@ -343,6 +361,19 @@ typedef struct HvMachine {
     int gsites;              /* HV_GSITES, likewise; only with sites */
     int memstat;             /* HV_MEMSTAT, likewise (memstat.h): then the three above and regions are 0 */
     uint32_t next_site[2];   /* the next entry in HvCpu.sites for a read, for a write: they go round, each in its part */
+    /* HV_HOT (hot.c), all under tr_mu. Every segment of the code cache begins with an arena for the second translations of its own
+       blocks, so that both go at once when it is taken back, and each is in reach of the other's branches. */
+    int hot;                 /* HV_HOT as of the last full flush */
+    uint32_t *hot_map;       /* per 4 KB of the code cache: the last block placed there, + 1 (in an arena: the last HvHot) */
+    HvHot *hots;
+    uint32_t hot_next;       /* where to look for a free one */
+    struct { uint32_t lo, hi, piece; } hot_room[HV_JIT_MAX_SEGS]; /* what is free in each arena's current piece */
+    struct { HvBlock *b; uint32_t n, at; } hot_count[HV_HOT_COUNTS]; /* samples lately, halved every 8 seconds */
+    uint32_t *hot_slots, nhot_slots; /* the exits of second translations: these follow when their target gets one too */
+    uint16_t site_owner[HV_SITES]; /* the HvHot (+ 1) that has the entry; 0: free (atomic) */
+    uint32_t site_hand[2];
+    uint32_t hot_now;        /* seconds */
+    struct { uint64_t samples, hot, cold, made, no_room, no_site, taken_back, gone, moved, retry; } hot_stats;
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */
     uint32_t *slot_site;     /* JIT word offset + 1 (0: NULL) of the B chaining rewrites */
@@ -419,6 +450,17 @@ static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint
     return NULL;
 }
 
+/* The code cache's ring as the knobs have it; only while it is empty. */
+void hv_jit_layout(HvMachine *m);
+/* HV_HOT. The kicker: note where one running CPU is, a different one each time. */
+void hv_hot_sample(HvMachine *m);
+/* That CPU, in the dispatcher: a sample found it at host address pc. May translate the block again. */
+void hv_hot_sampled(HvCpu *cpu, const uint32_t *pc);
+/* tr_mu held: a block was placed; and with every CPU stopped: a segment's code goes, or all of it. */
+void hv_hot_placed(HvMachine *m, HvBlock *b);
+void hv_hot_evicted(HvMachine *m, uint32_t seg);
+void hv_hot_reset(HvMachine *m);
+HvBlock *hv_hot_block_at(HvMachine *m, const uint32_t *pc);
 int hv_machine_init(HvMachine *m, size_t jit_bytes);
 /* The same with JIT memory the host provides (iOS: the region a debugger granted and its writable alias). */
 int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
@@ -512,7 +554,7 @@ int hv_ic_ivau_drops(void);
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
 enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_JITSEGS, HV_K_FASTEXC, HV_K_REGIONS, HV_K_STACK, HV_K_SITES,
-    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_MEMSTAT, HV_K_PHASES, HV_K_COUNT };
+    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_MEMSTAT, HV_K_PHASES, HV_K_COUNT };
 /* HV_GSITES, a sum of: what has a site (HvCpu.sites) as single loads do with HV_SITES. */
 enum { HV_GSITES_LOAD_GROUPS = 1, HV_GSITES_STORE_GROUPS = 2, HV_GSITES_STORES = 4, HV_GSITES_PAIRS = 8 };
 /* HV_FAST_EXC, a sum of: SVC and ERET through the light helper; the virtual timer's registers too; a timer found due

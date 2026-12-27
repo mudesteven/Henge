@@ -96,4 +96,7 @@ uint32_t hv_mmu_access(HvCpu *cpu, uint64_t va, HvAccess acc, int el, uint64_t *
    and NULL is returned. */
 const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *avail);
 
+/* Does this CPU's TLB have b's page mapped, to run, at b->va? */
+int hv_tlb_maps_block(HvCpu *cpu, const struct HvBlock *b);
+
 #endif

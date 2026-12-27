@@ -161,7 +161,8 @@ uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words) {
         if (at + words > region_cap(region)) return NULL; /* full: the flush resets used */
         return region->base + at;
     }
-    if (words > seg) {
+    size_t arena = region->arena;
+    if (words > seg - arena) {
         region->too_big = 1;
         return NULL;
     }
@@ -170,6 +171,7 @@ uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words) {
     do {
         to = at;
         if (to / seg != (to + words - 1) / seg) to = (to / seg + 1) * seg;
+        if (to % seg < arena) to = to / seg * seg + arena;
         if (to + words > region->end) return NULL; /* full: hv_jit_evict_next makes room */
     } while (!__atomic_compare_exchange_n(&region->used, &at, to + words, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     return region->base + to;
@@ -186,7 +188,8 @@ void hv_jit_reset(HvJitRegion *region) {
 void hv_jit_ring(HvJitRegion *region, uint32_t nseg) {
     if (nseg > HV_JIT_MAX_SEGS) nseg = HV_JIT_MAX_SEGS;
     size_t seg = nseg >= 2 ? (region_cap(region) / nseg) & ~(size_t)1 : 0;
-    if (seg < 2048) seg = 0, nseg = 0; /* under 8 KB a segment holds too few blocks to be worth keeping the rest */
+    if (region->arena) seg &= ~(size_t)1023; /* no 4 KB in two segments (HvMachine.hot_map) */
+    if (seg < 2048) seg = 0, nseg = 0, region->arena = 0; /* under 8 KB a segment holds too few blocks to be worth keeping the rest */
     region->seg_words = seg;
     region->nseg = nseg;
     hv_jit_reset(region);

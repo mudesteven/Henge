@@ -92,6 +92,9 @@ typedef struct {
 
 typedef struct {
     uint32_t site_round; /* of the site made last (HvSiteStat.by) */
+    uint32_t again, again_seg; /* HV_HOT: its HvHot + 1 and where it goes, when this is a block's second translation; or 0 */
+    uint64_t run_va;     /* where the CPU translating has the block mapped */
+    int sites, gsites, regions, stack; /* HvMachine's, or 0 for a first translation with HV_HOT */
     uint32_t hot[MAX_WORDS], cold[MAX_WORDS];
     uint32_t *w;        /* the part being written */
     uint32_t n;         /* its words so far */
@@ -440,8 +443,8 @@ static uint64_t cross_addend(Emit *e, uint64_t target) {
     uint64_t page = 0;
     if (e->flags & HV_BLOCK_ANYVA) {
         int64_t d = (int64_t)(target & ~HV_PAGE_OFF);
-        if (e->m->anyva < 2 || d <= -(1 << 24) || d >= (1 << 24) || ((cpu->pc ^ e->start) & HV_PAGE_OFF)) return 0; /* the dispatcher translates for cpu->pc */
-        page = cpu->pc & ~HV_PAGE_OFF;
+        if (e->m->anyva < 2 || d <= -(1 << 24) || d >= (1 << 24) || ((e->run_va ^ e->start) & HV_PAGE_OFF)) return 0;
+        page = e->run_va & ~HV_PAGE_OFF;
         target += page;
         if (!hv_anyva(e->m, target, e->flags)) return 0;
         page = target & ~HV_PAGE_OFF; /* added to the addend: the host page */
@@ -825,10 +828,13 @@ static void translate_pac(Emit *e, uint32_t insn) {
     if (opcode >= 16 || (opcode & 4)) put_strip(e, rd); /* XPAC*, AUT* */
 }
 
+/* A knob that is 2 for hot code only (HV_HOT). */
+static int for_this(const Emit *e, int knob) { return knob && (knob != 2 || !e->m->hot || e->again); }
+
 /* HV_SUPERBLOCKS=1: a conditional branch does not end its block; the block goes
    on with the instruction after it (the taken side leaves out of line). */
 static int superblocks(const Emit *e) {
-    return e->region || hv_knob[HV_K_SUPERBLOCKS];
+    return e->region || for_this(e, hv_knob[HV_K_SUPERBLOCKS]);
 }
 
 /* The block may go on past a conditional branch at pc: the next instruction is
@@ -1102,8 +1108,13 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
 
 /* An access of a live group in a region (HV_REGIONS): role 1 checks the whole range first. x15: H; x6, x7: the check's,
    and stand-ins for guest registers kept in the HvCpu. */
-/* A new site (HvCpu.sites): where it is. store: what it is for writes, if only in part. */
+/* A new site (HvCpu.sites): where it is, or 0: none is free (HV_HOT). store: what it is for writes, if only in part. */
 static uint32_t site_new(Emit *e, int store) {
+    if (e->again) {
+        uint32_t n = hv_hot_site(e->m, e->again, store);
+        e->site_round = e->again;
+        return n == ~0u ? 0 : HV_CPU_SITES + n * (uint32_t)sizeof(HvSite);
+    }
     uint32_t n = __atomic_fetch_add(&e->m->next_site[store], 1, __ATOMIC_RELAXED), of = store ? HV_SITES - HV_SITES_READ : HV_SITES_READ;
     e->site_round = n / of & 0xffff;
     return HV_CPU_SITES + (n % of + (store ? HV_SITES_READ : 0)) * (uint32_t)sizeof(HvSite);
@@ -1167,12 +1178,12 @@ static void put_site_miss(Emit *e, uint32_t site, int addr, int64_t bytes, int s
 }
 
 static int sites_here(const Emit *e) {
-    return e->m->sites > 0 && !e->m->big_lock_on && !(e->flags & HV_BLOCK_EL1) && !e->in_cold && !e->flat && !e->slow_mem;
+    return e->sites > 0 && !e->m->big_lock_on && !(e->flags & HV_BLOCK_EL1) && !e->in_cold && !e->flat && !e->slow_mem;
 }
 
 static void translate_grouped(Emit *e, const HvMemOp *op, const Group *g, int role) {
     uint32_t held = HV_CPU_GADDEND + 8 * g->slot;
-    if (role == 1 && op->rn == 31 && e->m->stack && !(e->flags & HV_BLOCK_EL1)) {
+    if (role == 1 && op->rn == 31 && e->stack && !(e->flags & HV_BLOCK_EL1)) {
         /* HV_STACK: the page the stack was last in, no TLB lookup. Both ends must be in it: there is no slot here to tell the
            page below from this one, as a lookup's does. As a write entry's, which the guest may read through too. */
         int64_t len = g->hi - g->lo;
@@ -1218,9 +1229,9 @@ static void translate_grouped(Emit *e, const HvMemOp *op, const Group *g, int ro
         if (g->lo) put_add_imm(e, 6, op->rn, g->lo); /* ADD and SUB (immediate) read SP as register 31 */
         else if (op->rn == 31) put(e, ADD_SP_TO(6));
         else at = op->rn;
-        if (sites_here(e) && e->m->gsites & (g->store ? HV_GSITES_STORE_GROUPS : HV_GSITES_LOAD_GROUPS)) {
+        uint32_t site = sites_here(e) && e->gsites & (g->store ? HV_GSITES_STORE_GROUPS : HV_GSITES_LOAD_GROUPS) ? site_new(e, g->store ? 1 : 0) : 0;
+        if (site) {
             /* HV_GSITES: the page this group was last in first, as a single load does (see translate_mem). */
-            uint32_t site = site_new(e, g->store ? 1 : 0);
             uint32_t to_miss = put_site_check(e, site, at, len, 7, 15);
             uint32_t hit = e->n;
             put(e, ADD_LSL(15, at, 15, 0));
@@ -1408,11 +1419,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     uint32_t slow = ~0u;
     /* HV_SITES: the page this instruction found last time first (a register offset seldom leaves it: 93-100% of the time), so
        that the access does not wait for the lookup; the lookup is out of line, and leaves the page for the next time. */
-    int site = sites_here(e) && !role && !op.unpriv && !op.align && ((op.kind == HV_MEM_SINGLE && op.load) || (e->m->gsites & HV_GSITES_STORES && op.kind == HV_MEM_SINGLE) || (e->m->gsites & HV_GSITES_PAIRS && op.kind == HV_MEM_PAIR)) &&
-               (op.mode == HV_ADDR_REG || e->m->sites > 1) && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST;
+    int site = sites_here(e) && !role && !op.unpriv && !op.align && ((op.kind == HV_MEM_SINGLE && op.load) || (e->gsites & HV_GSITES_STORES && op.kind == HV_MEM_SINGLE) || (e->gsites & HV_GSITES_PAIRS && op.kind == HV_MEM_PAIR)) &&
+               (op.mode == HV_ADDR_REG || e->sites > 1) && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST;
     uint32_t site_miss = 0, site_hit = 0, site_no = 0;
+    if (site && !(site_no = site_new(e, op.store ? 1 : 0))) site = 0;
     if (site) {
-        site_no = site_new(e, op.store ? 1 : 0);
         site_miss = put_site_check(e, site_no, addr, op.bytes, T, U);
         site_hit = e->n;
     } else if (!role) {
@@ -2585,16 +2596,34 @@ static int keeps_x15(const Emit *e, uint32_t insn, uint32_t words) {
 
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup);
 
-int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
+static int emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
+    Emit *e = &E;
+    int all = !m->hot || e->again;
+    e->m = m;
+    e->sites = all ? m->sites : 0, e->gsites = all ? m->gsites : 0, e->regions = all ? m->regions : 0, e->stack = all ? m->stack : 0;
     /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
        plain copies make the code about 15% bigger, so the JIT region fills sooner). */
-    if ((hv_knob[HV_K_GROUPS] || m->regions > 0) && !m->memstat) {
+    if ((for_this(e, hv_knob[HV_K_GROUPS]) || e->regions > 0) && !m->memstat) {
         if (translate_emit(m, b, code, avail, 0) == 0) return 0;
         hv_translate_discard_slots(m);
+        if (e->again) hv_hot_sites_drop(m, e->again);
     }
     if (translate_emit(m, b, code, avail, 1) == 0) return 0;
     hv_translate_discard_slots(m);
     return -1;
+}
+
+int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
+    E.again = 0;
+    E.run_va = hv_self ? hv_self->pc : 0; /* the dispatcher translates for that */
+    return emit(m, b, code, avail);
+}
+
+int hv_translate_again(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, uint32_t hot, uint32_t seg, uint64_t va) {
+    E.again = hot;
+    E.again_seg = seg;
+    E.run_va = va;
+    return emit(m, b, code, avail);
 }
 
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup) {
@@ -2612,7 +2641,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->m = m;
     e->nogroup = nogroup;
     e->u_live = e->u_prev = 0;
-    e->region = nogroup || m->regions < 0 ? 0 : m->regions > HV_MAX_BLOCK_INSNS ? HV_MAX_BLOCK_INSNS : m->regions;
+    e->region = nogroup || e->regions < 0 ? 0 : e->regions > HV_MAX_BLOCK_INSNS ? HV_MAX_BLOCK_INSNS : e->regions;
     e->copying = e->h_live = e->h_prev = 0;
     e->nalias = 0;
     memset(e->exit_ool, 0xff, sizeof e->exit_ool);
@@ -2623,6 +2652,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         put(e, 0x92400000u | 50u << 16 | 33u << 10 | 15 << 5 | 15);       /* and x15, x15, #0x0000ffffffffc000 */
         put(e, STR_X(15, 28, HV_CPU_PAGE_VA));
     }
+    if (m->hot && !e->again) put(e, 0xd503201f); /* HV_HOT: a B to its second translation, once it has one */
     uint32_t max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
     plan_groups(e, code, max, b->va);
     uint32_t i = 0;
@@ -2647,7 +2677,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->other_n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 256 > MAX_RELS) break;
     }
     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
-    b->ninsns = i;
+    b->ninsns = (uint16_t)i;
     uint32_t inline_words = e->n;
     if (!e->nogroup && e->ngrp && (e->region ? emit_region_copies(e, code, b->va, i) : emit_group_copies(e, code, b->va, i)) != 0) return -1;
     cold_on(e);
@@ -2725,7 +2755,7 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
         (m->jit.seg_words && m->jit.seg_epoch[chunk.seg] != chunk.epoch)) {
         size_t want = JIT_CHUNK_WORDS;
         if (want > m->jit.capacity) want = m->jit.capacity;
-        if (m->jit.seg_words && want > m->jit.seg_words) want = m->jit.seg_words;
+        if (m->jit.seg_words && want > m->jit.seg_words - m->jit.arena) want = m->jit.seg_words - m->jit.arena;
         if (want < (size_t)hot + cold) want = (size_t)hot + cold;
         uint32_t *p = hv_jit_reserve(&m->jit, want);
         if (!p) {
@@ -2750,8 +2780,8 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
     uint32_t *dst, *cold;
     uint32_t entry = b->flags & HV_BLOCK_ANYVA ? HV_ANYVA_ENTRY : 0;
-    if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold) != 0) return -1;
-    e->place_seg = m->jit.seg_words ? chunk.seg : 0u;
+    if (e->again ? hv_hot_room(m, e->again_seg, e->nhot + pad, e->ncold, &dst, &cold) : chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold)) return -1;
+    e->place_seg = e->again ? e->again_seg : m->jit.seg_words ? chunk.seg : 0u;
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
         if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
@@ -2798,6 +2828,12 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         if (!m->slot_xa[e->site[k].slot]) m->slot_xa[e->site[k].slot] = (b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | 1; /* chain() */
     }
     return 0;
+}
+
+uint32_t hv_translate_slots(uint32_t *slots, uint32_t max) {
+    uint32_t n = E.nsite < max ? E.nsite : max;
+    for (uint32_t k = 0; k < n; k++) slots[k] = E.site[k].slot;
+    return n;
 }
 
 uint32_t hv_translate_placed_seg(void) { return E.place_seg; }

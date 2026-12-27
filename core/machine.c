@@ -23,7 +23,7 @@ static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT], hv_no_fast_resume;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC", "HV_REGIONS", "HV_STACK", "HV_SITES",
-    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_MEMSTAT", "HV_PHASES"};
+    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_MEMSTAT", "HV_PHASES"};
 
 /* Waiting and waking (dispatch.c, wait_for_interrupt): what the environment does not set. */
 static void wait_knobs_init(void) {
@@ -181,7 +181,12 @@ static int init_rest(HvMachine *m) {
     /* HV_JIT_SEGMENTS: the code cache is a ring of this many segments (default 8; 1: no ring, a full region drops
        everything). The boot of macOS 27 on a phone fills 1.5 GB in about three minutes and kept doing so: dropping
        it all meant translating the whole working set again each time. */
-    hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8);
+    m->hot = hv_knob[HV_K_HOT];
+    m->hot_map = calloc(m->jit.capacity / 1024 + 1, sizeof *m->hot_map);
+    m->hots = calloc(HV_HOT_MAX, sizeof *m->hots);
+    m->hot_slots = calloc(HV_HOT_SLOTS, sizeof *m->hot_slots);
+    if (!m->hot_map || !m->hots || !m->hot_slots) return -1;
+    hv_jit_layout(m);
     if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa ||
         !m->slot_xnext || !m->slot_xprev || !m->slot_tseg || !m->slot_tprev || !m->slot_tnext) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
@@ -522,6 +527,9 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_tprev);
     free(m->slot_tnext);
     free(m->slot_free);
+    free(m->hot_map);
+    free(m->hots);
+    free(m->hot_slots);
     if (m->locks_initialized) {
         pthread_mutex_destroy(&m->big_mu);
         pthread_cond_destroy(&m->big_cv);
@@ -583,6 +591,7 @@ void hv_reset_block_chunks(HvMachine *m) {
 HvBlock *hv_block_at(HvMachine *m, const uint32_t *pc) {
     /* Blocks are placed into fixed chunks per JIT segment: scan only the segment containing pc. */
     if (!m->nblocks || !pc || pc < m->jit.base) return NULL;
+    if (m->hot) return hv_hot_block_at(m, pc); /* their code is in no order then */
     uint32_t seg = hv_jit_seg_of(m, pc);
     HvBlock *best = NULL;
     for (uint32_t c = m->seg_chunk_head[seg]; c != ~0u && c < m->nblock_chunks; c = m->chunk_next[c]) {

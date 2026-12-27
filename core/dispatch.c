@@ -67,7 +67,9 @@ void hv_flush_blocks(HvMachine *m) {
     m->stack = hv_knob[HV_K_STACK];
     m->sites = hv_knob[HV_K_SITES];
     m->gsites = hv_knob[HV_K_GSITES];
-    hv_memstat_setup(m);
+    hv_hot_reset(m);
+    m->hot = hv_knob[HV_K_HOT];
+    hv_memstat_setup(m); /* may turn those off */
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
@@ -87,9 +89,8 @@ void hv_flush_blocks(HvMachine *m) {
     memset(m->tseg_head, 0, sizeof m->tseg_head);
     for (int i = 0; i < HV_JIT_MAX_SEGS; i++) m->seg_slots_len[i] = 0;
     for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
-    hv_jit_reset(&m->jit);
     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
-    hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8); /* after the limit: segments of what is used */
+    hv_jit_layout(m); /* after the limit: segments of what is used; empties it */
     /* HV_JIT_POISON: nothing old is left to run, so a stale pointer faults where it is used. */
     m->gen_checks = poison_on();
     if (m->gen_checks) hv_jit_poison(&m->jit, m->jit.base, m->jit.capacity);
@@ -309,6 +310,7 @@ void hv_evict_blocks(HvMachine *m) {
         m->stats.evict_unchained++;
     }
     m->tseg_head[seg] = 0;
+    hv_hot_evicted(m, seg);
     m->nslot_free = nfree;
     m->slot_take = 0;
     uint64_t t2 = mach_absolute_time();
@@ -554,6 +556,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         seen_vapa[hp >> 6] |= 1ull << (hp & 63);
     }
     m->nblocks++;
+    if (m->hot) hv_hot_placed(m, b);
     b->next = m->hash[h];
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&m->tr_mu);
@@ -1123,9 +1126,21 @@ static void print_stats(HvCpu *cpu, int force) {
             uint64_t n[3] = {0};
             for (int i = 0; i < m->ncpus; i++)
                 if (m->cpus[i]) n[0] += m->cpus[i]->site_stat.misses, n[1] += m->cpus[i]->site_stat.taken, n[2] += m->cpus[i]->site_stat.drops;
-            fprintf(stderr, "  sites: made %u for %d entries; misses %.2fM/s, %.2fM/s of them for another site having the entry; all dropped %.0f/s\n", m->next_site[0] + m->next_site[1], HV_SITES,
+            fprintf(stderr, "  sites: made %u for %d entries; misses %.2fM/s, %.2fM/s of them for another site having the entry; all dropped %.0f/s\n", m->hot ? (uint32_t)m->hot_stats.made : m->next_site[0] + m->next_site[1], HV_SITES,
                     (double)(n[0] - was[0]) / dt / 1e6, (double)(n[1] - was[1]) / dt / 1e6, (double)(n[2] - was[2]) / dt);
             memcpy(was, n, sizeof was);
+        }
+        if (m->hot) {
+            static __typeof__(m->hot_stats) was;
+            uint32_t of[2] = {0}, live = 0;
+            for (uint32_t i = 0; i < HV_SITES; i++) of[i >= HV_SITES_READ] += m->site_owner[i] != 0;
+            for (uint32_t i = 0; i < HV_HOT_MAX; i++) live += m->hots[i].b != NULL;
+            __typeof__(m->hot_stats) h = m->hot_stats;
+            double n = (double)(h.samples - was.samples) + 1e-9;
+            fprintf(stderr, "  hot code: %.0f%% of %.0f samples in it, %.0f%% in other blocks; translated again %llu (%u of them now), entries in use %u for reads %u for writes; since the start: accesses left without one %llu, entries taken back %llu, no room %llu, not mapped then %llu, exits moved %llu\n",
+                    100 * (double)(h.hot - was.hot) / n, n, 100 * (double)(h.cold - was.cold) / n, (unsigned long long)h.made, live, of[0], of[1], (unsigned long long)h.no_site,
+                    (unsigned long long)h.taken_back, (unsigned long long)h.no_room, (unsigned long long)h.retry, (unsigned long long)h.moved);
+            was = h;
         }
         fprintf(stderr, "  code-page protects/s: none %.0f, one entry %.0f, whole-TLB scans %.0f\n", RATE(protect_kind[0]),
                 RATE(protect_kind[1]), RATE(protect_kind[2]));
@@ -1414,6 +1429,10 @@ static int run_loop(HvCpu *cpu, int one) {
             cpu->excl_addr = ~0ull;
             hv_big_yield(m);
         }
+        if (kicked && m->hot) {
+            const uint32_t *at = (const uint32_t *)(uintptr_t)__atomic_exchange_n(&cpu->pc_state->hot_pc, 0, __ATOMIC_RELAXED);
+            if (at) hv_hot_sampled(cpu, at);
+        }
         /* Ticks take the device lock, so not every few blocks: on a kick (the 1 ms
            kicker, a device with work for CPU 0, an interrupt raised for this
            CPU) or once this CPU's own timer is due. */
@@ -1482,6 +1501,7 @@ static int run_loop(HvCpu *cpu, int one) {
             park(cpu);
             return HV_EXIT_UNSUPPORTED;
         }
+        if (m->hot < 0) hv_hot_sampled(cpu, b->code);
         /* Remember it for indirect branches (not the tests' stop PC: that must reach us). */
         /* EL0 tables only hold user VAs and EL1 tables kernel VAs, so each half has its own salt. */
         int kernel = b->flags & HV_BLOCK_EL1;
