@@ -51,6 +51,7 @@ static uint64_t *map(uint64_t root, int g, int inputsize, uint64_t va, int leaf_
 #define AP(x) ((uint64_t)(x) << 6)
 #define PXN (1ull << 53)
 #define UXN (1ull << 54)
+#define NG (1ull << 11)
 
 static void expect(const char *what, HvCpu *cpu, uint64_t va, HvAccess acc, int el, uint64_t want_pa, uint32_t want_fsc) {
     HvWalk w;
@@ -557,6 +558,116 @@ int main(void) {
         hv_tlb_flush_all(&cpu);
         checks++;
         if (cpu.ijc_salt[1] == salt1) printf("  FAIL TLBI of everything kept an EL1 target at a user VA\n"), failures++;
+        cpu.pc_state->ijc_low = 0;
+
+        /* HV_REVAL=2: the branch targets alone are walked for. */
+        hv_tlb_flush(&cpu);
+        uint64_t pa2, P = PT_PA + 0xc0000;
+        uint64_t *g = map(ta, 14, 48, V, 3, P | PAGE | AF | AP(1) | NG, 0);
+        static HvBlock gb;
+        gb = (HvBlock){.va = V + 0x40, .pa = P + 0x40, .ram = &m.ram[m.nram - 1], .code = (uint32_t *)(uintptr_t)0x1234};
+#define CACHED(c) ({ uint64_t t_ = gb.va ^ (c), *e_ = m.percpu[0].ijc + (size_t)hv_ijc_index(t_) * 2; e_[0] == t_ || e_[2] == t_; })
+#define CHECK(ok, what) (checks++, (ok) ? 0 : (failures++, printf("  FAIL %s\n", what)))
+        for (int mode = 1; mode < 3; mode++) {
+            hv_knob[HV_K_REVAL] = mode;
+            hv_mmu_access(&cpu, V, HV_ACC_READ, 0, &pa2);
+            hv_ijc_fill(&cpu, &gb);
+            uint64_t salt = cpu.ijc_salt[0];
+            hv_tlb_flush_all(&cpu);
+            CHECK(CACHED(salt) && cpu.ijc_salt[0] == salt, "a TLBI of everything keeps the target");
+            CHECK((cpu.tlb_r[hv_tlb_code((uint32_t)(V >> 14) & (HV_TLB_SIZE - 1), 0)].tag != HV_TLB_INVALID) == (mode == 1), "and the TLB entry with HV_REVAL=1 only");
+        }
+        /* The process's own page becomes a global one, and is kept, in its TLB (1) or as a cached target alone (2): from then on
+           a TLBI that names another ASID is about it too. */
+        for (int mode = 1; mode < 3; mode++)
+            for (int away = 0; away < 2; away++) {
+                hv_knob[HV_K_REVAL] = mode;
+                cpu.ttbr0_el1 = A;
+                memset(cpu.pc_state->global_pages, 0, sizeof cpu.pc_state->global_pages);
+                cpu.pc_state->global_lo = ~0ull, cpu.pc_state->global_hi = 0;
+                *g = P | PAGE | AF | AP(1) | NG;
+                hv_tlb_flush(&cpu);
+                hv_mmu_access(&cpu, V, HV_ACC_READ, 0, &pa2);
+                hv_ijc_fill(&cpu, &gb);
+                uint64_t salt = cpu.ijc_salt[0];
+                *g = P | PAGE | AF | AP(1);
+                hv_tlb_flush_all(&cpu);
+                CHECK(CACHED(salt), "a page that became global keeps its target");
+                if (away) cpu.ttbr0_el1 = B, hv_tlb_switch_user(&cpu, A, B), hv_ijc_switch(&cpu);
+                hv_tlb_flush_va_page(&cpu, V, 99);
+                CHECK(!CACHED(salt), "until a TLBI that names another ASID");
+                if (away) cpu.ttbr0_el1 = A, hv_tlb_switch_user(&cpu, B, A), hv_ijc_switch(&cpu);
+                CHECK(cpu.tlb_r[hv_tlb_code((uint32_t)(V >> 14) & (HV_TLB_SIZE - 1), 0)].tag == HV_TLB_INVALID || away, "its TLB entry goes then too");
+            }
+
+        /* The same for one that is global and for execution only now, with no target cached: a read faults, the entry stays. */
+        hv_knob[HV_K_REVAL] = 1;
+        memset(cpu.pc_state->global_pages, 0, sizeof cpu.pc_state->global_pages);
+        cpu.pc_state->global_lo = ~0ull, cpu.pc_state->global_hi = 0;
+        *g = P | PAGE | AF | AP(1) | NG;
+        hv_tlb_flush(&cpu);
+        hv_mmu_access(&cpu, V, HV_ACC_READ, 0, &pa2);
+        *g = P | PAGE | AF;
+        hv_tlb_flush_all(&cpu);
+        uint32_t gc = hv_tlb_code((uint32_t)(V >> 14) & (HV_TLB_SIZE - 1), 0);
+        CHECK(cpu.tlb_x[gc] != HV_TLB_INVALID && cpu.tlb_r[gc].tag == HV_TLB_INVALID, "an entry left for execution only");
+        cpu.ttbr0_el1 = B, hv_tlb_switch_user(&cpu, A, B), hv_ijc_switch(&cpu);
+        *g = 0;
+        hv_tlb_flush_va_page(&cpu, V, 99);
+        cpu.ttbr0_el1 = A, hv_tlb_switch_user(&cpu, B, A), hv_ijc_switch(&cpu);
+        CHECK(cpu.tlb_x[gc] == HV_TLB_INVALID, "goes by a TLBI that names another ASID, put aside or not");
+        *g = P | PAGE | AF | AP(1) | NG;
+
+        /* HV_PAGE_IDS: a page dropped for every process: all live ids' targets in it, no others, however many ids there were. */
+        hv_knob[HV_K_REVAL] = 1;
+        int ids = hv_knob[HV_K_PAGEIDS];
+        hv_knob[HV_K_PAGEIDS] = 1;
+        hv_tlb_flush(&cpu);
+        enum { N = 700 }; /* more than HV_ASID_LOG */
+        static uint64_t salts[N];
+        for (int i = 0; i < N; i++) {
+            cpu.ttbr0_el1 = ta | (uint64_t)(i + 1) << 48;
+            hv_ijc_switch(&cpu);
+            salts[i] = cpu.ijc_salt[0];
+            for (int k = 0; k < 2; k++) {
+                gb.va = V + ((uint64_t)k << 14) + 0x40, gb.pa = P + ((uint64_t)k << 14) + 0x40;
+                if (k || i % 3) hv_ijc_fill(&cpu, &gb); /* some have none in the first page */
+            }
+        }
+        for (int i = 0; i < N; i += 5) hv_ijc_drop_asid(&cpu, (uint16_t)(i + 1)); /* processes that are gone */
+        int left[2] = {0}, had[2] = {0};
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < N; i++)
+                for (int k = 0; k < 2; k++) {
+                    gb.va = V + ((uint64_t)k << 14) + 0x40;
+                    if (i % 5) (pass ? left : had)[k] += CACHED(salts[i]);
+                }
+            if (!pass) hv_ijc_drop_code_page(&cpu, V);
+        }
+        CHECK(had[0] > 300 && left[0] == 0, "every process's targets in the page go");
+        CHECK(had[1] > 500 && left[1] == had[1], "and no others");
+        uint32_t chain = 0, live = 0;
+        for (uint32_t i = 0; i < 1u << HV_PAGE_IDS_BITS; i++)
+            for (uint32_t at = cpu.pc_state->page_head[i]; at; at = cpu.pc_state->page_next[at - 1])
+                if (((cpu.pc_state->ucode[at - 1] - 1) & 0xffffffffffull) == V >> 14) chain++;
+        for (int i = 0; i < N; i++) live += i % 5 && i % 3;
+        CHECK(chain == live, "ids that are gone leave the page's chain");
+        /* In every address space, by a TLBI: the second page now. */
+        hv_tlb_flush_va_page(&cpu, V + 0x4000, -1);
+        for (int i = left[1] = 0; i < N; i++) gb.va = V + 0x4040, left[1] += i % 5 && CACHED(salts[i]);
+        CHECK(left[1] == 0 && cpu.asid_cid[2] == salts[1] >> 48, "a TLBI for every address space drops them, and no ids");
+        /* The ids run out: the set and its chains start over, and work as before. */
+        cpu.next_cid = 0x10000;
+        cpu.ttbr0_el1 = ta | 1000ull << 48;
+        hv_ijc_switch(&cpu);
+        uint32_t linked = 0;
+        for (uint32_t i = 0; i < 1u << HV_PAGE_IDS_BITS; i++) linked += cpu.pc_state->page_head[i] != 0;
+        gb.va = V + 0x40, gb.pa = P + 0x40;
+        hv_ijc_fill(&cpu, &gb);
+        int was_in = CACHED(cpu.ijc_salt[0]);
+        if (!linked) hv_ijc_drop_code_page(&cpu, V);
+        CHECK(!linked && was_in && !CACHED(cpu.ijc_salt[0]), "when the ids run out the chains start over");
+        hv_knob[HV_K_PAGEIDS] = ids;
         hv_knob[HV_K_REVAL] = knob;
     }
 

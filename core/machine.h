@@ -93,7 +93,7 @@ typedef struct HvStats {
     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
     uint64_t stash_saves, stash_hits, stash_entries; /* user TLB entries kept across process switches */
     uint64_t cid_why[3];      /* fresh branch-cache ids given at a process switch: the ASID had none (new, dropped or reset), its table base changed, no ASIDs */
-    uint64_t reval_flushes, reval_kept, reval_ticks, reval_ids, reval_pages, reval_lost; /* HV_REVAL: whole-TLB TLBIs, entries kept, time; ids whose targets were checked, their pages, pages dropped */
+    uint64_t reval_flushes, reval_kept, reval_ticks, reval_ids, reval_pages, reval_lost, page_drops, page_ids; /* HV_REVAL: whole-TLB TLBIs, entries kept, time; ids whose targets were checked, their pages, pages dropped; pages dropped for every process by HV_PAGE_IDS, ids looked at for that */
     uint64_t stash_why[4];    /* switches that filled their stash, saved over a kept one, found none kept; user entries saved */
     uint64_t code_protects;   /* pages that became code (every CPU's TLB scanned for writable entries) */
     uint64_t tlb_miss_kind[4]; /* TLB misses: EL0 empty, EL0 other page there, EL1 empty, EL1 other page there */
@@ -221,6 +221,9 @@ typedef struct HvPerCpu {
        tables after a TLBI of everything (ijc_reval): cid_epoch is ijc_epoch when the id was last found good. */
     uint64_t *ucode_host;
     uint32_t *ucode_next, *cid_head, *cid_epoch, ijc_epoch;
+    /* The set's user pages again, by page: chains (slot + 1) of the ids that have targets in it, so that dropping a page for every
+       process looks at those and not at every id (HV_PAGE_IDS). Only this CPU follows or changes them. */
+    uint32_t *page_head, *page_next;
     uint64_t last_host[2];       /* the host page of last_fill */
     int ijc_low;                 /* EL1 targets at user VAs are cached (early boot): no list has them, so no checking */
     /* Per user id: which 32 MB chunks of its VA (hashed into 256) have cached
@@ -359,6 +362,7 @@ typedef struct HvMachine {
     int stack;               /* HV_STACK, likewise */
     int sites;               /* HV_SITES, likewise */
     int gsites;              /* HV_GSITES, likewise; only with sites */
+    int memstat;             /* HV_MEMSTAT, likewise (memstat.h): then the three above and regions are 0 */
     uint32_t next_site[2];   /* the next entry in HvCpu.sites for a read, for a write: they go round, each in its part */
     /* HV_HOT (hot.c), all under tr_mu. Every segment of the code cache begins with an arena for the second translations of its own
        blocks, so that both go at once when it is taken back, and each is in reach of the other's branches. */
@@ -553,7 +557,7 @@ int hv_ic_ivau_drops(void);
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
 enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_JITSEGS, HV_K_FASTEXC, HV_K_REGIONS, HV_K_STACK, HV_K_SITES,
-    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_COUNT };
+    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_COUNT };
 /* HV_GSITES, a sum of: what has a site (HvCpu.sites) as single loads do with HV_SITES. */
 enum { HV_GSITES_LOAD_GROUPS = 1, HV_GSITES_STORE_GROUPS = 2, HV_GSITES_STORES = 4, HV_GSITES_PAIRS = 8 };
 /* HV_FAST_EXC, a sum of: SVC and ERET through the light helper; the virtual timer's registers too; a timer found due

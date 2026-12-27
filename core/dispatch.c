@@ -11,7 +11,9 @@
 
 #include "exception.h"
 #include "memop.h"
+#include "memstat.h"
 #include "mmu.h"
+#include "phases.h"
 #include "sysreg.h"
 #include "translate.h"
 
@@ -67,6 +69,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->gsites = hv_knob[HV_K_GSITES];
     hv_hot_reset(m);
     m->hot = hv_knob[HV_K_HOT];
+    hv_memstat_setup(m); /* may turn those off */
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
@@ -1164,9 +1167,10 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(ijc_light) / 1e3, RATE(xchained));
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
                 s->stash_hits - last.stash_hits ? (double)(s->stash_entries - last.stash_entries) / (s->stash_hits - last.stash_hits) : 0.0);
-        fprintf(stderr, "  TLBIs of everything that checked instead (HV_REVAL): %.0f/s, %.0f entries kept each, %.1f us each; ids checked %.0f/s, %.0f pages each, %.0f pages/s dropped\n",
+        fprintf(stderr, "  TLBIs of everything that checked instead (HV_REVAL): %.0f/s, %.0f entries kept each, %.1f us each; ids checked %.0f/s, %.0f pages each, %.0f pages/s dropped; pages dropped for every process (HV_PAGE_IDS) %.0f/s, %.1f ids looked at each\n",
                 RATE(reval_flushes), RATE(reval_flushes) > 0 ? RATE(reval_kept) / RATE(reval_flushes) : 0.0, RATE(reval_flushes) > 0 ? RATE(reval_ticks) / RATE(reval_flushes) / 24 : 0.0,
-                RATE(reval_ids), RATE(reval_ids) > 0 ? RATE(reval_pages) / RATE(reval_ids) : 0.0, RATE(reval_lost));
+                RATE(reval_ids), RATE(reval_ids) > 0 ? RATE(reval_pages) / RATE(reval_ids) : 0.0, RATE(reval_lost),
+                RATE(page_drops), RATE(page_drops) > 0 ? RATE(page_ids) / RATE(page_drops) : 0.0);
         fprintf(stderr, "  switches that filled their stash %.0f/s, saved over a kept one %.0f/s, found none kept %.0f/s; %.0f entries saved each; fresh branch-cache ids: none yet %.0f/s, another table base %.0f/s, no ASID %.0f/s\n",
                 RATE(stash_why[0]), RATE(stash_why[1]), RATE(stash_why[2]), RATE(stash_saves) > 0 ? RATE(stash_why[3]) / RATE(stash_saves) : 0.0, RATE(cid_why[0]), RATE(cid_why[1]), RATE(cid_why[2]));
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
@@ -1194,6 +1198,8 @@ static void print_stats(HvCpu *cpu, int force) {
                 100 * RATE(why[3]) / tot, 100 * RATE(why[4]) / tot, 100 * RATE(why[5]) / tot);
     }
 #undef RATE
+    hv_memstat_report(m, (now - last_t) / 24000);
+    hv_phases_report(m, s, &last, dt);
     if (m->prof) print_profile(m);
     /* The five busiest system registers or SYS operations (reads + writes) this interval. */
     for (int k = 0; k < 14; k++) {

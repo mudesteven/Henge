@@ -153,6 +153,7 @@ typedef struct HvCpu {
     int64_t stack_addend;    /* 0x588 */
     uint64_t sites_used;     /* 0x590: not 0 once translated code has put something in sites */
     uint64_t sites_loose;    /* 0x598 */
+    uint64_t memstat;        /* 0x5a0: HV_MEMSTAT: how far the counters are from the TLB entries (memstat.h) */
     HvSite sites[HV_SITES] __attribute__((aligned(128))); /* 0x600 */
     /* 0x7c00: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing. Each entry (by its code,
@@ -203,7 +204,7 @@ typedef struct HvCpu {
        its ASID a fresh id. Ids only grow until they run out, then the tables
        are cleared. */
     uint16_t asid_cid[65536];
-    uint16_t cid_asid[65536]; /* --stats: the ASID a user id was given to (to tell live tags from dead ones) */
+    uint16_t cid_asid[65536]; /* the ASID a user id was given to: it is live while asid_cid there still names it */
     /* The translation table base asid_cid[ASID] was given under: an ASID back with another table (xnu gives one hardware
        ASID to more than one address space, and may follow a switch between them with a whole-TLB flush rather than one
        by ASID) gets a fresh id, as the TLB stashes are keyed by the whole TTBR0. */
@@ -230,6 +231,7 @@ typedef struct HvCpu {
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)
+#define HV_CPU_MEMSTAT     0x5a0
 #define HV_CPU_SP          0x0f8
 #define HV_CPU_PC          0x100
 #define HV_CPU_NZCV        0x108
@@ -298,6 +300,7 @@ typedef struct HvCpu {
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
 #define HV_IJC_BITS 18
 #define HV_UCODE_BITS 18
+#define HV_PAGE_IDS_BITS 16
 #define HV_IJC_TABLE_BYTES ((1u << HV_IJC_BITS) * 16)
 
 _Static_assert(offsetof(HvCpu, sp) == HV_CPU_SP, "HvCpu layout");
@@ -315,6 +318,7 @@ _Static_assert(offsetof(HvCpu, stack_page) == HV_CPU_STACK_PAGE, "HvCpu layout")
 _Static_assert(offsetof(HvCpu, stack_addend) == HV_CPU_STACK_ADDEND, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sites_used) == HV_CPU_SITES_USED, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sites) == HV_CPU_SITES, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, memstat) == HV_CPU_MEMSTAT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_r) == HV_CPU_TLB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_w) == HV_CPU_TLB + HV_TLB_W_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_x) == HV_CPU_TLB + HV_TLB_X_OFF, "HvCpu layout");
