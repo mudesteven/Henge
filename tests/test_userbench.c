@@ -6,6 +6,9 @@
      build/test_userbench [WORK ...]                     each work's cycles and instructions, native and JIT
      HV_AB="NAME=A,B NAME=A,B" build/test_userbench ...  the knobs flipped live between rounds, A,B,A,B...
      HV_CLEAR_US=n: the load sites (HV_SITES) dropped every n microseconds, in both arms.
+     The CPU is kicked and sampled every millisecond, as the app does it (HV_HOT). HV_SITE_STAT=1: site misses too.
+     WARM=n: runs before those that count (3; HV_HOT needs a second or so to find what is hot).
+     REPS=n: times each setting is set anew (4; the code then lies elsewhere, which short works notice).
      ROUNDS=n: rounds per setting (5). details: HV_DUMP=file writes every translated block. */
 #include <dlfcn.h>
 #include <libproc.h>
@@ -57,6 +60,23 @@ static void w_perlmy(void) { perl_sub("loop"); }
 static void w_perlhash(void) { perl_sub("hash"); }
 static void w_perlre(void) { perl_sub("regex"); }
 static void w_perlcall(void) { perl_sub("calls"); }
+
+/* A program's start: a new interpreter, its script read and run once, and all of it taken down. Little of the code runs often. */
+static void w_perlnew(void) {
+    void *l = dlopen("/System/Library/Perl/5.34/darwin-thread-multi-2level/CORE/libperl.dylib", RTLD_NOLOAD | RTLD_NOW);
+    static void *(*alloc)(void); static void (*construct)(void *), (*drop)(void *); static int (*parse)(void *, void *, int, char **, char **), (*run)(void *), (*destruct)(void *);
+    static void (*set_context)(void *);
+    if (!alloc) {
+        SYM(alloc, "perl_alloc"); SYM(construct, "perl_construct"); SYM(parse, "perl_parse"); SYM(run, "perl_run"); SYM(destruct, "perl_destruct"); SYM(drop, "perl_free");
+        SYM(set_context, "Perl_set_context");
+    }
+    static char *argv[] = {"perl", "-e", (char *)perl_text, NULL}, *env[] = {NULL};
+    void *p = alloc();
+    construct(p);
+    if (parse(p, NULL, 3, argv, env) || run(p)) exit(1);
+    destruct(p), drop(p);
+    set_context(perl);
+}
 
 static uint8_t *words, *packed;
 static size_t nwords;
@@ -176,7 +196,7 @@ static void w_jsnew(void) { js_call(2); }
 
 static const struct { const char *name; void (*open)(void), (*run)(void); } works[] = {
     {"perl", perl_open, w_perl}, {"perlmy", perl_open, w_perlmy}, {"perlhash", perl_open, w_perlhash}, {"perlre", perl_open, w_perlre},
-    {"perlcall", perl_open, w_perlcall}, {"gzip", gzip_open, w_gzip}, {"gunzip", gzip_open, w_gunzip}, {"sqlite", sql_open, w_sql}, {"objc", objc_open, w_objc},
+    {"perlcall", perl_open, w_perlcall}, {"perlnew", perl_open, w_perlnew}, {"gzip", gzip_open, w_gzip}, {"gunzip", gzip_open, w_gunzip}, {"sqlite", sql_open, w_sql}, {"objc", objc_open, w_objc},
     {"jsobj", js_open, w_jsobj}, {"jsmix", js_open, w_jsmix}, {"jsnew", js_open, w_jsnew},
 };
 #define NWORKS (sizeof works / sizeof *works)
@@ -315,13 +335,21 @@ static void *clearer(void *us) {
         for (next = next + step < t ? t : next + step; mach_absolute_time() < next;) __asm__("isb");
     }
 }
+/* As the app's kicker. */
+static void *kicker(void *unused) {
+    for (;; usleep(1000)) {
+        if (m.hot > 0) hv_hot_sample(&m);
+        hv_machine_kick_all(&m);
+    }
+    return unused;
+}
 static int cmp(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
     return x < y ? -1 : x > y;
 }
 /* Median cycles and instructions of n runs. */
 static Count measure(void (*fn)(void), int guest, int n) {
-    double c[64], i[64];
+    double c[n], i[n];
     for (int k = 0; k < n; k++) {
         Count a = now();
         if (guest) guest_run(fn);
@@ -349,11 +377,15 @@ int main(int argc, char **argv) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); /* a performance core */
     int rounds = getenv("ROUNDS") ? atoi(getenv("ROUNDS")) : 5;
     if (rounds > 32) rounds = 32;
+    int warm = getenv("WARM") ? atoi(getenv("WARM")) : 3;
+    int all_reps = getenv("REPS") ? atoi(getenv("REPS")) : 4; /* now: libperl replaces the environment */
+    if (all_reps < 1 || all_reps > 32) all_reps = 32;
     const char *ab = getenv("HV_AB");
     guest_open();
     pthread_t ct;
     char *clear_us = getenv("HV_CLEAR_US"); /* now: libperl replaces the environment */
     if (clear_us) pthread_create(&ct, NULL, clearer, clear_us);
+    pthread_t kt;
     void (*opened[NWORKS])(void);
     int nopen = 0;
     /* The native runs first, each in a child, so that the guest finds the program as it was opened; and before anything is
@@ -377,6 +409,7 @@ int main(int argc, char **argv) {
         if (read(fd[0], &natives[w], sizeof natives[w]) != sizeof natives[w]) { fprintf(stderr, "%s: no native run\n", works[w].name); return 1; }
         close(fd[0]);
     }
+    pthread_create(&kt, NULL, kicker, NULL);
     for (size_t w = 0; w < NWORKS; w++) {
         if (!wanted[w]) continue;
         Count n = natives[w];
@@ -392,26 +425,32 @@ int main(int argc, char **argv) {
             printf(" jit %7.1fM cyc (%.2fx) %7.1fM ins (%.2fx)\n", j.cyc / 1e6, j.cyc / n.cyc, j.ins / 1e6, j.ins / n.ins);
             continue;
         }
-        double c[2][8], in[2][8];
-        int reps = 4;
+        double c[2][32], in[2][32], missed[2] = {0}, taken[2] = {0};
+        int reps = all_reps;
         uint64_t c0 = 0;
+        __typeof__(m.hot_stats) h0;
         Count n0 = {0, 0};
         for (int k = 0; k < reps; k++)
             for (int arm = 0; arm < 2; arm++) {
                 set_knobs(ab, arm);
-                measure(works[w].run, 1, 3); /* translate, chain, fill the caches */
+                memcpy(&h0, &m.hot_stats, sizeof h0);
+                measure(works[w].run, 1, warm); /* translate, chain, fill the caches */
                 if (!k && !arm) c0 = clears, n0 = now();
+                HvSiteStat was = cpu.site_stat;
                 Count j = measure(works[w].run, 1, rounds);
+                missed[arm] += (double)(cpu.site_stat.misses - was.misses) / rounds / reps, taken[arm] += (double)(cpu.site_stat.taken - was.taken) / rounds / reps;
                 c[arm][k] = j.cyc, in[arm][k] = j.ins;
             }
-        double d[8], lo, hi;
+        double d[32], lo, hi;
         for (int k = 0; k < reps; k++) d[k] = c[1][k] / c[0][k] - 1;
         for (int arm = 0; arm < 2; arm++) qsort(c[arm], (size_t)reps, 8, cmp), qsort(in[arm], (size_t)reps, 8, cmp);
         qsort(d, (size_t)reps, 8, cmp), lo = d[0], hi = d[reps - 1];
-        double a = (c[0][1] + c[0][2]) / 2, b = (c[1][1] + c[1][2]) / 2;
-        printf(" A %.2fx %7.1fM ins  B %.2fx %7.1fM ins | B/A cyc %+.1f%% (pairs %+.1f..%+.1f) ins %+.1f%%", a / n.cyc, in[0][1] / 1e6, b / n.cyc, in[1][1] / 1e6,
-               100 * (b / a - 1), 100 * lo, 100 * hi, 100 * (in[1][1] / in[0][1] - 1));
+        double a = (c[0][(reps - 1) / 2] + c[0][reps / 2]) / 2, b = (c[1][(reps - 1) / 2] + c[1][reps / 2]) / 2;
+        printf(" A %.2fx %7.1fM ins  B %.2fx %7.1fM ins | B/A cyc %+.1f%% (pairs %+.1f..%+.1f, middle %+.1f) ins %+.1f%%", a / n.cyc, in[0][1] / 1e6, b / n.cyc, in[1][1] / 1e6,
+               100 * (b / a - 1), 100 * lo, 100 * hi, 50 * (d[(reps - 1) / 2] + d[reps / 2]), 100 * (in[1][1] / in[0][1] - 1));
+        if (hv_knob[HV_K_SITESTAT]) printf(" | site misses a run %.0f, %.0f (another's entry %.0f, %.0f)", missed[0], missed[1], taken[0], taken[1]);
         if (clear_us) printf(" | %.1f clears/Mcyc", (double)(clears - c0) / (now().cyc - n0.cyc) * 1e6);
+        if (m.hot) printf(" | B's last: %llu samples, %llu stops, %llu translated again", (unsigned long long)(m.hot_stats.samples - h0.samples), (unsigned long long)(m.hot_stats.looks - h0.looks), (unsigned long long)(m.hot_stats.made - h0.made));
         printf("\n");
     }
     if (getenv("HV_DUMP")) { /* every translated block: VA, guest words, hot host words */

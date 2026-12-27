@@ -1138,8 +1138,8 @@ static void print_stats(HvCpu *cpu, int force) {
             for (uint32_t i = 0; i < HV_HOT_MAX; i++) live += m->hots[i].b != NULL;
             __typeof__(m->hot_stats) h = m->hot_stats;
             double n = (double)(h.samples - was.samples) + 1e-9;
-            fprintf(stderr, "  hot code: %.0f%% of %.0f samples in it, %.0f%% in other blocks; translated again %llu (%u of them now), entries in use %u for reads %u for writes; since the start: accesses left without one %llu, entries taken back %llu, no room %llu, not mapped then %llu, exits moved %llu\n",
-                    100 * (double)(h.hot - was.hot) / n, n, 100 * (double)(h.cold - was.cold) / n, (unsigned long long)h.made, live, of[0], of[1], (unsigned long long)h.no_site,
+            fprintf(stderr, "  hot code: %.0f%% of %.0f samples in it, %.0f%% in other blocks, CPUs stopped for %llu; translated again %llu (%u of them now), entries in use %u for reads %u for writes; since the start: accesses left without one %llu, entries taken back %llu, no room %llu, not mapped then %llu, exits moved %llu\n",
+                    100 * (double)(h.hot - was.hot) / n, n, 100 * (double)(h.cold - was.cold) / n, (unsigned long long)(h.looks - was.looks), (unsigned long long)h.made, live, of[0], of[1], (unsigned long long)h.no_site,
                     (unsigned long long)h.taken_back, (unsigned long long)h.no_room, (unsigned long long)h.retry, (unsigned long long)h.moved);
             was = h;
         }
@@ -1431,10 +1431,6 @@ static int run_loop(HvCpu *cpu, int one) {
             cpu->excl_addr = ~0ull;
             hv_big_yield(m);
         }
-        if (kicked && m->hot) {
-            const uint32_t *at = (const uint32_t *)(uintptr_t)__atomic_exchange_n(&cpu->pc_state->hot_pc, 0, __ATOMIC_RELAXED);
-            if (at) hv_hot_sampled(cpu, at);
-        }
         /* Ticks take the device lock, so not every few blocks: on a kick (the 1 ms
            kicker, a device with work for CPU 0, an interrupt raised for this
            CPU) or once this CPU's own timer is due. */
@@ -1503,7 +1499,12 @@ static int run_loop(HvCpu *cpu, int one) {
             park(cpu);
             return HV_EXIT_UNSUPPORTED;
         }
-        if (m->hot < 0) hv_hot_sampled(cpu, b->code);
+        if (m->hot && (m->hot < 0 || (kicked && __atomic_load_n(&cpu->pc_state->hot_due, __ATOMIC_RELAXED)))) {
+            __atomic_store_n(&cpu->pc_state->hot_due, 0, __ATOMIC_RELAXED);
+            const uint32_t *in = (const uint32_t *)(uintptr_t)__atomic_exchange_n(&cpu->pc_state->hot_pc, 0, __ATOMIC_RELAXED);
+            if (in) hv_hot_sampled(cpu, in, 1);
+            hv_hot_sampled(cpu, b->code, 0);
+        }
         /* Remember it for indirect branches (not the tests' stop PC: that must reach us). */
         /* EL0 tables only hold user VAs and EL1 tables kernel VAs, so each half has its own salt. */
         int kernel = b->flags & HV_BLOCK_EL1;

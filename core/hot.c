@@ -1,8 +1,12 @@
 /* HV_HOT: code that runs a lot is translated a second time, with what does not pay for the rest: the entries of HvCpu.sites are
    too few for a whole system's code (HV_SITES, HV_GSITES), and clusters and their copies make it bigger (HV_REGIONS).
 
-   Finding it costs translated code nothing: the kicker, every millisecond, notes where one of the running CPUs is, and that CPU
-   looks at it when it is next in the dispatcher (hv_hot_sampled). A block seen HV_HOT times lately is translated again there.
+   Finding it costs translated code nothing. The kicker makes every CPU leave its code each millisecond anyway, and one of them, in
+   turn, notes which block it goes on with (hot_due, hv_hot_sampled). That is always the target of a branch back or an indirect
+   one, as only those look at exit_req: enough to tell that code runs again and again, not which of a loop's blocks do. So when
+   it was a block seen HV_HOT times lately, the kicker looks where the CPU is, in one of its next turns (hot_look, hot_pc), and
+   what it finds is translated again too. Seldom: thread_get_state stops the thread, and once a millisecond that alone cost a
+   program's start, where little runs often, 7 to 12%. Ever more seldom while it only finds second translations.
 
    The second translation goes into the arena its segment of the code cache begins with. Then:
      - the block has it as its code from then on, so whatever is chained or cached later leads there;
@@ -26,6 +30,7 @@
 
 #define NOP 0xd503201fu
 #define HALF_LIFE 8 /* seconds */
+#define HOT_REST 15 /* turns between two looks at least, and four times as many when they find nothing new */
 
 void hv_jit_layout(HvMachine *m) {
     size_t cap = m->jit.limit && m->jit.limit < m->jit.capacity ? m->jit.limit : m->jit.capacity;
@@ -139,6 +144,7 @@ void hv_hot_reset(HvMachine *m) {
     memset(m->hot_room, 0, sizeof m->hot_room);
     memset(m->site_owner, 0, sizeof m->site_owner);
     m->nhot_slots = 0;
+    for (int i = 0; i < m->ncpus; i++) m->percpu[i].hot_pc = 0, m->percpu[i].hot_due = m->percpu[i].hot_look = m->percpu[i].hot_rest = 0, m->percpu[i].hot_back = HOT_REST;
     counts_reset(m);
 }
 
@@ -165,15 +171,23 @@ void hv_hot_sample(HvMachine *m) {
     for (int k = 1; k <= m->ncpus; k++) {
         int i = (last + k) % m->ncpus;
         HvPerCpu *p = &m->percpu[i];
-        if (!m->cpus[i] || !p->thread || !__atomic_load_n(&p->active, __ATOMIC_RELAXED)) continue;
+        if (!m->cpus[i] || !__atomic_load_n(&p->active, __ATOMIC_RELAXED)) continue;
         last = i;
-        arm_thread_state64_t st;
-        mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
-        if (thread_get_state(p->thread, ARM_THREAD_STATE64, (thread_state_t)&st, &n) != KERN_SUCCESS) return;
         m->hot_stats.samples++;
-        const uint32_t *pc = (const uint32_t *)(uintptr_t)arm_thread_state64_get_pc(st);
-        if (pc >= m->jit.base && pc < m->jit.base + m->jit.capacity)
-            __atomic_store_n(&p->hot_pc, (uint64_t)(uintptr_t)pc, __ATOMIC_RELAXED);
+        if (p->hot_rest) p->hot_rest--;
+        else if (__atomic_exchange_n(&p->hot_look, 0, __ATOMIC_RELAXED) && p->thread) {
+            arm_thread_state64_t st;
+            mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+            m->hot_stats.looks++;
+            if (thread_get_state(p->thread, ARM_THREAD_STATE64, (thread_state_t)&st, &n) != KERN_SUCCESS) return;
+            const uint32_t *pc = (const uint32_t *)(uintptr_t)arm_thread_state64_get_pc(st);
+            if (pc >= m->jit.base && pc < m->jit.base + m->jit.capacity) __atomic_store_n(&p->hot_pc, (uint64_t)(uintptr_t)pc, __ATOMIC_RELAXED);
+            /* Back to HOT_REST by hv_hot_sampled if it was news. */
+            uint32_t back = __atomic_load_n(&p->hot_back, __ATOMIC_RELAXED);
+            __atomic_store_n(&p->hot_back, back < HOT_REST * 4 ? back * 2 + 1 : back, __ATOMIC_RELAXED);
+            p->hot_rest = back;
+        }
+        __atomic_store_n(&p->hot_due, 1, __ATOMIC_RELAXED);
         return;
     }
 }
@@ -240,13 +254,14 @@ static int current(const HvBlock *b) {
     return __atomic_load_n(&b->ram->code_pages[b->pg], __ATOMIC_SEQ_CST) == 2 && __atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_SEQ_CST) == b->gen;
 }
 
-void hv_hot_sampled(HvCpu *cpu, const uint32_t *pc) {
+void hv_hot_sampled(HvCpu *cpu, const uint32_t *pc, int exact) {
     HvMachine *m = cpu->m;
     if (!m->jit.arena || m->trace || pc < m->jit.base || pc >= m->jit.base + m->jit.capacity) return;
     pthread_mutex_lock(&m->tr_mu);
     m->hot_now = (uint32_t)(mach_absolute_time() / 24000000);
     if (in_arena(m, pc)) {
         HvHot *r = hot_at(m, pc);
+        __atomic_store_n(&cpu->pc_state->hot_look, 1, __ATOMIC_RELAXED);
         if (r) __atomic_store_n(&r->seen, m->hot_now, __ATOMIC_RELAXED), m->hot_stats.hot++;
         goto out;
     }
@@ -254,15 +269,23 @@ void hv_hot_sampled(HvCpu *cpu, const uint32_t *pc) {
     if (!b) goto out;
     m->hot_stats.cold++;
     /* Nothing here is for the kernel's code but clusters. */
-    if (b->hot || ((b->flags & HV_BLOCK_EL1) && m->regions <= 0) || !current(b) || (m->hot > 0 && count(m, b) < (uint32_t)m->hot)) goto out;
+    if (((b->flags & HV_BLOCK_EL1) && m->regions <= 0) || !current(b)) goto out;
+    if (!b->hot) __atomic_store_n(&cpu->pc_state->hot_back, HOT_REST, __ATOMIC_RELAXED);
+    if (m->hot > 0 && !exact && !b->hot && count(m, b) < (uint32_t)m->hot) goto out;
+    __atomic_store_n(&cpu->pc_state->hot_look, 1, __ATOMIC_RELAXED);
+    if (b->hot) goto out;
     uint64_t va = mapped_at(cpu, b);
     if (va == ~0ull) { /* another process's, or its TLB entry is gone: the next sample */
         m->hot_stats.retry++;
         goto out;
     }
+    if (*b->code != NOP) { /* nothing to gain (worth_again) */
+        b->hot = HV_HOT_NEVER;
+        goto out;
+    }
     uint32_t *from = b->code, seg = hv_jit_seg_of(m, from), k = 0;
     while (k < HV_HOT_MAX && m->hots[m->hot_next].b) m->hot_next = (m->hot_next + 1) % HV_HOT_MAX, k++;
-    if (k == HV_HOT_MAX || *from != NOP) {
+    if (k == HV_HOT_MAX) {
         m->hot_stats.no_room++;
         b->hot = HV_HOT_NEVER;
         goto out;

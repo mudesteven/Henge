@@ -271,7 +271,10 @@ typedef struct HvPerCpu {
     uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
     uint64_t walk_page[8];       /* the page walk k (walk_seq 2k -> 2k+1) fills, at [k % 8]; HV_WALK_ANY: a process switch */
     uint32_t ijc_seq;            /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
-    uint64_t hot_pc;             /* HV_HOT: where the kicker last found it, for the dispatcher to look at; 0: nothing */
+    uint64_t hot_pc;             /* HV_HOT (hv_hot_sample): where the kicker last found it, for the dispatcher to look at; 0: nothing */
+    uint32_t hot_due;            /* its turn to be sampled: the block it goes on with after the kick */
+    uint32_t hot_look;           /* the last sample was of code that runs a lot: worth finding out where exactly */
+    uint32_t hot_rest, hot_back; /* the kicker's: turns until it may look again, and how many after the last look */
     uint32_t thread;             /* its host thread (mach_port_t), for --stats: is a CPU waited for running at all */
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
@@ -377,7 +380,7 @@ typedef struct HvMachine {
     uint16_t site_owner[HV_SITES]; /* the HvHot (+ 1) that has the entry; 0: free (atomic) */
     uint32_t site_hand[2];
     uint32_t hot_now;        /* seconds */
-    struct { uint64_t samples, hot, cold, made, no_room, no_site, taken_back, gone, moved, retry; } hot_stats;
+    struct { uint64_t samples, hot, cold, made, no_room, no_site, taken_back, gone, moved, retry, looks; } hot_stats;
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */
     uint32_t *slot_site;     /* JIT word offset + 1 (0: NULL) of the B chaining rewrites */
@@ -456,10 +459,11 @@ static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint
 
 /* The code cache's ring as the knobs have it; only while it is empty. */
 void hv_jit_layout(HvMachine *m);
-/* HV_HOT. The kicker: note where one running CPU is, a different one each time. */
+/* HV_HOT. The kicker, before it kicks: one running CPU is to be sampled, a different one each time. */
 void hv_hot_sample(HvMachine *m);
-/* That CPU, in the dispatcher: a sample found it at host address pc. May translate the block again. */
-void hv_hot_sampled(HvCpu *cpu, const uint32_t *pc);
+/* That CPU, in the dispatcher: a sample found it at host address pc, the block it goes on with; or (exact) in
+   the middle of code that runs a lot, which is enough. May translate the block again. */
+void hv_hot_sampled(HvCpu *cpu, const uint32_t *pc, int exact);
 /* tr_mu held: a block was placed; and with every CPU stopped: a segment's code goes, or all of it. */
 void hv_hot_placed(HvMachine *m, HvBlock *b);
 void hv_hot_evicted(HvMachine *m, uint32_t seg);
