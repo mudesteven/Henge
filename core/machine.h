@@ -340,7 +340,7 @@ typedef struct HvMachine {
     uint32_t *slot_cond;     /* JIT word offset + 1 (0: NULL) of conditional branch retargeted by chaining */
     /* Exits to another page (see put_branch_exit): the host addend the target
        page's TLB entry must hold for the exit to go straight to the chained
-       block (0: a same-page exit), and once chained, the target's physical page
+       block (a same-page exit: its own physical page | 1, once it is placed), and once chained, the target's physical page
        (| 1) so that invalidating its code can unchain it. Doubly linked on HvRam.xhead
        through slot_xnext/slot_xprev (slot + 1, 0 at the ends) for O(1) removal on eviction. */
     uint64_t *slot_xa, *slot_xpa;
