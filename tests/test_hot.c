@@ -86,7 +86,7 @@ static HvBlock *block(uint64_t va) {
     return NULL;
 }
 /* CPU 0 was found at `at`, in a block of the page of its pc. */
-static void sample(const uint32_t *where, uint64_t va) { cpu[0].pc = va, hv_hot_sampled(&cpu[0], where); }
+static void sample(const uint32_t *where, uint64_t va) { cpu[0].pc = va, hv_hot_sampled(&cpu[0], where, 0); }
 static int second(const HvBlock *b) { return (size_t)(b->code - m.jit.base) % m.jit.seg_words < m.jit.arena; }
 
 static void *runner(void *arg) {
@@ -101,6 +101,52 @@ static void *sampler(void *unused) {
     (void)unused;
     while (!atomic_load(&stop)) hv_hot_sample(&m), hv_machine_kick_all(&m), usleep(20);
     return NULL;
+}
+
+/* The sampler by itself: a loop of three blocks, two of them only reached by branches forward, which do not look at exit_req. */
+#define LOOP (VA + 10 * PAGE)
+#define INNER (LOOP + 6 * 4)
+static void loop_code(void) {
+    static const uint32_t c[] = {
+        0xf9400023, /* loop: ldr x3, [x1] */
+        0x14000003, /* b 1f */
+        0, 0,
+        0x14000002, /* 1: b inner */
+        0,
+        0xf9400424, /* inner: ldr x4, [x1, #8] */
+        0xd10006b5, /* sub x21, x21, #1 */
+        0xb5ffff15, /* cbnz x21, loop */
+        0xd4000001,
+    };
+    memcpy(at(LOOP), c, sizeof c);
+}
+static void sampler_test(void) {
+    pthread_t th;
+    fresh(1000000);
+    loop_code();
+    atomic_store(&stop, 0);
+    pthread_create(&th, NULL, sampler, NULL);
+    uint64_t was = m.hot_stats.samples, made = m.hot_stats.made, looks = m.hot_stats.looks;
+    check(go(0, LOOP, 200000000), "the loop", 0);
+    check(m.hot_stats.samples - was > 100 && m.hot_stats.looks == looks, "nothing runs a lot: no CPU is stopped", (long long)(m.hot_stats.looks - looks));
+    atomic_store(&stop, 1), pthread_join(th, NULL);
+
+    fresh(4);
+    loop_code();
+    atomic_store(&stop, 0);
+    pthread_create(&th, NULL, sampler, NULL);
+    HvBlock *b = NULL;
+    for (int i = 0; i < 40 && !(b && second(b)); i++) check(go(0, LOOP, 20000000), "the loop", 1), b = block(INNER);
+    check(b && second(b), "a block inside the loop is found too", (long long)(m.hot_stats.made - made));
+    b = block(LOOP);
+    check(b && second(b), "and the loop's first", 0);
+    /* Now there is no news: nearly all turns leave the CPU alone. */
+    check(go(0, LOOP, 100000000), "the loop", 2);
+    was = m.hot_stats.samples, looks = m.hot_stats.looks;
+    check(go(0, LOOP, 400000000), "the loop", 3);
+    was = m.hot_stats.samples - was, looks = m.hot_stats.looks - looks;
+    check(was > 100 && looks && looks * 8 < was, "seldom stopped once all is translated again", (long long)(looks * 1000 / (was + 1)));
+    atomic_store(&stop, 1), pthread_join(th, NULL);
 }
 
 int main(void) {
@@ -165,6 +211,8 @@ int main(void) {
     for (int i = 0; i < HV_JIT_MAX_SEGS; i++) none -= m.hot_room[i].piece != 0;
     check(none == HV_SITES && !m.nhot_slots, "nothing is left after every segment went", none);
     check(go(0, VA, 1) && cpu[0].x[0] == sum(), "the program after that too", 1);
+
+    sampler_test();
 
     /* All at once. The data page moves between two; the one left is spoiled once both CPUs have done the TLBI. */
     uint64_t made = 0, moves = 0, gone = 0;

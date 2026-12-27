@@ -2680,6 +2680,17 @@ int hv_translate_again(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
     return emit(m, b, code, avail);
 }
 
+/* HV_HOT: could a second translation be any better? Else the block does without the NOP for it, which is one word of six or so. */
+static int worth_again(const Emit *e, const uint32_t *code, uint32_t avail) {
+    if (e->m->regions || hv_knob[HV_K_GROUPS] == 2 || hv_knob[HV_K_SUPERBLOCKS] == 2) return 1;
+    if (e->flags & HV_BLOCK_EL1) return 0; /* no sites there, and no HV_STACK */
+    for (uint32_t i = 0; i < avail && i < HV_MAX_BLOCK_INSNS; i++) {
+        if ((code[i] & 0x0a000000) == 0x08000000) return 1;                                      /* a load or store */
+        if ((code[i] & 0x7c000000) == 0x14000000 || (code[i] & 0xfe000000) == 0xd6000000) return 0; /* B, BL, BR, BLR, RET */
+    }
+    return 0;
+}
+
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup) {
     Emit *e = &E;
     e->n = e->other_n = e->npool = e->nfix = e->nool = e->nsite = e->nrel = 0;
@@ -2706,7 +2717,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         put(e, 0x92400000u | 50u << 16 | 33u << 10 | 15 << 5 | 15);       /* and x15, x15, #0x0000ffffffffc000 */
         put(e, STR_X(15, 28, HV_CPU_PAGE_VA));
     }
-    if (m->hot && !e->again) put(e, 0xd503201f); /* HV_HOT: a B to its second translation, once it has one */
+    if (m->hot && !e->again && worth_again(e, code, avail)) put(e, 0xd503201f); /* HV_HOT: a B to its second translation, once it has one */
     uint32_t max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
     plan_groups(e, code, max, b->va);
     uint32_t i = 0;
