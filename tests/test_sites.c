@@ -1,6 +1,7 @@
 // HV_SITES: a user load remembers the page it last found its address in. Whatever takes the page away, changes it or puts
 // another in its place must make it forget: here the page tables change under a load that remembers a page, by every way a
 // TLB entry goes, with the page's TLB entry still there and with another page's in its slot.
+#include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,6 +166,36 @@ int main(void) {
             check(!memcmp(got, want, bytes), "what a load at a page's end returns", d);
         }
     }
+    /* Three CPUs: one has taken the page's entry out of this CPU's TLB for its TLBI, and has not got to asking for the sites (it
+       stands still here). A second's TLBI of the page is left to this CPU, which finds no entry; that one is over once this CPU
+       has acknowledged it, so by then the sites must be gone. from 1: the second is this CPU's own; 2: so many are posted that
+       the queue runs over and all goes instead. */
+    const struct { uint32_t crm, op2; uint64_t xt; const char *name; } second[] = {
+        {3, 1, P >> 12, "VAE1"}, {5, 1, P >> 14 | 2ull << 46, "RVAE1"}, {5, 1, P >> 14 | 2ull << 46 | 1ull << 44 | 31ull << 39, "RVAE1, a big range"},
+        {3, 0, 0, "VMALLE1"}, {7, 0, 0, "VMALLE1 just after a switch"}};
+    int switch_flush = hv_knob[HV_K_SWITCHFLUSH];
+    for (int from = 0; from < 3; from++) for (int k = 0; k < 5; k++) for (int reval = 0; reval < 2; reval++) {
+        int n = from * 100 + reval, wait = 0;
+        hv_knob[HV_K_REVAL] = reval, hv_knob[HV_K_SWITCHFLUSH] = k == 4;
+        tables(pt, PT);
+        hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
+        for (int i = 0; i < 2; i++) check(go(0, P, 64) == 0x15 && cpu.x[3] == word(1, 64), "the loads", n);
+        *leaf(pt, P) = desc(3);
+        check(hv_tlbi_drop_remote_va(&cpu, P, 0, &wait) == 1 && (wait & HV_DROP_SITES), "the first TLBI drops the entry", n);
+        cpu.el = 1;
+        if (k == 4) cpu.ttbr0_changed_at = mach_absolute_time();
+        if (from == 1) hv_tlbi_apply(&cpu, 0, 8, second[k].crm, second[k].op2, second[k].xt);
+        else for (int i = 0; i < (from ? 100 : 1); i++) hv_cpu_post_tlbi(&cpu, 0, 8, second[k].crm, second[k].op2, second[k].xt);
+        check(go(0, P, 64) == 0x15 && cpu.x[3] == word(3, 64), second[k].name, n);
+        hv_cpu_post(&cpu, HV_REQ_SITES);
+        go(0, P, 64);
+        hv_tlbi_drop_over(&cpu, wait);
+    }
+    hv_knob[HV_K_SWITCHFLUSH] = switch_flush;
+    hv_knob[HV_K_REVAL] = 0;
+    tables(pt, PT);
+    *leaf(pt, P - PAGE) = desc(6), *leaf(pt, P + PAGE) = desc(4);
+    hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
     /* An address that differs from the page remembered, or from what stands for none, in every bit but the last few: the check's
        sum must not come round to a small number. The kernel's half, or no address at all: a fault, whatever is remembered. */
     for (int size = 0; size < 3; size++) for (int none = 0; none < 2; none++) for (uint64_t d = 1; d <= 24; d++) {

@@ -162,6 +162,7 @@ static __thread Emit E; /* each CPU translates on its own thread, outside the tr
 #define MOV_X(d, m) (0xaa0003e0u | (m) << 16 | (d))
 #define ADD_SP_TO(d) (0x910003e0u | (d)) /* add xd, sp, #0: what mov from SP is (an ORR would read XZR) */
 #define ADD_LSL(d, n, m, sh) (0x8b000000u | (m) << 16 | (sh) << 10 | (n) << 5 | (d))
+#define EOR_LSR(d, n, m, s) (0xca400000u | (uint32_t)(m) << 16 | (uint32_t)(s) << 10 | (uint32_t)(n) << 5 | (uint32_t)(d))
 #define SUB_X(d, n, m) (0xcb000000u | (m) << 16 | (n) << 5 | (d))
 #define ADD_EXT(d, n, m, opt, sh) (0x8b200000u | (m) << 16 | (opt) << 13 | (sh) << 10 | (n) << 5 | (d))
 
@@ -1154,19 +1155,40 @@ static void put_site_stat(Emit *e, uint32_t site, int P, int A) {
 }
 
 /* The site's check for the `bytes` bytes at the address in register addr: xA is their addend, unless it branches (the word returned) for
-   another page than the site's. xP is spoiled. */
+   another page than the site's. xP is spoiled. By page numbers, which HV_TLB_INVALID is not (HvSite): no address passes for an empty
+   site, nor one that has every bit of the page different. */
 static uint32_t put_site_check(Emit *e, uint32_t site, int addr, int64_t bytes, int P, int A) {
     put(e, LDR_X(P, 28, site));
-    put(e, 0xca000000u | (uint32_t)addr << 16 | (uint32_t)P << 5 | (uint32_t)P); /* eor P, P, addr: the offset in the page, if it is that page */
-    if (bytes > 1) { /* the last byte's too; not only that: with every bit of the page different the sum comes round to a small number */
-        put_add_imm(e, A, P, bytes - 1);
-        put(e, 0xaa000000u | (uint32_t)A << 16 | (uint32_t)P << 5 | (uint32_t)P); /* orr P, P, A */
+    if (bytes > 1) { /* the last byte's page too */
+        put_add_imm(e, A, addr, bytes - 1);
+        put(e, EOR_LSR(A, P, A, HV_TLB_PAGE_BITS));
     }
-    put(e, UBFM_X(P, P, HV_TLB_PAGE_BITS, 63));
+    put(e, EOR_LSR(P, P, addr, HV_TLB_PAGE_BITS));
+    if (bytes > 1) put(e, 0xaa000000u | (uint32_t)A << 16 | (uint32_t)P << 5 | (uint32_t)P); /* orr P, P, A */
     uint32_t to_miss = e->n;
     put(e, CBNZ_X(P));
     put(e, LDR_X(A, 28, site + 8));
     return to_miss;
+}
+
+/* Remember addr's page at k (HvCpu.stack_page, and its addend after it), if it has a write entry. T: the entry in tlb_w, less tlb.
+   T and U are spoiled. Written down first, then looked up: see hv_stack_drop. The look is the whole check, so an entry that is
+   empty, another page's or dropped meanwhile is never what is remembered. */
+static void put_stack_fill(Emit *e, uint32_t k, int addr, int T, int U, uint32_t tlb) {
+    put(e, LDR_X(U, T, tlb + 8));
+    put(e, STR_X(U, 28, k + 8));
+    put(e, UBFM_X(U, addr, HV_TLB_PAGE_BITS, 63));
+    put(e, STR_X(U, 28, k));
+    put(e, 0xd5033bbf);                             /* dmb ish */
+    put(e, LDR_X(U, T, tlb));
+    put(e, SUB_X(U, addr, U));
+    put_add_imm(e, U, U, -HV_TLB_ADJ);              /* the offset in the page */
+    put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
+    uint32_t to_same = e->n;
+    put(e, 0xb4000000u | (uint32_t)U);              /* cbz U */
+    put_mov_imm(e, U, HV_TLB_INVALID, 4);
+    put(e, STR_X(U, 28, k));
+    patch_branch(&e->w[to_same], (int64_t)e->n - to_same);
 }
 
 /* Its miss, in the cold part: the lookup, with a branch to `slow` for what the TLB does not have, and the site gets what it finds. Goes on
@@ -1182,10 +1204,38 @@ static void put_site_miss(Emit *e, uint32_t site, int addr, int64_t bytes, int s
     slow.tag_off = tlb;
     put_ool(e, slow);
     put(e, LDR_X(A, P, tlb + 8));
-    put(e, 0x92000000u | 1u << 22 | 50u << 16 | 49u << 10 | (uint32_t)addr << 5 | (uint32_t)P); /* and P, addr, #~0x3fff */
+    put(e, UBFM_X(P, addr, HV_TLB_PAGE_BITS, 63));
     put(e, STR_X(A, 28, site + 8));
     put(e, STR_X(P, 28, site));
     put(e, STR_X(28, 28, HV_CPU_SITES_USED)); /* anything but 0 */
+    put(e, B_OP);
+    plink(e, e->n - 1, 1, hit, 0);
+}
+
+/* HV_KSTACK: EL1 accesses off SP look at the page the stack was last in (HvCpu.kstack) before the TLB. In first translations
+   too (HV_HOT): there is one page, not one for each instruction. */
+static int kstack_here(const Emit *e, const HvMemOp *op) {
+    return e->m->kstack && (e->flags & HV_BLOCK_EL1) && op->rn == 31 && (op->kind == HV_MEM_SINGLE || op->kind == HV_MEM_PAIR) &&
+           (op->mode == HV_ADDR_OFFSET || op->mode == HV_ADDR_PRE || op->mode == HV_ADDR_POST) && !op->align && !op->unpriv &&
+           !e->m->big_lock_on && !e->region && !(e->nogroup && e->ngrp) /* a group's plain copy */ && !e->in_cold && !e->flat && !e->slow_mem;
+}
+
+/* The way of a miss, in the cold part: the usual lookup (on to `slow` if that misses too), then the page's write entry, if it has
+   one, is what is remembered; back to hit with U = the addend. */
+static void put_kstack_miss(Emit *e, int table, int addr, int64_t bytes, int store, int T, int U, uint32_t hit, Ool slow) {
+    uint32_t k = HV_CPU_KSTACK + (uint32_t)sizeof(HvSite) * (uint32_t)(table - 1);
+    uint32_t tlb = put_tlb_slot(e, T, addr, table, store);
+    put(e, LDR_X(U, T, tlb));
+    put(e, SUB_X(U, addr, U));
+    put_add_imm(e, U, U, bytes - 1 - HV_TLB_ADJ); /* exactly: what is always in a page's last bytes must get its entry too */
+    put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
+    put(e, CBNZ_X(U));
+    slow.tag_off = tlb;
+    put_ool(e, slow);
+    if (!store) put(e, 0x91400000u | (HV_TLB_W_OFF >> 12) << 10 | (uint32_t)T << 5 | (uint32_t)T); /* the page's write entry, or one of no use */
+    put_stack_fill(e, k, addr, T, U, tlb);
+    put_tlb_slot(e, T, addr, table, store); /* this access's own again: a page one may only read has no addend in tlb_w */
+    put(e, LDR_X(U, T, tlb + 8));
     put(e, B_OP);
     plink(e, e->n - 1, 1, hit, 0);
 }
@@ -1199,40 +1249,17 @@ static void translate_grouped(Emit *e, const HvMemOp *op, const Group *g, int ro
     if (role == 1 && op->rn == 31 && e->stack && !(e->flags & HV_BLOCK_EL1)) {
         /* HV_STACK: the page the stack was last in, no TLB lookup. Both ends must be in it: there is no slot here to tell the
            page below from this one, as a lookup's does. As a write entry's, which the guest may read through too. */
-        int64_t len = g->hi - g->lo;
-        int at = 6;
         if (g->lo) put_add_imm(e, 6, 31, g->lo);
-        else at = 31;
-        put(e, LDR_X(7, 28, HV_CPU_STACK_PAGE));
-        put(e, LDR_X(15, 28, HV_CPU_STACK_ADDEND));
-        put(e, at == 31 ? 0xcb206000u | 7 << 16 | 31 << 5 | 7 : SUB_X(7, 6, 7));               /* x7 = the offset in the page */
-        put(e, at == 31 ? 0x8b206000u | 15 << 16 | 31 << 5 | 15 : ADD_LSL(15, 6, 15, 0));
-        put_add_imm(e, 6, 7, len - 1);
-        put(e, 0xaa000000u | 7 << 16 | 6 << 5 | 6);                                            /* orr x6, x6, x7 */
-        put(e, UBFM_X(6, 6, HV_TLB_PAGE_BITS, 63));
-        uint32_t to_miss = e->n;
-        put(e, CBNZ_X(6));
+        else put(e, ADD_SP_TO(6));
+        uint32_t to_miss = put_site_check(e, HV_CPU_STACK_PAGE, 6, g->hi - g->lo, 7, 15);
+        put(e, ADD_LSL(15, 6, 15, 0));
         put(e, STR_X(15, 28, held));
-        /* A miss fills it for the next time and does these accesses one by one. An entry that is not valid, or another page's,
-           is no harm: it will not match. */
+        /* A miss fills it for the next time and does these accesses one by one. */
         int p0 = e->in_cold;
         if (!p0) cold_on(e);
         link_here(e, to_miss, p0);
-        if (g->lo) put_add_imm(e, 6, 31, g->lo);
-        else put(e, ADD_SP_TO(6));
         uint32_t tlb = put_tlb_slot(e, 7, 6, 0, 1);
-        put(e, LDR_X(6, 7, tlb));
-        put(e, LDR_X(15, 7, tlb + 8));
-        put(e, STR_X(15, 28, HV_CPU_STACK_ADDEND));
-        put_add_imm(e, 15, 6, HV_TLB_ADJ);
-        put(e, STR_X(15, 28, HV_CPU_STACK_PAGE));
-        put(e, 0xd5033bbf);                                                                    /* dmb ish: see hv_stack_drop */
-        put(e, LDR_X(15, 7, tlb));
-        put(e, 0xca000000u | 15 << 16 | 6 << 5 | 6);                                           /* eor x6, x6, x15 */
-        uint32_t to_same = e->n;
-        put(e, 0xb4000000u | 6);                                                               /* cbz x6 */
-        put(e, STR_X(15, 28, HV_CPU_STACK_PAGE));                                              /* dropped meanwhile: x15 is HV_TLB_INVALID */
-        patch_branch(&e->w[to_same], (int64_t)e->n - to_same);
+        put_stack_fill(e, HV_CPU_STACK_PAGE, 6, 7, 15, tlb);
         put(e, B_OP);
         put_ool(e, (Ool){.kind = OOL_COPY, .pc = e->cur_i});
         if (!p0) cold_off(e);
@@ -1371,6 +1398,13 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         } else {
             ch = op.rn;
         }
+        if (kstack_here(e, &op)) {
+            uint32_t to_miss = put_site_check(e, HV_CPU_KSTACK + (uint32_t)sizeof(HvSite) * (uint32_t)(g_el - 1), ch, len, T, U), hit = e->n;
+            cold_on(e);
+            link_here(e, to_miss, 0);
+            put_kstack_miss(e, g_el, ch, len, grp->store, T, U, hit, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
+            cold_off(e);
+        } else {
         uint32_t gtlb = put_tlb_slot(e, T, ch, g_el, grp->store);
         put(e, LDR_X(U, T, gtlb));
         put(e, SUB_X(U, ch, U));
@@ -1379,6 +1413,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, CBNZ_X(U));
         put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
         put(e, LDR_X(U, T, gtlb + 8));
+        }
         put(e, STR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
         put(e, ADD_LSL(A, ch, U, 0)); /* host address of base + lo */
     } else if (role == 2) {
@@ -1436,7 +1471,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                (op.mode == HV_ADDR_REG || e->sites > 1) && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST;
     uint32_t site_miss = 0, site_hit = 0, site_no = 0;
     if (site && !(site_no = site_new(e, op.store ? 1 : 0))) site = 0;
-    if (site) {
+    int ks = !role && kstack_here(e, &op); /* never both: sites are for EL0 */
+    if (ks) site_no = HV_CPU_KSTACK + (uint32_t)sizeof(HvSite) * (uint32_t)(el_idx - 1);
+    if (site || ks) {
         site_miss = put_site_check(e, site_no, addr, op.bytes, T, U);
         site_hit = e->n;
     } else if (!role) {
@@ -1580,7 +1617,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     }
     unspill(e, s, 3);
     if (slow != ~0u) e->ool[slow].join = e->n;
-    if (site) {
+    if (site || ks) {
         uint32_t after = e->n;
         cold_on(e);
         link_here(e, site_miss, 0);
@@ -1588,7 +1625,11 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         int copy = e->region && !e->nogroup && e->cl_end[e->cur_i];
         if (copy && need_spill(s, 3, none)) e->overflow = 1;
         uint32_t k = e->nool;
-        put_site_miss(e, site_no, addr, op.bytes, op.store, T, U, site_hit, copy ? (Ool){.kind = OOL_COPY, .pc = e->cur_i} :
+        int refill = op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST; /* those change their base: to the helper, as in line */
+        if (ks) put_kstack_miss(e, el_idx, addr, op.bytes, op.store, T, U, site_hit, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
+                                .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
+                                .rflags = refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0});
+        else put_site_miss(e, site_no, addr, op.bytes, op.store, T, U, site_hit, copy ? (Ool){.kind = OOL_COPY, .pc = e->cur_i} :
                                    (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}, .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U,
                                          .bytes = (uint8_t)op.bytes, .rflags = 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (op.bytes - 1) << 3});
         if (!copy) { /* a refilled miss, and the helper once it has done the access, come back through here */

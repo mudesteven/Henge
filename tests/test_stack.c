@@ -94,7 +94,7 @@ static void one_cpu(void) {
             hv_tlb_flush(cpu);
             for (int i = 0; i < 4; i++) cpu->x[i] = ++n;
             for (int i = 0; i < 2; i++) check(go(0, sp) == 0x15, what); /* the second with the page kept */
-            check(cpu->stack_page == sp && word(1, 0) == n - 3 && cpu->x[4] == n - 3 && cpu->x[5] == n, "the stack's page is kept");
+            check(cpu->stack_page == sp >> 14 && word(1, 0) == n - 3 && cpu->x[4] == n - 3 && cpu->x[5] == n, "the stack's page is kept");
             uint64_t was = n;
             if (k == 8) { /* the other address space has its own tables from the root on */
                 uint64_t *t = (uint64_t *)pt;
@@ -148,7 +148,7 @@ static void one_cpu(void) {
         atomic_store(pte(2), desc(1, AP_RW));
         hv_tlb_flush(cpu);
         go(0, sp), go(0, sp);
-        check(cpu->stack_page == sp, "the page to become code is kept");
+        check(cpu->stack_page == sp >> 14, "the page to become code is kept");
         HvRam *r = NULL;
         for (int i = 0; i < m.nram; i++) if (m.ram[i].pa == RAM) r = &m.ram[i];
         if (k) hv_tlb_protect_code(cpu, ram + PAGE);
@@ -163,7 +163,7 @@ static void one_cpu(void) {
     memset(ram + PAGE - 16, 0x55, 16); /* what is below it in memory */
     for (int i = 0; i < 3; i++) {
         go(0, sp + 64); /* the first after a flush only fills the TLB */
-        check(go(0, sp + 64) == 0x15 && cpu->stack_page == sp, "the upper page is kept");
+        check(go(0, sp + 64) == 0x15 && cpu->stack_page == sp >> 14, "the upper page is kept");
         check(go(32, sp) == 0x15 && cpu->x[4] == below && cpu->x[5] == (below >> 32 | above << 32), "accesses below the kept page and across its start");
     }
     hv_machine_free(&m);

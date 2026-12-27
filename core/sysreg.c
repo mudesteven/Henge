@@ -342,7 +342,7 @@ int hv_sysreg_msr(HvCpu *cpu, uint32_t insn, uint64_t pc) {
 }
 
 /* One TLBI, applied to one CPU's TLB and indirect-branch cache. */
-void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt) {
+static void tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt) {
     uint64_t pc = cpu->pc;
     __atomic_thread_fence(__ATOMIC_SEQ_CST); /* as in hv_tlb_flush */
     /* VAE1, VAAE1, VALE1, VAALE1 (and their IS/OS forms) name one page:
@@ -439,6 +439,21 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         }
         hv_tlb_flush_all(cpu);
     }
+}
+
+/* After a TLBI on this CPU, its own or one posted to it, and before anyone is told that it is done. It may be of a page whose
+   entry a third CPU has taken out of this TLB for a TLBI of its own, without having asked for the sites yet
+   (hv_tlbi_drop_remote_va, then HV_REQ_SITES): then there was no entry left to say that a site has the page. drops_open goes up
+   before an entry goes, and comes down only after that CPU has waited for the sites to be dropped. So, looked at after the
+   entry was (the fence), it is up, or the sites are gone already. */
+void hv_sites_settle(HvCpu *cpu) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (cpu->pc_state && __atomic_load_n(&cpu->pc_state->drops_open, __ATOMIC_SEQ_CST)) hv_site_drop(cpu);
+}
+
+void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt) {
+    tlbi_apply(cpu, op1, crn, crm, op2, xt);
+    hv_sites_settle(cpu); /* whichever way that returned */
 }
 
 /* Translations are never out of date: CPU writes to code pages and device DMA drop them as

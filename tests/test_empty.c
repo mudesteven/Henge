@@ -172,7 +172,7 @@ int main(void) {
     /* And the instructions themselves: a fault for the guest. */
     uint32_t *code = (uint32_t *)mem;
     static const int64_t at[] = {-4096, -4080, -64, -16, -15, -8, -1, 0, 1, 7, 8, 15, 16, 128, 4096, 0x3f00, 0x3f60, 0x3f70, 0x3f78, 0x3f7f, 0x3f80, 16368, 16383, 16384, 16399, 16414};
-    static const uint64_t bases[] = {HV_TLB_INVALID, HV_TLB_INVALID2};
+    static const uint64_t bases[] = {HV_TLB_INVALID, HV_TLB_INVALID2, HV_TLB_INVALID << HV_TLB_PAGE_BITS /* the page with that number, if its top bits are lost (HvSite) */};
     for (int knobs = 0; knobs < 2; knobs++) {
         hv_knob[HV_K_GROUPS] = hv_knob[HV_K_RECHECK] = knobs;
         for (int i = 0; i < (int)(sizeof insns / sizeof insns[0]); i++) {
@@ -181,7 +181,7 @@ int main(void) {
             for (int k = 0; k < 4; k++) code[k] = insns[i].w[k] ? insns[i].w[k] : 0xd503201fu;
             code[4] = 0xd61f0280u; /* br x20 */
             for (int way = 0; way < 5; way++) /* EL0; EL0 with a page to read only in the slot; EL1; with PAN; with the MMU off */
-                for (int b = 0; b < 2; b++)
+                for (int b = 0; b < 3; b++)
                     for (int k = 0; k < (int)(sizeof at / sizeof at[0]); k++) {
                         uint64_t va = bases[b] + (uint64_t)at[k], vec = CODE + PG + (way < 2 ? 0x400 : 0x200);
                         volatile int sig = sigsetjmp(crashed, 1);
@@ -211,7 +211,7 @@ int main(void) {
     }
     /* Running code there. */
     for (int el = 0; el < 2; el++)
-        for (int b = 0; b < 2; b++)
+        for (int b = 0; b < 3; b++)
             for (uint64_t off = 0; off < 2 * PG; off += PG / 4) {
                 setup(el, 0, 1);
                 m.stop_pc = STOP, m.stop_pc2 = CODE + PG + (el ? 0x200 : 0x400);
