@@ -1802,7 +1802,15 @@ typedef struct {
     case 164: { /* where to write the tile size: {buffer ref, offset} */
         HvObject *o = [self object:U32(0) task:task];
         uint64_t off = U64(4);
-        if (o && o->mapped && off + 4 <= o->length) {
+        if (o) { /* the guest may have moved the buffer: through the old mapping, the 32 x 32 lands in a page that is someone else's by now */
+            uint32_t before = o->generation;
+            refresh_pages(self, task, o);
+            static uint64_t moved;
+            if (o->generation != before) moved++;
+            if (o->generation != before && !(moved & (moved - 1)))
+                fprintf(stderr, "hengevm: pvg-metal: tile size: the buffer had moved, %llu times so far\n", (unsigned long long)moved);
+        }
+        if (o && o->mapped && off <= o->length && o->length - off >= 4) {
             uint16_t dims[2] = {(uint16_t)e.tileWidth, (uint16_t)e.tileHeight};
             memcpy(o->mapped + off, dims, 4);
         }
