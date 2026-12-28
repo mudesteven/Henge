@@ -215,7 +215,11 @@ static int init_rest(HvMachine *m) {
         p->page_next = calloc(1u << HV_UCODE_BITS, sizeof *p->page_next);
         p->cid_epoch = calloc(65536, sizeof *p->cid_epoch);
         p->cid_vmall = calloc(65536, sizeof *p->cid_vmall);
-        if (!p->ijc || !p->ucode || !p->cid_chunks || !p->ucode_host || !p->ucode_next || !p->cid_head || !p->cid_epoch || !p->cid_vmall || !p->page_head || !p->page_next) return -1;
+        p->ucode_offs = calloc(1u << HV_UCODE_BITS, sizeof *p->ucode_offs);
+        p->ucode_adopt = calloc(1u << HV_UCODE_BITS, sizeof *p->ucode_adopt);
+        p->cid_prev = calloc(65536, sizeof *p->cid_prev);
+        p->asid_last = calloc(65536, sizeof *p->asid_last);
+        if (!p->ijc || !p->ucode || !p->cid_chunks || !p->ucode_host || !p->ucode_next || !p->cid_head || !p->cid_epoch || !p->cid_vmall || !p->ucode_offs || !p->ucode_adopt || !p->cid_prev || !p->asid_last || !p->page_head || !p->page_next) return -1;
         for (int k = 0; k < HV_STASHES; k++) {
             p->stash[k].slot = calloc(HV_STASH_CAP, sizeof *p->stash[k].slot);
             p->stash[k].ent = calloc(HV_STASH_CAP, sizeof *p->stash[k].ent);
@@ -524,6 +528,10 @@ void hv_machine_free(HvMachine *m) {
         free(m->percpu[i].page_head);
         free(m->percpu[i].page_next);
         free(m->percpu[i].cid_vmall);
+        free(m->percpu[i].ucode_offs);
+        free(m->percpu[i].ucode_adopt);
+        free(m->percpu[i].cid_prev);
+        free(m->percpu[i].asid_last);
         free(m->percpu[i].cid_epoch);
         free(m->percpu[i].cid_chunks);
         for (int k = 0; k < HV_STASHES; k++) {
@@ -887,6 +895,9 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     p->last_fill[0] = p->last_fill[1] = 0;
     p->ijc_low = 0;
     p->vmall_next = 0;
+    p->adopt_page = 0, p->adopting = 0, p->last_slot[0] = p->last_slot[1] = -1;
+    memset(p->cid_prev, 0, 65536 * sizeof *p->cid_prev);
+    memset(p->asid_last, 0, 65536 * sizeof *p->asid_last);
     memset(p->jc, 0, sizeof p->jc);
     cpu->ijc = (uint64_t)(uintptr_t)p->ijc;
     cpu->lines_ptr = (uint64_t)(uintptr_t)&p->irq_line;

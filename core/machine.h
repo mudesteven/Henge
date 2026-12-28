@@ -99,6 +99,7 @@ typedef struct HvStats {
     /* HV_VMALL_KEEP: local TLBI VMALLE1s that kept the branch caches, their time; processes revalidated at the switch after one,
        dropped at their first switch after one, kept unchecked (HV_VMALL_KEEP=2) */
     uint64_t vmall_kept, vmall_ticks, vmall_reval, vmall_dropped, vmall_unchecked;
+    uint64_t adopt_pages, adopt_tries, adopt_fills; /* HV_VMALL_KEEP=3, 4: pages whose targets of before were filled again, targets tried, filled */
     uint64_t stash_why[4];    /* switches that filled their stash, saved over a kept one, found none kept; user entries saved */
     uint64_t code_protects;   /* pages that became code (every CPU's TLB scanned for writable entries) */
     uint64_t tlb_miss_kind[4]; /* TLB misses: EL0 empty, EL0 other page there, EL1 empty, EL1 other page there */
@@ -230,6 +231,17 @@ typedef struct HvPerCpu {
        walked for (the first switch after the TLBI, vmall_next) or dropped at its next switch, before its targets are used again. */
     uint32_t *cid_vmall, vmall_epoch;
     int vmall_next;
+    /* HV_VMALL_KEEP=3, 4: beside each (id, page) of the set, up to HV_ADOPT_N of the targets cached there (instruction index
+       << 3 | table >> 1, + 1), and the id or kernel generation they were last brought into (ucode_adopt). A process's
+       new id after a reset or a TLBI of everything has the id its ASID had under the same table (cid_prev, by asid_last):
+       the first fill in a page under the new id, or under a new kernel generation, fills those again the ordinary way,
+       through the TLB and the block hash, so a page costs one miss and not one per target (ijc_adopt). */
+    uint16_t (*ucode_offs)[8];
+    uint32_t *ucode_adopt;
+    uint16_t *cid_prev, *asid_last;
+    int32_t last_slot[2];
+    uint64_t adopt_page;         /* the page just entered by a fill, + 1 (+ 2 for the kernel's), to fill again after it */
+    int adopting;
     /* The set's user pages again, by page: chains (slot + 1) of the ids that have targets in it, so that dropping a page for every
        process looks at those and not at every id (HV_PAGE_IDS). Only this CPU follows or changes them. */
     uint32_t *page_head, *page_next;

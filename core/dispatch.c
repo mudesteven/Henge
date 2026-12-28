@@ -1183,6 +1183,9 @@ static void print_stats(HvCpu *cpu, int force) {
         if (s->vmall_kept || s->vmall_dropped || s->vmall_unchecked)
             fprintf(stderr, "  TLBI VMALLE1s that kept the branch caches (HV_VMALL_KEEP): %.0f/s, %.1f us each; processes after one: walked for at the switch %.0f/s, dropped %.0f/s, kept unchecked %.0f/s\n",
                     RATE(vmall_kept), RATE(vmall_kept) > 0 ? RATE(vmall_ticks) / RATE(vmall_kept) / 24 : 0.0, RATE(vmall_reval), RATE(vmall_dropped), RATE(vmall_unchecked));
+        if (s->adopt_pages)
+            fprintf(stderr, "  targets brought back a page at a time (HV_VMALL_KEEP=3, 4): pages %.0f/s, targets tried %.0fK/s, filled %.0fK/s\n",
+                    RATE(adopt_pages), RATE(adopt_tries) / 1e3, RATE(adopt_fills) / 1e3);
         fprintf(stderr, "  switches that filled their stash %.0f/s, saved over a kept one %.0f/s, found none kept %.0f/s; %.0f entries saved each; fresh branch-cache ids: none yet %.0f/s, another table base %.0f/s, no ASID %.0f/s\n",
                 RATE(stash_why[0]), RATE(stash_why[1]), RATE(stash_why[2]), RATE(stash_saves) > 0 ? RATE(stash_why[3]) / RATE(stash_saves) : 0.0, RATE(cid_why[0]), RATE(cid_why[1]), RATE(cid_why[2]));
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",

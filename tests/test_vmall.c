@@ -3,6 +3,9 @@
 // and whatever HV_VMALL_KEEP keeps. Each case caches a target (an indirect call to another page, run until it hits),
 // remaps the page under it, sends the TLBI the way xnu's process switch does or otherwise, and calls it again.
 //
+// HV_VMALL_KEEP=3 and 4 bring a page's targets of before back after its first miss: each must be of the page's mapping
+// and code now, so the same cases run with a second target in the page (case 9), and one whose code changed.
+//
 // With HV_VMALL_KEEP=2 another process's targets stay unchecked (xnu sends a TLBI for a process at its own switch when
 // something of it may be stale), so the cases where a process not running at the TLBI, nor the first one after it, finds
 // its page remapped without a TLBI are left out there; with a TLBI naming it they are not.
@@ -72,6 +75,13 @@ static uint64_t call_to(int kernel, uint64_t to) {
     return cpu.esr_el1 >> 26 == 0x15 ? cpu.x[4] : 0;
 }
 static uint64_t call(int kernel) { return call_to(kernel, (kernel ? KVA : VA) + PAGE); }
+static uint64_t call2(int kernel) { return call_to(kernel, (kernel ? KVA : VA) + PAGE + 0x100); } /* the page's second callee: 16 + its number */
+/* Is to in this CPU's branch cache now, under the salt of the half (flags: the caller's block's)? */
+static int cached(uint64_t to, uint32_t flags) {
+    uint64_t tag = to ^ cpu.ijc_salt[flags & 1];
+    const uint64_t *e = cpu.pc_state->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
+    return e[0] == tag || e[2] == tag;
+}
 /* Called until it is sure to be a cached target. */
 static void warm(int kernel, uint64_t want, const char *what) {
     for (int i = 0; i < 4; i++) check(call(kernel) == want, what);
@@ -226,7 +236,58 @@ static void cases(int mode) {
         check(call(0) == 1, "A, its called page's code changed back");
     }
 
-    /* 8. A user page as it was is still called, through the cache or not. */
+    /* 9. Two targets in the page, of a process that does not run at the TLBI (k & 1: the kernel's, which always runs), the
+       page remapped or unmapped before it without a TLBI of its own: after the TLBI, neither may be of the old page, whichever
+       is called first. The cases HV_VMALL_KEEP=2 is not for are left out there. */
+    for (int k = 0; k < 8; k++) {
+        int kernel = k & 1, gone = k >> 1 & 1, second = k >> 2;
+        if (mode == 2 && !kernel) continue;
+        reset();
+        warm(kernel, kernel ? 5 : 1, "before, the first");
+        for (int i = 0; i < 3; i++) check(call2(kernel) == (kernel ? 21 : 17), "before, the second");
+        if (!kernel) enter(SPACE_B);
+        uint64_t *l = kernel ? leaf(L3_K, KVA + PAGE) : leaf(L3_A, VA + PAGE);
+        *l = gone ? 0 : kernel ? kernel_desc(6) : user_desc(2);
+        vmalle1();
+        if (!kernel) {
+            check(call(0) == 3, "B, after");
+            enter(SPACE_EMPTY), enter(SPACE_B), enter(SPACE_EMPTY), enter(SPACE_A);
+        }
+        uint64_t want = gone ? 0 : kernel ? 6 : 2;
+        for (int i = 0; i < 2; i++) {
+            if ((i == 0) == !second) check(call(kernel) == want, WHAT("%s page %s before a VMALLE1%s, its first target", kernel ? "kernel" : "A's", gone ? "unmapped" : "remapped", kernel ? "" : " while it did not run"));
+            else check(call2(kernel) == (gone ? 0 : want + 16), WHAT("%s page %s before a VMALLE1%s, its second target", kernel ? "kernel" : "A's", gone ? "unmapped" : "remapped", kernel ? "" : " while it did not run"));
+        }
+    }
+
+    /* 10. With HV_VMALL_KEEP=3 and 4 the second target is back after the first one's miss; one whose code changed meanwhile is
+       its new code. */
+    for (int kernel = 0; kernel < 2; kernel++) {
+        uint32_t flags = kernel ? HV_BLOCK_EL1 | HV_BLOCK_SPX : 0;
+        uint64_t at2 = (kernel ? KVA : VA) + PAGE + 0x100;
+        reset();
+        warm(kernel, kernel ? 5 : 1, "before, the first");
+        for (int i = 0; i < 3; i++) check(call2(kernel) == (kernel ? 21 : 17), "before, the second");
+        if (!kernel) enter(SPACE_B);
+        hv_tlb_flush(&cpu), hv_ijc_switch(&cpu); /* the TLBI of everything as it was (HV_VMALL_KEEP=0) */
+        if (!kernel) enter(SPACE_A);
+        check(!cached(at2, flags), "the second target, gone with the reset");
+        check(call(kernel) == (kernel ? 5 : 1), "the first target, after the reset");
+        if (mode >= 3) check(cached(at2, flags), WHAT("%s: the second target, back after the first one's miss", kernel ? "kernel" : "user"));
+        check(call2(kernel) == (kernel ? 21 : 17), "the second target, after the reset");
+        uint32_t *w = (uint32_t *)(void *)(ram + (kernel ? 5 : 1) * PAGE + 0x100);
+        uint32_t was = w[0];
+        w[0] = 0xd2800004 | 99u << 5; /* mov x4, #99 */
+        hv_invalidate_code(&m, RAM + (kernel ? 5 : 1) * PAGE + 0x100);
+        vmalle1();
+        check(call(kernel) == (kernel ? 5 : 1), "the first target, after a code change and a VMALLE1");
+        check(call2(kernel) == 99, "the second target, its code changed before a VMALLE1");
+        w[0] = was;
+        hv_invalidate_code(&m, RAM + (kernel ? 5 : 1) * PAGE + 0x100);
+        check(call2(kernel) == (kernel ? 21 : 17), "the second target, its code changed back");
+    }
+
+    /* 11. A user page as it was is still called, through the cache or not. */
     reset();
     warm(0, 1, "A, before");
     vmalle1();
@@ -248,6 +309,8 @@ int main(void) {
         uint32_t *w = (uint32_t *)(void *)(ram + p * PAGE);
         w[0] = 0xd2800004 | p << 5; /* mov x4, #p */
         w[1] = 0xd65f03c0;          /* ret */
+        w[64] = 0xd2800004 | (p + 16) << 5; /* at 0x100: mov x4, #16 + p */
+        w[65] = 0xd65f03c0;
     }
     map_tables(ROOT_A, L1_A, L2_A, L3_A, VA);
     map_tables(ROOT_B, L1_B, L2_B, L3_B, VA);
@@ -262,7 +325,7 @@ int main(void) {
     cpu.sctlr_el1 |= 1 | 1u << 2 | 1u << 12;
     m.stop_pc = VEC + 0x400, m.stop_pc2 = VEC + 0x200; /* an SVC or abort from EL0; from EL1 */
     int start = hv_knob[HV_K_VMALLKEEP];
-    for (int mode = 0; mode < 3; mode++) cases(mode);
+    for (int mode = 0; mode < 5; mode++) cases(mode);
     hv_knob[HV_K_VMALLKEEP] = start;
     printf("VMALLE1 and cached branch targets: %d checks, %d failures\n", checks, failures);
     return failures != 0;
