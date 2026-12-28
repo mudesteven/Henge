@@ -112,6 +112,9 @@ typedef struct {
     Ool ool[MAX_OOL];
     uint32_t nool;
     struct { uint32_t slot, at, flags, stub, cond_at; uint64_t target; uint8_t cold, stub_cold, has_cond; } site[MAX_OOL]; /* chainable exits: their slot, the B chaining patches, its stub, where to; the hot part's conditional branch to it if chaining may patch that too */
+    struct { uint32_t at, to; } shared[2 * MAX_OOL]; /* HV_SHORT_EXITS: branches in the cold part to the chunk's HV_EXITS_* */
+    uint32_t nshared;
+    int short_exits;
     int nocopy;         /* HV_NO_COPIES: groups have no plain copy; the exit a failed check leaves by goes to a HV_BLOCK_PLAIN block */
     int to_plain;       /* writing that exit */
     int site_direct;    /* the exit just written needs nothing done before its B: no check, no restores */
@@ -487,6 +490,12 @@ static int far_stub(void) {
     return v;
 }
 
+/* A B in the cold part to a shared way out of the chunk the block will be in (hv_translate_place). */
+static void put_shared(Emit *e, uint32_t to) {
+    e->shared[e->nshared].at = e->n, e->shared[e->nshared++].to = to; /* two an exit with a site at most */
+    put(e, B_OP);
+}
+
 static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     int check = !(plain && ((int64_t)target > (int64_t)e->cur_pc || plain == 2) && !check_exits_always());
     int p0 = e->in_cold;
@@ -585,6 +594,29 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         e->site[e->nsite].has_cond = 0;
         e->site[e->nsite++].stub_cold = (uint8_t)(e->in_cold && !e->flat);
         e->site_direct = !check && !xa;
+    }
+    if (e->short_exits) { /* see HV_EXITS_CHAIN: exit_req, the slot and leaving are all in hv_short_chain */
+        if (check) link_here(e, to_exit, p0);
+        uint64_t to = moves ? target & HV_PAGE_OFF : target;
+        put(e, 0x10000007u | 2u << 5);                               /* adr x7, data */
+        put_shared(e, HV_EXITS_CHAIN);
+        put(e, slot_index | (e->flags & 15u) << HV_SHORT_TABLE | (e->flags & HV_BLOCK_ANYVA ? HV_SHORT_ANYVA : 0));
+        put(e, (uint32_t)to);
+        put(e, (uint32_t)(to >> 32));
+        if (xa && (moves || !use_xjump() || e->no_ijc)) {
+            link_here(e, to_miss, p0);
+            if (use_xjump()) put_xjump(e, target, moves && check);
+            else {
+                put_pc(e, 15, target, 6);
+                put_ijc_jump(e, moves && check);
+            }
+        } else if (xa) {
+            link_here(e, to_miss, p0);
+            put(e, 0x10000007u | (0x7ffffu & -3u) << 5);             /* adr x7, the same data */
+            put_shared(e, HV_EXITS_LOOKUP);
+        }
+        if (!p0) cold_off(e);
+        return;
     }
     /* Chained beyond the B's reach (128 MB; the code cache may be 1 GB), the B stays on the stub, and the stub
        follows the slot itself: a BR of its own, which the CPU predicts, where hv_chain_thunk's RET went somewhere
@@ -2746,6 +2778,8 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->copying = e->h_live = e->h_prev = 0;
     e->nocopy = hv_knob[HV_K_NOCOPIES] && m->chain && !e->region && !nogroup;
     e->to_plain = 0;
+    e->short_exits = m->short_exits && !e->flat && !e->again; /* a second translation (HV_HOT) is in no chunk */
+    e->nshared = 0;
     e->nalias = 0;
     memset(e->exit_ool, 0xff, sizeof e->exit_ool);
 
@@ -2849,6 +2883,7 @@ static __thread struct {
     HvMachine *m;
     uint64_t gen;
     uint32_t *hot, *cold;
+    uint32_t *exits;      /* HV_SHORT_EXITS: hv_exits_make; at its end */
     uint32_t seg, epoch;  /* the ring segment it is in, and that segment's epoch then (taken back since: gone) */
 } chunk;
 
@@ -2859,13 +2894,16 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
         size_t want = JIT_CHUNK_WORDS;
         if (want > m->jit.capacity) want = m->jit.capacity;
         if (m->jit.seg_words && want > m->jit.seg_words - m->jit.arena) want = m->jit.seg_words - m->jit.arena;
-        if (want < (size_t)hot + cold) want = (size_t)hot + cold;
+        uint32_t exits = m->short_exits ? hv_exits_words(want) : 0;
+        if (want < (size_t)hot + cold + exits) want = (size_t)hot + cold + exits;
         uint32_t *p = hv_jit_reserve(&m->jit, want);
         if (!p) {
             chunk.hot = NULL;
             return -1;
         }
-        chunk.m = m, chunk.gen = gen, chunk.hot = p, chunk.cold = p + ((want + 1) & ~(size_t)1);
+        chunk.m = m, chunk.gen = gen, chunk.hot = p, chunk.cold = p + ((want + 1) & ~(size_t)1) - exits;
+        chunk.exits = exits ? chunk.cold : NULL;
+        if (exits) hv_exits_make(m, chunk.exits, exits);
         if (m->jit.seg_words) {
             chunk.seg = (uint32_t)((size_t)(p - m->jit.base) / m->jit.seg_words);
             chunk.epoch = m->jit.seg_epoch[chunk.seg];
@@ -2890,6 +2928,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
         else patch_branch(&e->hot[at], (cold + target) - (dst + at));
     }
+    for (uint32_t k = 0; k < e->nshared; k++) patch_branch(&e->cold[e->shared[k].at], (chunk.exits + e->shared[k].to) - (cold + e->shared[k].at));
     /* Exits in the page to blocks that exist already (or back to this one's
        start) are chained now, in the copy about to be written: no trip through
        the dispatcher to do it. As chain() does for the rest. */
@@ -2910,7 +2949,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         if (!code) continue;
         m->slots[slot] = (uint64_t)(uintptr_t)code;
         uint32_t at = e->site[k].at;
-        int64_t off = code - ((e->site[k].cold ? cold : dst) + at);
+        int64_t off = code - ((e->site[k].cold ? cold : dst) + at); /* out of reach: hv_translate_commit_slots */
         if (off >= -(1 << 25) && off < (1 << 25)) (e->site[k].cold ? e->cold : e->hot)[at] = B_OP | (uint32_t)(off & 0x3ffffff); /* never the next word: nothing is placed after this block yet */
         if (e->site[k].has_cond) hv_branch_retarget(&e->hot[e->site[k].cond_at], code - (dst + e->site[k].cond_at));
         if (m->stats_interval) m->stats.chained_early++;
@@ -2976,6 +3015,15 @@ int hv_translate_commit_slots(HvMachine *m) {
         if (m->slots[idx]) {
             uint32_t tseg = hv_jit_seg_of(m, (const uint32_t *)(uintptr_t)m->slots[idx]);
             hv_slot_tlist_insert(m, tseg, idx);
+            /* Linked by hv_translate_place, which has no lock, to code out of reach: a jump of its own (chain()). Nothing leads here yet. */
+            const uint32_t *code = (const uint32_t *)(uintptr_t)m->slots[idx];
+            uint32_t *site = hv_slot_dec(m, m->slot_site[idx]), *cond = hv_slot_dec(m, m->slot_cond[idx]), *jump;
+            if (e->short_exits && (code - site < -(1 << 25) || code - site >= 1 << 25) && (jump = hv_far_jump(m, hv_exits_of(hv_slot_dec(m, m->slot_stub[idx])), code))) {
+                uint32_t insn = B_OP | (uint32_t)((jump - site) & 0x3ffffff);
+                hv_jit_write(&m->jit, site, &insn, 4);
+                hv_jit_finish(&m->jit, site, 1);
+                if (cond && (insn = *cond, hv_branch_retarget(&insn, jump - cond))) hv_jit_write(&m->jit, cond, &insn, 4), hv_jit_finish(&m->jit, cond, 1);
+            }
         }
     }
     e->nsite = 0;

@@ -19,12 +19,13 @@ extern void hv_chain_thunk(void);
 extern void hv_ijc_thunk(void);
 extern void hv_xjump_thunk(void);
 extern void hv_group_thunk(void);
+extern void hv_short_chain(void), hv_short_xjump(void);
 
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT], hv_no_fast_resume;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC", "HV_REGIONS", "HV_STACK", "HV_SITES",
-    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES"};
+    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES", "HV_SHORT_EXITS"};
 
 /* Waiting and waking (dispatch.c, wait_for_interrupt): what the environment does not set. */
 static void wait_knobs_init(void) {
@@ -139,6 +140,9 @@ static int init_rest(HvMachine *m) {
     /* HV_NO_COPIES=1: a block has no plain copies of its groups (HV_GROUPS), a fifth to a quarter of all code: a group whose
        check fails refills the TLB and tries once more, or goes to a block without groups, made when first needed. */
     if (getenv("HV_NO_COPIES")) hv_knob[HV_K_NOCOPIES] = atoi(getenv("HV_NO_COPIES"));
+    /* HV_SHORT_EXITS=1: the way out of a block that is not chained, or chained out of a B's reach, is mostly shared code
+       (machine.h): a tenth of all code less, a sixth with HV_NO_COPIES. */
+    if (getenv("HV_SHORT_EXITS")) hv_knob[HV_K_SHORTEXITS] = atoi(getenv("HV_SHORT_EXITS"));
     if (getenv("HV_KSTACK")) hv_knob[HV_K_KSTACK] = atoi(getenv("HV_KSTACK"));
     if (getenv("HV_STACK")) hv_knob[HV_K_STACK] = atoi(getenv("HV_STACK"));
     if (getenv("HV_REGIONS")) hv_knob[HV_K_REGIONS] = atoi(getenv("HV_REGIONS"));
@@ -165,6 +169,10 @@ static int init_rest(HvMachine *m) {
     m->hash_seen = calloc(HV_BLOCK_HASH / 32, sizeof *m->hash_seen);
     if (!m->chunk_len || !m->chunk_seg || !m->chunk_next || !m->hash_seen) return -1;
     hv_reset_block_chunks(m);
+    /* Not the same as another machine's before it, at this address: a thread knows by it whether its chunk of code is still its
+       own (chunk_take). */
+    static uint32_t machines;
+    m->jit_gen = __atomic_add_fetch(&machines, 1, __ATOMIC_RELAXED) << 20;
     m->stop_pc = ~0ull;
     m->stop_pc2 = ~0ull;
     m->chain = 1;
@@ -172,6 +180,7 @@ static int init_rest(HvMachine *m) {
     m->regions = hv_knob[HV_K_REGIONS];
     m->stack = hv_knob[HV_K_STACK];
     m->kstack = hv_knob[HV_K_KSTACK];
+    m->short_exits = hv_knob[HV_K_SHORTEXITS] && m->max_slots <= HV_SHORT_SLOT;
     m->sites = hv_knob[HV_K_SITES];
     m->gsites = hv_knob[HV_K_GSITES];
     hv_memstat_setup(m);
@@ -626,6 +635,114 @@ HvBlock *hv_block_at(HvMachine *m, const uint32_t *pc) {
     return best;
 }
 
+/* The far jumps (HV_SHORT_EXITS): see hv_exits_make in machine.h. */
+#define FAR_LDR 0x5800004fu /* ldr x15, .+8 */
+#define FAR_BR 0xd61f01e0u  /* br x15 */
+#define SHORT_ADR 0x10000047u /* adr x7, .+8 */
+static uint32_t far_maps(uint32_t n) { return (n + 31) / 32; }
+static uint32_t far_first(uint32_t n) { return HV_EXITS_MAPS + ((2 * far_maps(n) + 3) & ~3u); }
+static uint32_t far_count(size_t chunk) { return chunk / 128 < 8 ? 8 : chunk / 128 > 2048 ? 2048 : (uint32_t)(chunk / 128); }
+uint32_t hv_exits_words(size_t chunk) { return far_first(far_count(chunk)) + 4 * far_count(chunk); }
+
+static void far_set(HvMachine *m, uint32_t *jump, const uint32_t *to) {
+    uint64_t v = (uint64_t)(uintptr_t)to;
+    hv_jit_write(&m->jit, jump + 2, &v, 8);
+}
+static void word_set(HvMachine *m, uint32_t *at, uint32_t v) { hv_jit_write(&m->jit, at, &v, 4); }
+
+/* No lock (hv_translate_place): the chunk is this thread's, and nothing leads there. at is even. */
+void hv_exits_make(HvMachine *m, uint32_t *at, uint32_t words) {
+    static __thread uint32_t w[HV_EXITS_MAPS + 2 * 64 + 4 * 2048];
+    uint32_t n = 0;
+    while (far_first(n + 1) + 4 * (n + 1) <= words && n < 2048) n++;
+    uint32_t first = far_first(n);
+    memset(w, 0, words * 4);
+    w[HV_EXITS_CHAIN] = 0xf9400000u | (HV_CPU_SHORT_CHAIN / 8) << 10 | 28 << 5 | 15, w[HV_EXITS_CHAIN + 1] = FAR_BR;
+    w[HV_EXITS_LOOKUP] = 0xf9400000u | (HV_CPU_SHORT_XJUMP / 8) << 10 | 28 << 5 | 15, w[HV_EXITS_LOOKUP + 1] = FAR_BR;
+    w[HV_EXITS_N] = n;
+    if (n & 31) w[HV_EXITS_MAPS + n / 32] = ~0u << (n & 31); /* there are none of these */
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t *j = &w[first + 4 * i];
+        uint64_t self = (uint64_t)(uintptr_t)(at + first + 4 * i);
+        j[0] = FAR_LDR, j[1] = FAR_BR;
+        memcpy(j + 2, &self, 8);
+    }
+    hv_jit_write(&m->jit, at, w, words * 4);
+    hv_jit_finish(&m->jit, at, words);
+}
+
+uint32_t *hv_exits_of(const uint32_t *stub) {
+    if (!stub || stub[0] != SHORT_ADR) return NULL;
+    return (uint32_t *)(uintptr_t)(stub + 1) + ((int32_t)(stub[1] << 6) >> 6) - HV_EXITS_CHAIN;
+}
+
+uint32_t *hv_far_jump(HvMachine *m, uint32_t *x, const uint32_t *code) {
+    if (!x) return NULL;
+    uint32_t n = x[HV_EXITS_N], maps = far_maps(n), *taken = x + HV_EXITS_MAPS, *dead = taken + maps, first = far_first(n);
+    uint64_t now = m->stats.evictions, stamp;
+    for (int again = 0; again < 2; again++) {
+        for (uint32_t k = 0; k < maps; k++) {
+            uint32_t w = (x[HV_EXITS_HAND] + k) % maps;
+            if (taken[w] == ~0u) continue;
+            uint32_t bit = (uint32_t)__builtin_ctz(~taken[w]);
+            uint32_t *jump = x + first + 4 * (32 * w + bit);
+            word_set(m, &taken[w], taken[w] | 1u << bit);
+            if (w != x[HV_EXITS_HAND]) word_set(m, &x[HV_EXITS_HAND], w);
+            far_set(m, jump, code); /* before the B, which the caller writes (hv_jit_write: a release) */
+            m->stats.far_own++;
+            return jump;
+        }
+        /* Once every CPU has been out of translated code since the last of the dead ones died (an eviction), nothing is on its way
+           through them, and they are made to go to themselves. They are free at the next eviction: until a CPU has been out
+           again, nothing orders its fetch of a new B before its load of a target older than that. */
+        memcpy(&stamp, &x[HV_EXITS_STAMP], 8); /* evictions then * 2, | 1: they go to themselves */
+        if (stamp >> 1 >= now) break;
+        uint32_t any = 0, ready = stamp & 1;
+        for (uint32_t w = 0; w < maps; w++) {
+            any |= dead[w];
+            if (ready) {
+                if (dead[w]) word_set(m, &taken[w], taken[w] & ~dead[w]), word_set(m, &dead[w], 0);
+                continue;
+            }
+            for (uint32_t d = dead[w]; d; d &= d - 1) {
+                uint32_t *jump = x + first + 4 * (32 * w + (uint32_t)__builtin_ctz(d));
+                far_set(m, jump, jump);
+            }
+        }
+        if (!any) break;
+        if (!ready) {
+            stamp = now << 1 | 1;
+            hv_jit_write(&m->jit, &x[HV_EXITS_STAMP], &stamp, 8);
+            hv_jit_finish(&m->jit, &x[HV_EXITS_STAMP], 2);
+            break;
+        }
+    }
+    m->stats.far_shared++;
+    return NULL;
+}
+
+void hv_far_free(HvMachine *m, const uint32_t *site, const uint32_t *stub, int stopped) {
+    uint32_t insn = *site;
+    if ((insn & 0xfc000000u) != 0x14000000u) return;
+    const uint32_t *to = site + ((int32_t)(insn << 6) >> 6);
+    if (to - site >= 1 << 18 || site - to >= 1 << 18) return; /* no far jump: those are in the exit's own chunk */
+    uint32_t *x = hv_exits_of(stub);
+    if (!x) return;
+    uint32_t n = x[HV_EXITS_N], *taken = x + HV_EXITS_MAPS, *dead = taken + far_maps(n);
+    uint32_t *jumps = x + far_first(n);
+    if (to < jumps || to >= jumps + 4 * n) return;
+    uint32_t i = (uint32_t)(to - jumps) / 4;
+    if (stopped) {
+        far_set(m, jumps + 4 * i, jumps + 4 * i);
+        word_set(m, &taken[i / 32], taken[i / 32] & ~(1u << i % 32));
+    } else { /* a CPU may be on its way through it, and go where it went, as one does that passed the B before */
+        uint64_t now = m->stats.evictions << 1;
+        word_set(m, &dead[i / 32], dead[i / 32] | 1u << i % 32);
+        hv_jit_write(&m->jit, &x[HV_EXITS_STAMP], &now, 8);
+        m->stats.far_dead++;
+    }
+}
+
 uint32_t *hv_smc_counts;
 uint64_t *hv_smc_last;
 uint64_t hv_smc_pages, hv_smc_cpu, hv_smc_dma;
@@ -663,7 +780,9 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
         uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
         if (site) {
-            uint32_t insn = 0x14000000u | (uint32_t)((hv_slot_dec(m, m->slot_stub[idx]) - site) & 0x3ffffff); /* back to its stub */
+            const uint32_t *stub = hv_slot_dec(m, m->slot_stub[idx]);
+            hv_far_free(m, site, stub, 0);
+            uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff); /* back to its stub */
             hv_jit_write(&m->jit, site, &insn, 4);
             hv_jit_finish(&m->jit, site, 1);
         }
@@ -897,6 +1016,9 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
     cpu->group_thunk = (uint64_t)hv_group_thunk;
+    cpu->short_chain = (uint64_t)hv_short_chain;
+    cpu->short_xjump = (uint64_t)hv_short_xjump;
+    cpu->slots = (uint64_t)(uintptr_t)m->slots;
     cpu->plain_pc = ~0ull;
     cpu->el = 1;
     cpu->spsel = 1;

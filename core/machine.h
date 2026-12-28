@@ -91,6 +91,7 @@ typedef struct HvStats {
     uint64_t tr_waits, tr_wait_ticks;   /* translation lock likewise */
     uint64_t words_inline, words_ool, words_pool; /* translated code size by part */
     uint64_t refills;
+    uint64_t far_own, far_shared, far_dead; /* HV_SHORT_EXITS: far exits chained through a jump of their own; with none left, by the shared way; jumps given back while CPUs ran */
     uint64_t plain_blocks;    /* HV_NO_COPIES: blocks without groups translated */
     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
     uint64_t stash_saves, stash_hits, stash_entries; /* user TLB entries kept across process switches */
@@ -366,6 +367,7 @@ typedef struct HvMachine {
     int regions;             /* HV_REGIONS, likewise */
     int stack;               /* HV_STACK, likewise */
     int kstack;              /* HV_KSTACK, likewise */
+    int short_exits;         /* HV_SHORT_EXITS, likewise */
     int sites;               /* HV_SITES, likewise */
     int gsites;              /* HV_GSITES, likewise; only with sites */
     int memstat;             /* HV_MEMSTAT, likewise (memstat.h): then the three above and regions are 0 */
@@ -501,6 +503,24 @@ static inline uint32_t *hv_slot_dec(const HvMachine *m, uint32_t enc) {
     return enc ? m->jit.base + (enc - 1u) : NULL;
 }
 
+/* HV_SHORT_EXITS. An exit's stub is then `adr x7, data; b shared; data: slot | HV_SHORT_* flags, the target's VA (two words)`,
+   and after it, for one to another page, `adr x7, data; b lookup`: where to when the page is not mapped as it was. The two
+   shared ways (HV_EXITS_CHAIN, HV_EXITS_LOOKUP, a load and a BR each) are in every chunk of code, before a number of far
+   jumps, `ldr x15, to; br x15; to`: a chained exit whose target is out of a B's reach gets one, so that the CPU can tell them
+   apart. All are written with the chunk, before anything leads there: chaining changes `to`, which is data, and then the
+   exit's B. One no exit has goes to itself, so a CPU that sees the new B but not yet the new `to` looks again. */
+#define HV_SHORT_SLOT 0xffffffu
+#define HV_SHORT_TABLE 24          /* bits 27..24: the block's flags, for the lookup */
+#define HV_SHORT_ANYVA (1u << 31)  /* the target is relative to cpu->page_va */
+enum { HV_EXITS_CHAIN = 0, HV_EXITS_LOOKUP = 2, HV_EXITS_N = 4 /* far jumps here */, HV_EXITS_HAND, HV_EXITS_STAMP, HV_EXITS_STAMP2, HV_EXITS_MAPS /* two bitmaps: taken, dead */ };
+uint32_t hv_exits_words(size_t chunk);                                /* room for them in a chunk of so many words */
+void hv_exits_make(HvMachine *m, uint32_t *at, uint32_t words);
+uint32_t *hv_exits_of(const uint32_t *stub);                          /* those of the chunk an exit is in, by its stub; or NULL: another kind of stub */
+/* An exit in the chunk with these is chained to code out of its reach: where its B goes, a far jump of its own, or NULL (tr_mu held). */
+uint32_t *hv_far_jump(HvMachine *m, uint32_t *exits, const uint32_t *code);
+/* That exit is unchained, its B about to be rewritten: the far jump is free, at once if no CPU runs translated code. */
+void hv_far_free(HvMachine *m, const uint32_t *site, const uint32_t *stub, int stopped);
+
 static inline void hv_slot_tlist_insert(HvMachine *m, uint32_t tseg, uint32_t idx) {
     uint32_t old_head = m->tseg_head[tseg];
     m->slot_tnext[idx] = old_head;
@@ -564,7 +584,7 @@ int hv_ic_ivau_drops(void);
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
 enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_JITSEGS, HV_K_FASTEXC, HV_K_REGIONS, HV_K_STACK, HV_K_SITES,
-    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_KSTACK, HV_K_NOCOPIES, HV_K_COUNT };
+    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_KSTACK, HV_K_NOCOPIES, HV_K_SHORTEXITS, HV_K_COUNT };
 /* HV_GSITES, a sum of: what has a site (HvCpu.sites) as single loads do with HV_SITES. */
 enum { HV_GSITES_LOAD_GROUPS = 1, HV_GSITES_STORE_GROUPS = 2, HV_GSITES_STORES = 4, HV_GSITES_PAIRS = 8 };
 /* HV_FAST_EXC, a sum of: SVC and ERET through the light helper; the virtual timer's registers too; a timer found due

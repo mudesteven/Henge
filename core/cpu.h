@@ -162,6 +162,10 @@ typedef struct HvCpu {
     /* HV_KSTACK: the same as stack_page for accesses off SP at EL1, by TLB table (1; 2, with PAN): a copy of a live write entry
        of that table. Entries of other pages coming and going leave it (hv_tlb_set). */
     HvSite kstack[2];        /* 0x5b0 */
+    /* HV_SHORT_EXITS: what a chunk's two shared words lead to (hv_exits_make), and HvMachine.slots. */
+    uint64_t short_chain;    /* 0x5d0: hv_short_chain */
+    uint64_t short_xjump;    /* 0x5d8: hv_short_xjump */
+    uint64_t slots;          /* 0x5e0 */
     HvSite sites[HV_SITES] __attribute__((aligned(128))); /* 0x600 */
     /* 0x7c00: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing. Each entry (by its code,
@@ -292,6 +296,9 @@ typedef struct HvCpu {
 #define HV_CPU_SITES_USED  0x590
 #define HV_CPU_KSTACK      0x5b0
 #define HV_CPU_GROUP_THUNK 0x5a8
+#define HV_CPU_SHORT_CHAIN 0x5d0
+#define HV_CPU_SHORT_XJUMP 0x5d8
+#define HV_CPU_SLOTS       0x5e0
 #define HV_CPU_GROUP_TRY   0x405000
 #define HV_CPU_SITES       0x600
 #define HV_CPU_RET_SALT    0x500
@@ -334,6 +341,7 @@ _Static_assert(offsetof(HvCpu, helper_routine) == HV_CPU_HELPER, "HvCpu layout")
 _Static_assert(offsetof(HvCpu, helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, stack_page) == HV_CPU_STACK_PAGE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, kstack) == HV_CPU_KSTACK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, short_chain) == HV_CPU_SHORT_CHAIN && offsetof(HvCpu, short_xjump) == HV_CPU_SHORT_XJUMP && offsetof(HvCpu, slots) == HV_CPU_SLOTS, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, group_thunk) == HV_CPU_GROUP_THUNK, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, group_try) == HV_CPU_GROUP_TRY && offsetof(HvCpu, group_skips) == HV_CPU_GROUP_TRY + 0x100, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, stack_addend) == HV_CPU_STACK_ADDEND, "HvCpu layout");

@@ -73,6 +73,15 @@ void hv_jit_write(HvJitRegion *region, uint32_t *start, const void *src, size_t 
         __atomic_store_n((uint32_t *)((uint8_t *)start + region->rw_diff), word, __ATOMIC_RELEASE);
         return;
     }
+    if (bytes == 8 && !((uintptr_t)start & 7)) { /* likewise data that running code loads (a far jump's target) */
+        uint64_t v;
+        memcpy(&v, src, 8);
+#if TARGET_OS_OSX
+        if (!region->rw_diff) pthread_jit_write_protect_np(0);
+#endif
+        __atomic_store_n((uint64_t *)(void *)((uint8_t *)start + region->rw_diff), v, __ATOMIC_RELEASE);
+        return;
+    }
     if (region->rw_diff) {
         memcpy((uint8_t *)start + region->rw_diff, src, bytes);
         return;

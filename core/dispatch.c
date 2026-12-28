@@ -66,6 +66,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->regions = hv_knob[HV_K_REGIONS];
     m->stack = hv_knob[HV_K_STACK];
     m->kstack = hv_knob[HV_K_KSTACK];
+    m->short_exits = hv_knob[HV_K_SHORTEXITS] && m->max_slots <= HV_SHORT_SLOT;
     m->sites = hv_knob[HV_K_SITES];
     m->gsites = hv_knob[HV_K_GSITES];
     hv_hot_reset(m);
@@ -290,6 +291,7 @@ void hv_evict_blocks(HvMachine *m) {
         uint32_t *site = hv_slot_dec(m, m->slot_site[idx]);
         uint32_t *stub = hv_slot_dec(m, m->slot_stub[idx]);
         if (site && stub) {
+            hv_far_free(m, site, stub, 1);
             uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff); /* back to its stub */
             if (nwords + 2 > nwords_cap) {
                 size_t cap = nwords_cap ? nwords_cap * 2 : 65536;
@@ -1174,6 +1176,8 @@ static void print_stats(HvCpu *cpu, int force) {
             fprintf(stderr, "  group checks failed so far (HV_NO_COPIES): %llu refilled, %llu failed again with no other refill since, %llu could not be, %llu passed on at once; blocks without groups made %llu\n",
                     (unsigned long long)g[1], (unsigned long long)g[2], (unsigned long long)g[3], (unsigned long long)g[0], (unsigned long long)s->plain_blocks);
         }
+        if (m->short_exits) fprintf(stderr, "  exits chained out of reach so far (HV_SHORT_EXITS): %llu by a jump of their own (%llu given back as CPUs ran), %llu by the shared one\n",
+                                    (unsigned long long)s->far_own, (unsigned long long)s->far_dead, (unsigned long long)s->far_shared);
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
                 s->stash_hits - last.stash_hits ? (double)(s->stash_entries - last.stash_entries) / (s->stash_hits - last.stash_hits) : 0.0);
         fprintf(stderr, "  TLBIs of everything that checked instead (HV_REVAL): %.0f/s, %.0f entries kept each, %.1f us each; ids checked %.0f/s, %.0f pages each, %.0f pages/s dropped; pages dropped for every process (HV_PAGE_IDS) %.0f/s, %.1f ids looked at each\n",
@@ -1268,17 +1272,25 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     /* And the stub's B, when the target is in its range: a direct branch, no load. */
     site = hv_slot_dec(m, m->slot_site[idx]);
     uint32_t insn = site ? hv_chain_insn(site, b->code) : 0;
+    const uint32_t *to = b->code;
     if (insn) {
         if (m->stats_interval && insn == 0xd503201fu) m->stats.chained_next++;
         hv_jit_write(&m->jit, site, &insn, 4);
         hv_jit_finish_branch(&m->jit, site); /* B to B; the stub follows the slot meanwhile */
-    } else if (site && m->stats_interval) {
-        m->stats.chained_far++; /* out of the B's reach: the stub follows the slot */
+    } else if (site) {
+        if (m->stats_interval) m->stats.chained_far++; /* out of the B's reach: the stub follows the slot */
+        uint32_t *jump = hv_far_jump(m, hv_exits_of(hv_slot_dec(m, m->slot_stub[idx])), b->code); /* or a jump of the exit's own */
+        if (jump) {
+            to = jump;
+            insn = 0x14000000u | (uint32_t)((jump - site) & 0x3ffffff);
+            hv_jit_write(&m->jit, site, &insn, 4);
+            hv_jit_finish_branch(&m->jit, site);
+        }
     }
     uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
     if (!xa && cond) { /* the conditional branch to that stub, too */
         uint32_t insn = *cond;
-        if (hv_branch_retarget(&insn, b->code - cond)) {
+        if (hv_branch_retarget(&insn, to - cond)) {
             hv_jit_write(&m->jit, cond, &insn, 4);
             hv_jit_finish(&m->jit, cond, 1);
         }

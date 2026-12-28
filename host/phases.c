@@ -22,7 +22,7 @@
 
 uint64_t hv_light(HvCpu *cpu, const HvHelperInfo *info);
 uint32_t hv_helper(HvCpu *cpu, const HvHelperInfo *info);
-extern void hv_helper_entry(void), hv_helper_thunk(void), hv_chain_thunk(void), hv_ijc_thunk(void), hv_xjump_thunk(void), hv_group_thunk(void), hv_exit(void);
+extern void hv_helper_entry(void), hv_helper_thunk(void), hv_chain_thunk(void), hv_ijc_thunk(void), hv_xjump_thunk(void), hv_group_thunk(void), hv_short_chain(void), hv_short_xjump(void), hv_exit(void);
 
 enum {
     IDLE,
@@ -49,7 +49,7 @@ static const struct { const void *fn; int kind; } known[] = {
     {(const void *)hv_mem_emulate, SLOW}, {(const void *)hv_sysreg_mrs, SYSREG}, {(const void *)hv_sysreg_msr, SYSREG},
     {(const void *)hv_mmu_fetch, FETCH}, {(const void *)hv_translate_emit, TRANSLATE}, {(const void *)hv_translate_place, TRANSLATE}, {(const void *)hv_translate_commit_slots, TRANSLATE},
     {(const void *)hv_invalidate_code, INVALIDATE}, {(const void *)hv_tlb_protect_code_page, INVALIDATE}, {(const void *)hv_evict_blocks, INVALIDATE}, {(const void *)hv_flush_blocks, INVALIDATE},
-    {(const void *)hv_enter, THUNK}, {(const void *)hv_exit, THUNK}, {(const void *)hv_helper_entry, THUNK}, {(const void *)hv_helper_thunk, THUNK}, {(const void *)hv_chain_thunk, THUNK}, {(const void *)hv_xjump_thunk, THUNK}, {(const void *)hv_group_thunk, THUNK},
+    {(const void *)hv_enter, THUNK}, {(const void *)hv_exit, THUNK}, {(const void *)hv_helper_entry, THUNK}, {(const void *)hv_helper_thunk, THUNK}, {(const void *)hv_chain_thunk, THUNK}, {(const void *)hv_xjump_thunk, THUNK}, {(const void *)hv_group_thunk, THUNK}, {(const void *)hv_short_chain, THUNK}, {(const void *)hv_short_xjump, THUNK},
     {(const void *)hv_run, DISPATCH}, {(const void *)hv_run_one, DISPATCH}, {(const void *)hv_helper, DISPATCH}};
 #define NKNOWN (sizeof known / sizeof known[0])
 
