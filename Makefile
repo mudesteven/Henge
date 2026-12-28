@@ -201,6 +201,7 @@ test: all
 	for s in 3 7; do echo "== $(B)/test_hot, the stack's own sites ($$s)"; HV_SITES=2 HV_GSITES=14 HV_SITE_STACK=$$s $(B)/test_hot || exit 1; done; \
 	for t in jit mem tlbi global empty codewrite misalign anyva stack; do echo "== $(B)/test_$$t, the stack's own sites, counted"; HV_GROUPS=1 HV_SITES=2 HV_GSITES=14 HV_SITE_STACK=3 HV_SITE_STAT=1 $(B)/test_$$t || exit 1; done; \
 	for t in jit mem tlbi codewrite misalign stack; do echo "== $(B)/test_$$t, only the stack's sites in code translated once"; HV_HOT=-1 HV_GROUPS=1 HV_NO_COPIES=1 HV_SITES=2 HV_GSITES=14 HV_SITE_STACK=7 $(B)/test_$$t || exit 1; done; \
+	for t in jit mem tlbi global empty codewrite misalign anyva stack sites gsites; do echo "== $(B)/test_$$t, only the stack's sites and register offsets'"; HV_GROUPS=1 HV_NO_COPIES=1 HV_SITES=2 HV_GSITES=14 HV_SITE_STACK=15 $(B)/test_$$t || exit 1; done; \
 	echo "== $(B)/test_nocopies, HV_K3"; HV_K3=1 $(B)/test_nocopies || exit 1 # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
 	for k in "HV_HOT=-1 HV_SITES=2 HV_GSITES=14" "HV_REGIONS=64 HV_STACK=1" "HV_KSTACK=1"; do echo "== $(B)/test_empty, $$k"; env $$k $(B)/test_empty || exit 1; done
 

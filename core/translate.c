@@ -1141,11 +1141,11 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
 /* An access of a live group in a region (HV_REGIONS): role 1 checks the whole range first. x15: H; x6, x7: the check's,
    and stand-ins for guest registers kept in the HvCpu. */
 /* A new site (HvCpu.sites): where it is, or 0: none is free (HV_HOT). store: what it is for writes, if only in part. base: the
-   address's base register (31: SP), or -1. With HV_SITE_STACK, what is off the stack goes round in the last ones of its part
+   address's base register (31: SP), or -1; regoff: it is at a register offset (HV_SITE_STACK_REGS). With HV_SITE_STACK, what is off the stack goes round in the last ones of its part
    (HV_SITES_STACK_READ, _WRITE), and the rest in the others: never a read's for a write, nor the other way round. */
-static uint32_t site_new(Emit *e, int store, int base) {
+static uint32_t site_new(Emit *e, int store, int base, int regoff) {
     int stack = (base == 31 && (e->site_stack & HV_SITE_STACK_SP)) || (base == 29 && (e->site_stack & HV_SITE_STACK_FP));
-    if ((e->site_stack & HV_SITE_STACK_ONLY) && !e->again && !stack) return 0;
+    if ((e->site_stack & HV_SITE_STACK_ONLY) && !e->again && !stack && !(regoff && (e->site_stack & HV_SITE_STACK_REGS))) return 0;
     if (e->again && !stack) {
         uint32_t n = hv_hot_site(e->m, e->again, store);
         e->site_round = e->again;
@@ -1355,7 +1355,7 @@ static void translate_grouped(Emit *e, const HvMemOp *op, const Group *g, int ro
         if (g->lo) put_add_imm(e, 6, op->rn, g->lo); /* ADD and SUB (immediate) read SP as register 31 */
         else if (op->rn == 31) put(e, ADD_SP_TO(6));
         else at = op->rn;
-        uint32_t site = sites_here(e) && e->gsites & (g->store ? HV_GSITES_STORE_GROUPS : HV_GSITES_LOAD_GROUPS) ? site_new(e, g->store ? 1 : 0, op->rn) : 0;
+        uint32_t site = sites_here(e) && e->gsites & (g->store ? HV_GSITES_STORE_GROUPS : HV_GSITES_LOAD_GROUPS) ? site_new(e, g->store ? 1 : 0, op->rn, 0) : 0;
         if (site) {
             /* HV_GSITES: the page this group was last in first, as a single load does (see translate_mem). */
             uint32_t to_miss = put_site_check(e, site, at, len, 7, 15);
@@ -1495,7 +1495,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             cold_off(e);
         } else if (g_el ? ksites_here(e, HV_KSITES_GROUPS) && (gsite = ksite_new(e, grp->store)) :
                           sites_here(e) && (e->gsites & HV_GSITES_PLAIN) && (e->gsites & (grp->store ? HV_GSITES_STORE_GROUPS : HV_GSITES_LOAD_GROUPS)) &&
-                              (gsite = site_new(e, grp->store, op.rn))) {
+                              (gsite = site_new(e, grp->store, op.rn, 0))) {
             /* HV_KSITES, HV_GSITES_PLAIN: the page the group was last in first (as a single access does below); the lookup out of line */
             uint32_t to_miss = put_site_check(e, gsite, ch, len, T, U), hit = e->n;
             put_site_count(e, gsite, T);
@@ -1571,7 +1571,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                (op.mode == HV_ADDR_REG || e->sites > 1) && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST &&
                !(e->gsites & HV_GSITES_PLAIN && e->nogroup && e->ngrp); /* HV_GSITES_PLAIN: a group's plain copy, which seldom runs once the group has one */
     uint32_t site_miss = 0, site_hit = 0, site_no = 0;
-    if (site && !(site_no = site_new(e, op.store ? 1 : 0, op.rn))) site = 0;
+    if (site && !(site_no = site_new(e, op.store ? 1 : 0, op.rn, op.mode == HV_ADDR_REG))) site = 0;
     int ks = !role && kstack_here(e, &op); /* never both: sites are for EL0 */
     if (ks) site_no = HV_CPU_KSTACK + (uint32_t)sizeof(HvSite) * (uint32_t)(el_idx - 1);
     else if (!site && !role && el_idx && !op.align && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST &&

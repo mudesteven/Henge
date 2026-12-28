@@ -264,6 +264,17 @@ int main(void) {
         for (int i = 0; i < 3; i++) check(go(0, P, 64) == 0x15 && cpu.x[3] == word(1, 64), "a load without a site", i);
         for (int i = 0; i < HV_SITES; i++) any += cpu.sites[i].page != HV_TLB_INVALID;
         check(!any && !cpu.sites_used, "no site for what is not off the stack", any);
+        /* HV_SITE_STACK_REGS: a load at a register offset has one (in the others' part), one at an immediate offset not */
+        hv_knob[HV_K_SITESTACK] |= HV_SITE_STACK_REGS;
+        hv_flush_blocks(&m), hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
+        for (int i = 0; i < 3; i++) check(go(32, P, 0) == 0x15 && cpu.x[4] == word(1, 8), "a load at an immediate offset", i);
+        any = 0;
+        for (int i = 0; i < HV_SITES; i++) any += cpu.sites[i].page != HV_TLB_INVALID;
+        check(!any, "no site at an immediate offset", any);
+        for (int i = 0; i < 3; i++) check(go(0, P, 64) == 0x15 && cpu.x[3] == word(1, 64), "a load at a register offset", i);
+        int at = -1;
+        for (int i = 0; i < HV_SITES; i++) if (cpu.sites[i].page != HV_TLB_INVALID) any++, at = i;
+        check(any == 1 && at < HV_SITES_READ - HV_SITES_STACK_READ, "a site at a register offset", at);
         hv_knob[HV_K_SITESTACK] = was;
         hv_flush_blocks(&m);
     }

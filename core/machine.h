@@ -576,8 +576,9 @@ enum { HV_GSITES_LOAD_GROUPS = 1, HV_GSITES_STORE_GROUPS = 2, HV_GSITES_STORES =
 /* HV_KSITES, a sum of: what of the kernel's code has a site (HvCpu.ksites). Loads and stores off SP take HV_KSTACK's way first. */
 enum { HV_KSITES_LOADS = 1, HV_KSITES_STORES = 2, HV_KSITES_PAIRS = 4, HV_KSITES_GROUPS = 8 };
 /* HV_SITE_STACK: whose sites come from the stack's part (HV_SITES_STACK_READ) */
-enum { HV_SITE_STACK_SP = 1, HV_SITE_STACK_FP = 2, HV_SITE_STACK_ONLY = 4 }; /* ONLY: in code HV_HOT has not translated again (all code without
-   it), those alone have sites. With HV_HOT and either of the others, code translated once has them for those anyway */
+enum { HV_SITE_STACK_SP = 1, HV_SITE_STACK_FP = 2, HV_SITE_STACK_ONLY = 4, HV_SITE_STACK_REGS = 8 }; /* ONLY: in code HV_HOT has not translated
+   again (all code without it), those alone have sites. With HV_HOT and either of the others, code translated once has them for those
+   anyway. REGS: with ONLY, loads and stores at a register offset ([xN, xM]) have them too, in the others' part */
 /* HV_FAST_EXC, a sum of: SVC and ERET through the light helper; the virtual timer's registers too; a timer found due
    at an exception or return raised at once. */
 enum { HV_FASTEXC_EXC = 1, HV_FASTEXC_TIMER = 2, HV_FASTEXC_DUE = 4 };
