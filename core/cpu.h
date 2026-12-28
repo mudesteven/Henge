@@ -52,7 +52,13 @@ typedef struct HvSite { uint64_t page; int64_t addend; } HvSite;
 /* HV_SITE_STAT: how often a site did not have its page (counted by translated code, on that way only), and how often that was because
    another site had the entry meanwhile: whether the entries are too few for what runs. by: whose each is, the number of the round in
    which it was given out. */
-typedef struct HvSiteStat { uint64_t misses, taken, drops; uint16_t by[HV_SITES]; } HvSiteStat;
+typedef struct HvSiteStat { uint64_t misses, taken, drops, empty, switches; uint16_t by[HV_SITES]; } HvSiteStat; /* empty: of the misses, at a
+   dropped site; switches: of the drops, at a process switch. HvCpu.site_checks counts every check (with this knob on only) */
+/* HV_SITE_STACK: what reads or writes off SP or x29 (the stack and its frames, nearly always one page) takes its site from the last
+   ones of each part, which go round apart: these share theirs with each other alone, mostly in the same page, and leave the rest
+   to what goes everywhere. */
+#define HV_SITES_STACK_READ 128
+#define HV_SITES_STACK_WRITE 64
 /* HV_KSITES: the same for the kernel (HvCpu.ksites), copies of entries of TLB tables 1 and 2 for pages of the kernel's half alone
    (VA bit 55), so that what only drops user entries (a process switch, a TLBI of user pages) leaves them. Out of a load's reach
    from the HvCpu: one ADD more before each. By table (1, then 2: PAN), each with its reads first. Dropped all at once, as the
@@ -172,6 +178,7 @@ typedef struct HvCpu {
     HvSite kstack[2];        /* 0x5b0 */
     uint64_t ksites_used;    /* 0x5d0: HV_KSITES, as sites_used and sites_loose are for sites */
     uint64_t ksites_loose;   /* 0x5d8 */
+    uint64_t site_checks;    /* 0x5e0: HV_SITE_STAT: every check of a site (HvSiteStat) */
     HvSite sites[HV_SITES] __attribute__((aligned(128))); /* 0x600 */
     /* 0x7c00: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing. Each entry (by its code,
@@ -306,6 +313,7 @@ typedef struct HvCpu {
 #define HV_CPU_GROUP_THUNK 0x5a8
 #define HV_CPU_GROUP_TRY   0x405000
 #define HV_CPU_KSITES_USED 0x5d0
+#define HV_CPU_SITE_CHECKS 0x5e0
 #define HV_CPU_SITES       0x600
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
@@ -352,7 +360,7 @@ _Static_assert(offsetof(HvCpu, group_try) == HV_CPU_GROUP_TRY && offsetof(HvCpu,
 _Static_assert(offsetof(HvCpu, stack_addend) == HV_CPU_STACK_ADDEND, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sites_used) == HV_CPU_SITES_USED, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sites) == HV_CPU_SITES, "HvCpu layout");
-_Static_assert(offsetof(HvCpu, ksites) == HV_CPU_KSITES && offsetof(HvCpu, ksites_pad) == 0x405130 && offsetof(HvCpu, ksites_used) == HV_CPU_KSITES_USED, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ksites) == HV_CPU_KSITES && offsetof(HvCpu, ksites_pad) == 0x405130 && offsetof(HvCpu, ksites_used) == HV_CPU_KSITES_USED && offsetof(HvCpu, site_checks) == HV_CPU_SITE_CHECKS, "HvCpu layout");
 _Static_assert(HV_CPU_KSITES % 4096 == 0 && HV_KSITES * sizeof(HvSite) <= 0x8000 && HV_CPU_KSITES >> 12 < 4096, "an ADD of the 4 KB, then a load");
 _Static_assert(offsetof(HvCpu, memstat) == HV_CPU_MEMSTAT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_r) == HV_CPU_TLB, "HvCpu layout");

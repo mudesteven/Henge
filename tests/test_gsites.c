@@ -25,6 +25,16 @@ static HvMachine m;
 static HvCpu cpu, cpu2;
 static uint8_t *pt, *pt2, *ram;
 static int failures, checks;
+/* SITES_BASE=29 or 31: the same accesses off x29 or SP instead of x1 (HV_SITE_STACK gives those sites of their own part). */
+static int base_reg = 1;
+static uint32_t rebase(uint32_t insn) { return (insn >> 5 & 31) == 1 ? (insn & ~(31u << 5)) | (uint32_t)base_reg << 5 : insn; }
+static int stack_base(void) { /* whether HV_SITE_STACK takes these as the stack's */
+    return (base_reg == 31 && (hv_knob[HV_K_SITESTACK] & HV_SITE_STACK_SP)) || (base_reg == 29 && (hv_knob[HV_K_SITESTACK] & HV_SITE_STACK_FP));
+}
+static void set_base(HvCpu *c, uint64_t v) {
+    if (base_reg == 31) c->sp = v;
+    else c->x[base_reg] = v;
+}
 
 static void check(int ok, const char *what, const char *how, int n) {
     checks++;
@@ -55,6 +65,7 @@ static const struct { const char *name; uint32_t code[3]; int loads, stores; } k
 static uint64_t word(uint32_t page) { uint64_t v; memcpy(&v, ram + page * PAGE + 64, 8); return v; }
 static uint32_t run(HvCpu *c, uint64_t pc, uint64_t base, uint64_t value) {
     c->el = 0, c->daif = 0, c->spsel = 0, c->pc = pc, c->x[1] = base, c->x[2] = 0, c->x[3] = c->x[4] = 0, c->x[5] = value, c->x[6] = 1;
+    set_base(c, base);
     int r = hv_run(c);
     if (r != HV_EXIT_HALT) printf("  FAIL run returned %d\n", r), failures++;
     return (uint32_t)(c->esr_el1 >> 26);
@@ -77,6 +88,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     pt = aligned_alloc(PAGE, 5 * PAGE), pt2 = aligned_alloc(PAGE, 5 * PAGE), ram = aligned_alloc(PAGE, 8 * PAGE);
     if (hv_machine_init(&m, 16 << 20)) return 1;
+    if (getenv("SITES_BASE")) base_reg = atoi(getenv("SITES_BASE"));
     if (hv_knob[HV_K_HOT] > 0) hv_knob[HV_K_HOT] = -1; /* this is about what only hot code has: all of it at once */
     hv_knob[HV_K_SITES] = 2, hv_knob[HV_K_GSITES] = 15, hv_knob[HV_K_GROUPS] = 1, hv_knob[HV_K_REGIONS] = 64;
     if (getenv("GSITES_PLAIN")) hv_knob[HV_K_GSITES] = 15 | HV_GSITES_PLAIN, hv_knob[HV_K_REGIONS] = 0; /* groups outside regions */
@@ -85,7 +97,7 @@ int main(void) {
     uint32_t *c = (uint32_t *)(void *)ram;
     for (int k = 0; k < KINDS; k++) for (int o = 0; o < 2; o++) {
         uint32_t *at = c + 16 * k + 256 * o, i = 0;
-        for (; i < 3 && kinds[k].code[i]; i++) at[i] = kinds[k].code[i];
+        for (; i < 3 && kinds[k].code[i]; i++) at[i] = rebase(kinds[k].code[i]);
         at[i] = 0xd4000001; /* svc #0 */
     }
     cpu_open(&cpu, 0), cpu_open(&cpu2, 1);
@@ -197,14 +209,19 @@ int main(void) {
     /* And at any turn: no entry is ever used by both. */
     static uint8_t used[HV_SITES];
     for (uint32_t turn = 0; turn < 2 * HV_SITES; turn += 11) for (int kind = 0; kind < KINDS; kind++) {
-        if (!kind) fresh(), hv_flush_blocks(&m), m.next_site[0] = m.next_site[1] = turn;
+        if (!kind) fresh(), hv_flush_blocks(&m), m.next_site[0] = m.next_site[1] = m.next_ssite[0] = m.next_ssite[1] = turn;
         hv_tlb_flush(&cpu);
         for (int i = 0; i < 3; i++) go(kind, 0, P, 1);
         for (uint32_t i = 0; i < HV_SITES; i++) if (cpu.sites[i].page != HV_TLB_INVALID) used[i] |= kinds[kind].stores ? 2 : 1;
     }
     int reads = 0, writes = 0, both = 0;
     for (uint32_t i = 0; i < HV_SITES; i++) reads += used[i] == 1, writes += used[i] == 2, both += used[i] == 3;
-    check(!both && reads > 200 && writes > 200, "entries that both a load and a store use", "any", both);
+    int least = stack_base() ? 50 : 200, outside = 0; /* HV_SITE_STACK: 128 and 64 of them, the last of each part, and only those */
+    for (uint32_t i = 0; i < HV_SITES; i++)
+        if (used[i] && hv_knob[HV_K_SITESTACK] && !hv_knob[HV_K_HOT])
+            outside += stack_base() != (i < HV_SITES_READ ? i >= HV_SITES_READ - HV_SITES_STACK_READ : i >= HV_SITES - HV_SITES_STACK_WRITE);
+    check(!outside, "the stack's sites in their part, and the others not", "any", outside);
+    check(!both && reads > least && writes > least, "entries that both a load and a store use", "any", both);
     printf("group, store and pair sites: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

@@ -24,6 +24,16 @@ static HvMachine m;
 static HvCpu cpu;
 static uint8_t *pt, *pt2, *ram;
 static int failures, checks;
+/* SITES_BASE=29 or 31: the same accesses off x29 or SP instead of x1 (HV_SITE_STACK gives those sites of their own part). */
+static int base_reg = 1;
+static uint32_t rebase(uint32_t insn) { return (insn >> 5 & 31) == 1 ? (insn & ~(31u << 5)) | (uint32_t)base_reg << 5 : insn; }
+static int stack_base(void) { /* whether HV_SITE_STACK takes these as the stack's */
+    return (base_reg == 31 && (hv_knob[HV_K_SITESTACK] & HV_SITE_STACK_SP)) || (base_reg == 29 && (hv_knob[HV_K_SITESTACK] & HV_SITE_STACK_FP));
+}
+static void set_base(HvCpu *c, uint64_t v) {
+    if (base_reg == 31) c->sp = v;
+    else c->x[base_reg] = v;
+}
 
 static void check(int ok, const char *what, int n) {
     checks++;
@@ -45,6 +55,7 @@ static void tables(uint8_t *t8, uint64_t at) { /* root, two levels, the last lev
 /* The loads at entry `at`, from base + off; returns the exception's class. */
 static uint32_t go(uint32_t at, uint64_t base, uint64_t off) {
     cpu.el = 0, cpu.daif = 0, cpu.spsel = 0, cpu.pc = VA + at, cpu.x[1] = base, cpu.x[2] = off, cpu.x[3] = cpu.x[4] = 0;
+    set_base(&cpu, base);
     int r = hv_run(&cpu);
     if (r != HV_EXIT_HALT) printf("  FAIL run returned %d\n", r), failures++;
     return (uint32_t)(cpu.esr_el1 >> 26);
@@ -55,19 +66,20 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     pt = aligned_alloc(PAGE, 5 * PAGE), pt2 = aligned_alloc(PAGE, 5 * PAGE), ram = aligned_alloc(PAGE, 8 * PAGE);
     if (hv_machine_init(&m, 16 << 20)) return 1;
+    if (getenv("SITES_BASE")) base_reg = atoi(getenv("SITES_BASE"));
     if (hv_knob[HV_K_HOT] > 0) hv_knob[HV_K_HOT] = -1; /* this is about what only hot code has: all of it at once */
     hv_knob[HV_K_SITES] = 2;
     hv_machine_add_ram(&m, PT, 5 * PAGE, pt, 0), hv_machine_add_ram(&m, PT2, 5 * PAGE, pt2, 0), hv_machine_add_ram(&m, RAM, 8 * PAGE, ram, 0);
     hv_flush_blocks(&m);
     for (uint32_t p = 1; p < 8; p++) for (uint32_t o = 0; o < PAGE; o += 8) { uint64_t v = word(p, o); memcpy(ram + p * PAGE + o, &v, 8); }
     uint32_t *c = (uint32_t *)(void *)ram;
-    c[0] = 0xf8626823; /* ldr x3, [x1, x2] */
+    c[0] = rebase(0xf8626823); /* ldr x3, [x1, x2] */
     c[1] = 0xd4000001; /* svc #0 */
-    c[8] = 0xf9400424; /* ldr x4, [x1, #8] */
+    c[8] = rebase(0xf9400424); /* ldr x4, [x1, #8] */
     c[9] = 0xd4000001;
-    c[16] = 0x3c626820 | 0x00800000; /* ldr q0, [x1, x2] */
+    c[16] = rebase(0x3c626820 | 0x00800000); /* ldr q0, [x1, x2] */
     c[17] = 0xd4000001;
-    c[24] = 0x38626823; /* ldrb w3, [x1, x2] */
+    c[24] = rebase(0x38626823); /* ldrb w3, [x1, x2] */
     c[25] = 0xd4000001;
     hv_cpu_reset(&cpu, &m);
     cpu.cpacr_el1 = 3u << 20, cpu.mair_el1 = 0xff, cpu.tcr_el1 = 16 | 2u << 14 | 1u << 23 | 5ull << 32, cpu.vbar_el1 = VEC;
@@ -218,17 +230,26 @@ int main(void) {
     hv_knob[HV_K_SITESTAT] = 1;
     for (int shared = 0; shared < (hv_knob[HV_K_HOT] ? 1 : 2); shared++) { /* with HV_HOT no two blocks ever share one */
         hv_flush_blocks(&m), hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
-        m.next_site[0] = 5;
+        /* (with HV_SITE_STACK, loads off SP or x29 go round in a part of their own) */
+        uint32_t of = !hv_knob[HV_K_SITESTACK] ? HV_SITES_READ : stack_base() ? HV_SITES_STACK_READ : HV_SITES_READ - HV_SITES_STACK_READ;
+        m.next_site[0] = m.next_ssite[0] = 5;
         for (int i = 0; i < 3; i++) go(0, P, 0);
-        m.next_site[0] = 5 + HV_SITES_READ + !shared;
+        m.next_site[0] = m.next_ssite[0] = 5 + of + !shared;
         for (int i = 0; i < 3; i++) go(32, P + PAGE, 0), go(0, P, 0);
         HvSiteStat was = cpu.site_stat;
+        uint64_t checked = cpu.site_checks;
         for (int i = 0; i < 10; i++) {
             check(go(0, P, 0) == 0x15 && cpu.x[3] == word(1, 0), "a counted load", shared);
             check(go(32, P + PAGE, 0) == 0x15 && cpu.x[4] == word(4, 8), "another", shared);
         }
         /* (the first of them finds its own page: it ran last) */
-        check(cpu.site_stat.misses - was.misses == (shared ? 19 : 0) && cpu.site_stat.taken - was.taken == (shared ? 19 : 0), "misses counted", shared);
+        check(cpu.site_stat.misses - was.misses == (shared ? 19 : 0) && cpu.site_stat.taken - was.taken == (shared ? 19 : 0) && cpu.site_stat.empty == was.empty,
+              "misses counted", shared);
+        check(cpu.site_checks - checked == 20, "checks counted, hits and misses", shared);
+        hv_usite_drop(&cpu), was = cpu.site_stat, checked = cpu.site_checks; /* the TLB keeps the entries */
+        go(0, P, 0), go(0, P, 0);
+        check(cpu.site_stat.misses - was.misses == 1 && cpu.site_stat.empty - was.empty == 1 && cpu.site_stat.taken == was.taken && cpu.site_checks - checked == 2,
+              "a miss at a dropped site", shared);
         hv_tlb_flush(&cpu), was = cpu.site_stat;
         go(0, P, 0), go(0, P, 0), go(0, P, 0);
         check(cpu.site_stat.misses - was.misses >= 1 && cpu.site_stat.taken == was.taken, "a miss after a drop is not another's doing", shared);

@@ -197,6 +197,8 @@ test: all
 	for t in jit mem tlbi global empty codewrite misalign anyva; do echo "== $(B)/test_$$t, groups without copies"; HV_GROUPS=1 HV_NO_COPIES=1 HV_KSTACK=1 $(B)/test_$$t || exit 1; done; \
 	for k in "" "HV_NO_COPIES=1" "HV_HOT=-1"; do echo "== $(B)/test_gsites, groups' sites outside regions $$k"; env GSITES_PLAIN=1 $$k $(B)/test_gsites || exit 1; done; \
 	for t in jit mem tlbi global empty codewrite misalign anyva kstack; do echo "== $(B)/test_$$t, the kernel's sites and groups' sites"; HV_GROUPS=1 HV_KSITES=15 HV_SITES=2 HV_GSITES=31 $(B)/test_$$t || exit 1; done; \
+	for b in 29 31; do for k in "" "HV_HOT=-1" "GSITES_PLAIN=1"; do for t in sites gsites; do echo "== $(B)/test_$$t, off x$$b, the stack's own sites $$k"; env SITES_BASE=$$b HV_SITE_STACK=3 $$k $(B)/test_$$t || exit 1; done; done; done; \
+	for t in jit mem tlbi global empty codewrite misalign anyva stack; do echo "== $(B)/test_$$t, the stack's own sites, counted"; HV_GROUPS=1 HV_SITES=2 HV_GSITES=14 HV_SITE_STACK=3 HV_SITE_STAT=1 $(B)/test_$$t || exit 1; done; \
 	echo "== $(B)/test_nocopies, HV_K3"; HV_K3=1 $(B)/test_nocopies || exit 1 # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
 	for k in "HV_HOT=-1 HV_SITES=2 HV_GSITES=14" "HV_REGIONS=64 HV_STACK=1" "HV_KSTACK=1"; do echo "== $(B)/test_empty, $$k"; env $$k $(B)/test_empty || exit 1; done
 

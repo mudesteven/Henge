@@ -67,6 +67,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->stack = hv_knob[HV_K_STACK];
     m->kstack = hv_knob[HV_K_KSTACK];
     m->ksites = hv_knob[HV_K_KSITES];
+    m->site_stack = hv_knob[HV_K_SITESTACK];
     m->sites = hv_knob[HV_K_SITES];
     m->gsites = hv_knob[HV_K_GSITES];
     hv_hot_reset(m);
@@ -1125,12 +1126,17 @@ static void print_stats(HvCpu *cpu, int force) {
         }
         fprintf(stderr, "  user light fills: shared region %.0fK/s, elsewhere %.0fK/s\n", RATE(light_region[0]) / 1e3, RATE(light_region[1]) / 1e3);
         if (hv_knob[HV_K_SITESTAT]) {
-            static uint64_t was[3];
-            uint64_t n[3] = {0};
-            for (int i = 0; i < m->ncpus; i++)
-                if (m->cpus[i]) n[0] += m->cpus[i]->site_stat.misses, n[1] += m->cpus[i]->site_stat.taken, n[2] += m->cpus[i]->site_stat.drops;
-            fprintf(stderr, "  sites: made %u for %d entries; misses %.2fM/s, %.2fM/s of them for another site having the entry; all dropped %.0f/s\n", m->hot ? (uint32_t)m->hot_stats.made : m->next_site[0] + m->next_site[1], HV_SITES,
-                    (double)(n[0] - was[0]) / dt / 1e6, (double)(n[1] - was[1]) / dt / 1e6, (double)(n[2] - was[2]) / dt);
+            static uint64_t was[6];
+            uint64_t n[6] = {0};
+            for (int i = 0; i < m->ncpus; i++) {
+                const HvCpu *c = m->cpus[i];
+                if (c) n[0] += c->site_stat.misses, n[1] += c->site_stat.taken, n[2] += c->site_stat.drops, n[3] += c->site_stat.empty, n[4] += c->site_stat.switches, n[5] += c->site_checks;
+            }
+            double d[6];
+            for (int i = 0; i < 6; i++) d[i] = (double)(n[i] - was[i]) / dt;
+            fprintf(stderr, "  sites: made %u for %d entries (%u, %u of them off the stack); checks %.2fM/s, misses %.2fM/s (%.1f%%): %.2fM/s for another site having the entry, %.2fM/s dropped, %.2fM/s its own for another page; all dropped %.0f/s, %.0f/s of that at process switches\n",
+                    m->hot ? (uint32_t)m->hot_stats.made : m->next_site[0] + m->next_site[1], HV_SITES, m->next_ssite[0], m->next_ssite[1], d[5] / 1e6, d[0] / 1e6, d[5] > 0 ? 100 * d[0] / d[5] : 0,
+                    d[1] / 1e6, d[3] / 1e6, (d[0] - d[1] - d[3]) / 1e6, d[2], d[4]);
             memcpy(was, n, sizeof was);
         }
         if (m->hot) {

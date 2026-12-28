@@ -1759,6 +1759,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     HvPerCpu *p = cpu->pc_state;
     HvMachine *m = cpu->m;
     if (old == now) return; /* the same address space: a TLB tagged by ASID would keep everything too */
+    if (cpu->sites_used) cpu->site_stat.switches++; /* HV_SITE_STAT */
     hv_usite_drop(cpu); /* HV_KSITES have kernel pages alone */
     if (p) memset(p->ran_user, 0, sizeof p->ran_user); /* in the kernel now: no user page's code runs */
     __atomic_thread_fence(__ATOMIC_SEQ_CST); /* TTBR0 is now's before anything of now's is read: against may_run's */

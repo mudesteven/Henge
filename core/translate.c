@@ -95,7 +95,7 @@ typedef struct {
     uint32_t site_round; /* of the site made last (HvSiteStat.by) */
     uint32_t again, again_seg; /* HV_HOT: its HvHot + 1 and where it goes, when this is a block's second translation; or 0 */
     uint64_t run_va;     /* where the CPU translating has the block mapped */
-    int sites, gsites, regions, stack; /* HvMachine's, or 0 for a first translation with HV_HOT */
+    int sites, gsites, regions, stack, site_stack; /* HvMachine's, or 0 for a first translation with HV_HOT */
     uint32_t hot[MAX_WORDS], cold[MAX_WORDS];
     uint32_t *w;        /* the part being written */
     uint32_t n;         /* its words so far */
@@ -1140,17 +1140,28 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
 
 /* An access of a live group in a region (HV_REGIONS): role 1 checks the whole range first. x15: H; x6, x7: the check's,
    and stand-ins for guest registers kept in the HvCpu. */
-/* A new site (HvCpu.sites): where it is, or 0: none is free (HV_HOT). store: what it is for writes, if only in part. */
-static uint32_t site_new(Emit *e, int store) {
+/* A new site (HvCpu.sites): where it is, or 0: none is free (HV_HOT). store: what it is for writes, if only in part. base: the
+   address's base register (31: SP), or -1. With HV_SITE_STACK, what is off the stack goes round in the last ones of its part
+   (HV_SITES_STACK_READ, _WRITE), and the rest in the others: never a read's for a write, nor the other way round. */
+static uint32_t site_new(Emit *e, int store, int base) {
     if (e->again) {
         uint32_t n = hv_hot_site(e->m, e->again, store);
         e->site_round = e->again;
         return n == ~0u ? 0 : HV_CPU_SITES + n * (uint32_t)sizeof(HvSite);
     }
-    uint32_t n = __atomic_fetch_add(&e->m->next_site[store], 1, __ATOMIC_RELAXED), of = store ? HV_SITES - HV_SITES_READ : HV_SITES_READ;
+    uint32_t first = store ? HV_SITES_READ : 0, of = store ? HV_SITES - HV_SITES_READ : HV_SITES_READ, *next = &e->m->next_site[store];
+    if (e->site_stack) {
+        uint32_t part = store ? HV_SITES_STACK_WRITE : HV_SITES_STACK_READ;
+        if ((base == 31 && (e->site_stack & HV_SITE_STACK_SP)) || (base == 29 && (e->site_stack & HV_SITE_STACK_FP)))
+            first += of - part, of = part, next = &e->m->next_ssite[store];
+        else
+            of -= part;
+    }
+    uint32_t n = __atomic_fetch_add(next, 1, __ATOMIC_RELAXED);
     e->site_round = n / of & 0xffff;
-    return HV_CPU_SITES + (n % of + (store ? HV_SITES_READ : 0)) * (uint32_t)sizeof(HvSite);
+    return HV_CPU_SITES + (first + n % of) * (uint32_t)sizeof(HvSite);
 }
+_Static_assert(HV_SITES_STACK_READ < HV_SITES_READ && HV_SITES_STACK_WRITE < HV_SITES - HV_SITES_READ, "HV_SITE_STACK's parts");
 
 /* HV_KSITES: a new entry of HvCpu.ksites, in the part of the block's TLB table and of what it is for. They go round, as sites do
    without HV_HOT (the kernel's code is not translated again). */
@@ -1177,21 +1188,35 @@ static void put_site_stat(Emit *e, uint32_t site, int P, int A) {
     put(e, LDR_X(A, P, lo + offsetof(HvSiteStat, misses)));
     put_add_imm(e, A, A, 1);
     put(e, STR_X(A, P, lo + offsetof(HvSiteStat, misses)));
+    put(e, LDR_X(A, 28, site));
+    uint32_t dropped = e->n;
+    put(e, 0xb7000000u | 31u << 19 | (uint32_t)A);                                        /* tbnz xA, #63: HV_TLB_INVALID, dropped since */
     put(e, 0x79400000u | by / 2 << 10 | (uint32_t)P << 5 | (uint32_t)A);                 /* ldrh wA, [xP, #by]: whose it was */
     put(e, 0xd1000000u | (r & 0xfff) << 10 | (uint32_t)A << 5 | (uint32_t)A);
     put(e, 0xd1400000u | (r >> 12) << 10 | (uint32_t)A << 5 | (uint32_t)A);
     uint32_t own = e->n;
-    put(e, CBZ_X(A));
-    put(e, 0xd2800000u | r << 5 | (uint32_t)A);                                           /* movz xA, #r */
-    put(e, 0x79000000u | by / 2 << 10 | (uint32_t)P << 5 | (uint32_t)A);                 /* strh */
-    put(e, LDR_X(A, 28, site));
-    uint32_t dropped = e->n;
-    put(e, 0xb7000000u | 31u << 19 | (uint32_t)A);                                        /* tbnz xA, #63: HV_TLB_INVALID, nobody's */
+    put(e, CBZ_X(A));                                                                     /* its own, for another page */
     put(e, LDR_X(A, P, lo + offsetof(HvSiteStat, taken)));
     put_add_imm(e, A, A, 1);
     put(e, STR_X(A, P, lo + offsetof(HvSiteStat, taken)));
-    patch_branch(&e->w[own], (int64_t)e->n - own);
+    uint32_t mine = e->n;
+    put(e, B_OP);
     patch_branch(&e->w[dropped], (int64_t)e->n - dropped);
+    put(e, LDR_X(A, P, lo + offsetof(HvSiteStat, empty)));
+    put_add_imm(e, A, A, 1);
+    put(e, STR_X(A, P, lo + offsetof(HvSiteStat, empty)));
+    patch_branch(&e->w[mine], (int64_t)e->n - mine);
+    put(e, 0xd2800000u | r << 5 | (uint32_t)A);                                           /* movz xA, #r: it is this one's now */
+    put(e, 0x79000000u | by / 2 << 10 | (uint32_t)P << 5 | (uint32_t)A);                 /* strh */
+    patch_branch(&e->w[own], (int64_t)e->n - own);
+}
+
+/* HV_SITE_STAT: one more check of a user site, on the way its hits and misses both go on by (HvCpu.site_checks). xP is free. */
+static void put_site_count(Emit *e, uint32_t site, int P) {
+    if (!hv_knob[HV_K_SITESTAT] || site >= HV_CPU_KSITES || site < HV_CPU_SITES) return;
+    put(e, LDR_X(P, 28, HV_CPU_SITE_CHECKS));
+    put_add_imm(e, P, P, 1);
+    put(e, STR_X(P, 28, HV_CPU_SITE_CHECKS));
 }
 
 /* The site's check for the `bytes` bytes at the address in register addr: xA is their addend, unless it branches (the word returned) for
@@ -1328,11 +1353,12 @@ static void translate_grouped(Emit *e, const HvMemOp *op, const Group *g, int ro
         if (g->lo) put_add_imm(e, 6, op->rn, g->lo); /* ADD and SUB (immediate) read SP as register 31 */
         else if (op->rn == 31) put(e, ADD_SP_TO(6));
         else at = op->rn;
-        uint32_t site = sites_here(e) && e->gsites & (g->store ? HV_GSITES_STORE_GROUPS : HV_GSITES_LOAD_GROUPS) ? site_new(e, g->store ? 1 : 0) : 0;
+        uint32_t site = sites_here(e) && e->gsites & (g->store ? HV_GSITES_STORE_GROUPS : HV_GSITES_LOAD_GROUPS) ? site_new(e, g->store ? 1 : 0, op->rn) : 0;
         if (site) {
             /* HV_GSITES: the page this group was last in first, as a single load does (see translate_mem). */
             uint32_t to_miss = put_site_check(e, site, at, len, 7, 15);
             uint32_t hit = e->n;
+            put_site_count(e, site, 7);
             put(e, ADD_LSL(15, at, 15, 0));
             put(e, STR_X(15, 28, held));
             cold_on(e);
@@ -1467,9 +1493,10 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             cold_off(e);
         } else if (g_el ? ksites_here(e, HV_KSITES_GROUPS) && (gsite = ksite_new(e, grp->store)) :
                           sites_here(e) && (e->gsites & HV_GSITES_PLAIN) && (e->gsites & (grp->store ? HV_GSITES_STORE_GROUPS : HV_GSITES_LOAD_GROUPS)) &&
-                              (gsite = site_new(e, grp->store))) {
+                              (gsite = site_new(e, grp->store, op.rn))) {
             /* HV_KSITES, HV_GSITES_PLAIN: the page the group was last in first (as a single access does below); the lookup out of line */
             uint32_t to_miss = put_site_check(e, gsite, ch, len, T, U), hit = e->n;
+            put_site_count(e, gsite, T);
             cold_on(e);
             link_here(e, to_miss, 0);
             put_site_miss(e, gsite, g_el, ch, len, grp->store, T, U, hit, gslow);
@@ -1542,7 +1569,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
                (op.mode == HV_ADDR_REG || e->sites > 1) && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST &&
                !(e->gsites & HV_GSITES_PLAIN && e->nogroup && e->ngrp); /* HV_GSITES_PLAIN: a group's plain copy, which seldom runs once the group has one */
     uint32_t site_miss = 0, site_hit = 0, site_no = 0;
-    if (site && !(site_no = site_new(e, op.store ? 1 : 0))) site = 0;
+    if (site && !(site_no = site_new(e, op.store ? 1 : 0, op.rn))) site = 0;
     int ks = !role && kstack_here(e, &op); /* never both: sites are for EL0 */
     if (ks) site_no = HV_CPU_KSTACK + (uint32_t)sizeof(HvSite) * (uint32_t)(el_idx - 1);
     else if (!site && !role && el_idx && !op.align && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST &&
@@ -1551,6 +1578,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     if (site || ks) {
         site_miss = put_site_check(e, site_no, addr, op.bytes, T, U);
         site_hit = e->n;
+        if (!ks) put_site_count(e, site_no, T);
     } else if (!role) {
     uint32_t tlb = put_tlb_slot(e, T, addr, el_idx, op.store);
     put(e, LDR_X(U, T, tlb));
@@ -2740,7 +2768,7 @@ static int emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) 
     Emit *e = &E;
     int all = !m->hot || e->again;
     e->m = m;
-    e->sites = all ? m->sites : 0, e->gsites = all ? m->gsites : 0, e->regions = all ? m->regions : 0, e->stack = all ? m->stack : 0;
+    e->sites = all ? m->sites : 0, e->gsites = all ? m->gsites : 0, e->regions = all ? m->regions : 0, e->stack = all ? m->stack : 0, e->site_stack = all ? m->site_stack : 0;
     /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
        plain copies make the code about 15% bigger, so the JIT region fills sooner). */
     if ((for_this(e, hv_knob[HV_K_GROUPS]) || e->regions > 0) && !m->memstat) {
