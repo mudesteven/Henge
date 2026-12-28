@@ -63,6 +63,17 @@ static uint64_t count[KINDS], samples, cost_ticks;
 static struct { uintptr_t start; uint32_t kind, n; const char *name; } tops[TOPS]; /* by function and kind, C only */
 static _Atomic int rate;
 static HvMachine *_Atomic machine;
+/* What "not idle" was in the host's terms, to tell its kinds of waiting apart (reported after the table), by category
+   (HOST_*): from the thread's run state (thread_basic_info), whether HV_HOT's kicker held it then for a look (hot_held)
+   and whether it was suspended (suspend_count; a suspended thread is "waiting" to the host); and whether its pc was in
+   translated code. Also the functions the ones not running were in; and, between two samples of a thread running or
+   ready both times, the CPU time it had against the time that passed: the rest it was ready but on no core (or briefly
+   asleep or stopped between them, this sampler's own stops too). */
+enum { HOST_READY, HOST_HELD, HOST_SUSPENDED, HOST_WAITING, HOST_UNINT, HOST_OTHER, HOSTS };
+static const char *const host_names[HOSTS] = {"ready", "held for a HOT look", "suspended or stopped", "waiting", "waiting uninterruptibly", "other"};
+static uint64_t by_state[HOSTS][2], ready_wall_us, ready_cpu_us;
+static __typeof__(tops[0]) state_tops[TOPS]; /* kind: HOST_* */
+static double last_state[HOSTS], last_no_core; /* the last report's, for tests */
 
 static int read_starts(void) {
     Dl_info info;
@@ -199,11 +210,20 @@ static int classify(const Sample *s, int *fn) {
     return kind;
 }
 
+static void tally(__typeof__(tops[0]) *tab, uintptr_t start, uint32_t key) { /* mu held */
+    uint32_t h = ((uint32_t)start >> 2) * 2654435761u % TOPS;
+    for (int t = 0; t < 32; t++, h = (h + 1) % TOPS) {
+        if (tab[h].n && (tab[h].start != start || tab[h].kind != key)) continue;
+        tab[h].start = start, tab[h].kind = key, tab[h].n++;
+        break;
+    }
+}
+
 static void *sampler(void *unused) {
     (void)unused;
     pthread_setname_np("henge phases");
     uint32_t x = 1;
-    static struct { thread_act_t th; uintptr_t lo, hi; } seen[HV_MAX_CPUS];
+    static struct { thread_act_t th; uintptr_t lo, hi; uint64_t wall, cpu; int ready; } seen[HV_MAX_CPUS];
     for (;;) {
         int hz = atomic_load(&rate);
         if (hz <= 0) {
@@ -223,34 +243,46 @@ static void *sampler(void *unused) {
                 pthread_t pt = pthread_from_mach_thread_np(th);
                 if (!pt) continue;
                 seen[i].hi = (uintptr_t)pthread_get_stackaddr_np(pt), seen[i].lo = seen[i].hi - pthread_get_stacksize_np(pt), seen[i].th = th;
+                seen[i].ready = 0;
             }
             Sample s;
             thread_basic_info_data_t ti;
             mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
             if (thread_info(th, THREAD_BASIC_INFO, (thread_info_t)&ti, &n) != KERN_SUCCESS) continue;
             s.state = ti.run_state; /* before it is stopped, which changes it */
+            int held = __atomic_load_n(&m->percpu[i].hot_held, __ATOMIC_RELAXED);
+            int host = held ? HOST_HELD : ti.run_state == TH_STATE_RUNNING ? HOST_READY : ti.suspend_count || ti.run_state == TH_STATE_STOPPED ? HOST_SUSPENDED
+                     : ti.run_state == TH_STATE_WAITING ? HOST_WAITING : ti.run_state == TH_STATE_UNINTERRUPTIBLE ? HOST_UNINT : HOST_OTHER;
+            uint64_t wall = mach_absolute_time() / 24, cpu = (uint64_t)ti.user_time.seconds * 1000000 + (uint64_t)ti.user_time.microseconds +
+                                                              (uint64_t)ti.system_time.seconds * 1000000 + (uint64_t)ti.system_time.microseconds;
             if (thread_suspend(th) != KERN_SUCCESS) continue;
             int ok = look(m, i, th, seen[i].lo, seen[i].hi, &s) == 0;
             thread_resume(th);
             if (!ok) continue;
             int fn, k = classify(&s, &fn);
+            int ready = k != IDLE && k != SLEEP && s.state == TH_STATE_RUNNING;
             pthread_mutex_lock(&mu);
             samples++, count[k]++;
-            if (k != IDLE && fn >= 0) {
-                uint32_t h = ((uint32_t)starts[fn] >> 2) * 2654435761u % TOPS;
-                for (int t = 0; t < 32; t++, h = (h + 1) % TOPS) {
-                    if (tops[h].n && (tops[h].start != starts[fn] || tops[h].kind != (uint32_t)k)) continue;
-                    tops[h].start = starts[fn], tops[h].kind = (uint32_t)k, tops[h].n++;
-                    break;
-                }
+            if (k != IDLE) {
+                by_state[host][s.in_jit]++;
+                if (host != HOST_READY && fn >= 0) tally(state_tops, starts[fn], (uint32_t)host);
             }
+            if (ready && seen[i].ready && wall > seen[i].wall && cpu >= seen[i].cpu && cpu - seen[i].cpu <= wall - seen[i].wall + 1000)
+                ready_wall_us += wall - seen[i].wall, ready_cpu_us += cpu - seen[i].cpu;
+            if (k != IDLE && fn >= 0) tally(tops, starts[fn], (uint32_t)k);
             pthread_mutex_unlock(&mu);
+            seen[i].wall = wall, seen[i].cpu = cpu, seen[i].ready = ready;
         }
         pthread_mutex_lock(&mu);
         cost_ticks += mach_absolute_time() - t0;
         pthread_mutex_unlock(&mu);
     }
     return NULL;
+}
+
+void hv_phases_last_states(double state[HV_PHASES_HOSTS], double *no_core) {
+    memcpy(state, last_state, sizeof last_state);
+    *no_core = last_no_core;
 }
 
 uint64_t hv_phases_samples(void) {
@@ -286,13 +318,13 @@ void hv_phases_report(HvMachine *m, const HvStats *now, const HvStats *last, dou
     int hz = hv_knob[HV_K_PHASES] <= 0 ? 0 : hv_knob[HV_K_PHASES] == 1 ? 1000 : hv_knob[HV_K_PHASES] > 4000 ? 4000 : hv_knob[HV_K_PHASES];
     if (!hz && !on) return;
     if (!setup()) return;
-    static __typeof__(tops[0]) top[TOPS];
-    uint64_t c[KINDS], n, ticks;
+    static __typeof__(tops[0]) top[TOPS], stop[TOPS];
+    uint64_t c[KINDS], n, ticks, st[HOSTS][2], rw, rc;
     pthread_mutex_lock(&mu);
-    memcpy(c, count, sizeof c), memcpy(top, tops, sizeof top);
-    n = samples, ticks = cost_ticks;
-    memset(count, 0, sizeof count), memset(tops, 0, sizeof tops);
-    samples = cost_ticks = 0;
+    memcpy(c, count, sizeof c), memcpy(top, tops, sizeof top), memcpy(st, by_state, sizeof st), memcpy(stop, state_tops, sizeof stop);
+    n = samples, ticks = cost_ticks, rw = ready_wall_us, rc = ready_cpu_us;
+    memset(count, 0, sizeof count), memset(tops, 0, sizeof tops), memset(by_state, 0, sizeof by_state), memset(state_tops, 0, sizeof state_tops);
+    samples = cost_ticks = ready_wall_us = ready_cpu_us = 0;
     pthread_mutex_unlock(&mu);
     double user, sys, all;
     struct rusage ru;
@@ -324,6 +356,21 @@ void hv_phases_report(HvMachine *m, const HvStats *now, const HvStats *last, dou
             fprintf(stderr, "\n");
         }
         fprintf(stderr, "phases: %9.1f%% in all\n", sum);
+        /* The rows split by what the host says the thread was doing (% of a CPU). */
+        fprintf(stderr, "phases: not idle, by the host's thread state (%% of a CPU, in translated code):");
+        for (int h = 0; h < HOSTS; h++) fprintf(stderr, "%s %s %.1f (%.1f)", h ? ";" : "", host_names[h], (st[h][0] + st[h][1]) * per, st[h][1] * per);
+        fprintf(stderr, "; ready but on no core %.1f%% of the time between two samples running or ready (%.0f ms of %.0f)\n", rw ? 100.0 * (double)(rw - rc) / (double)rw : 0.0,
+                (double)(rw - rc) / 1e3, (double)rw / 1e3);
+        for (int h = 0; h < HOSTS; h++) last_state[h] = (st[h][0] + st[h][1]) * per;
+        last_no_core = rw ? 100.0 * (double)(rw - rc) / (double)rw : 0.0;
+        qsort(stop, TOPS, sizeof stop[0], by_count);
+        fprintf(stderr, "phases: not running, in these functions (offset in the app):");
+        for (int i = 0; i < 16 && stop[i].n; i++) {
+            Dl_info info;
+            const char *name = dladdr((const void *)(image + stop[i].start), &info) && info.dli_saddr == (void *)(image + stop[i].start) ? info.dli_sname : NULL;
+            fprintf(stderr, "%s +%#lx%s%s %.1f [%s]", i ? ";" : "", (unsigned long)stop[i].start, name ? " " : "", name ? name : "", stop[i].n * per, host_names[stop[i].kind < HOSTS ? stop[i].kind : HOST_OTHER]);
+        }
+        fprintf(stderr, "\n");
         qsort(top, TOPS, sizeof top[0], by_count);
         fprintf(stderr, "phases: most in these functions (offset in the app%s):", "");
         for (int i = 0; i < 16 && top[i].n; i++) {
