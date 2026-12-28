@@ -123,6 +123,10 @@ static int init_rest(HvMachine *m) {
        (+2.6% time, sd 6.7% of 6 comparisons, 2026-12-26), though they halve the branch-cache ids lost. HV_REVAL=2: only the
        cached branch targets are walked for, what is in the TLB goes. HV_PAGE_IDS: a page's targets are dropped for every process by
        a list of those that have any (HV_ALLASID and code changes go through every id, and HV_REVAL lets those live on). */
+    /* HV_VMALL_KEEP=1: a local TLBI VMALLE1 (xnu's, at a switch between shared regions) empties the TLB but not the branch
+       caches: the kernel's and the running process's targets are walked for and kept, the next process's at its switch, the
+       others' dropped at theirs (hv_tlb_flush_local). 2: those others kept unchecked, trusting xnu to flush for a process at
+       its own switch. Off: not measured yet. HV_REVAL, if set, comes first. */
     hv_knob[HV_K_PAGEIDS] = getenv("HV_PAGE_IDS") ? atoi(getenv("HV_PAGE_IDS")) : 0;
     hv_knob[HV_K_STASHN] = getenv("HV_STASH_N") ? atoi(getenv("HV_STASH_N")) : 8;
     hv_knob[HV_K_REVAL] = getenv("HV_REVAL") ? atoi(getenv("HV_REVAL")) : 0;
