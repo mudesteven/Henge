@@ -64,6 +64,7 @@ static void site_release(HvMachine *m, uint16_t of) {
 
 uint32_t hv_hot_site(HvMachine *m, uint32_t hot, int store) {
     uint32_t base = store ? HV_SITES_READ : 0, of = store ? HV_SITES - HV_SITES_READ : HV_SITES_READ;
+    if (m->site_stack) of -= store ? HV_SITES_STACK_WRITE : HV_SITES_STACK_READ; /* HV_SITE_STACK: the last ones go round for the stack */
     uint32_t keep = hv_knob[HV_K_HOTKEEP] > 0 ? (uint32_t)hv_knob[HV_K_HOTKEEP] : 30;
     for (uint32_t i = 0; i < of; i++) {
         uint32_t n = base + __atomic_fetch_add(&m->site_hand[store], 1, __ATOMIC_RELAXED) % of;

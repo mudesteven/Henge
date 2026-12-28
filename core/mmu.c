@@ -528,7 +528,7 @@ static void ijc_reval(HvCpu *cpu, uint32_t cid) {
 
 /* TLBI of everything, for this CPU. */
 void hv_tlb_flush_all(HvCpu *cpu) {
-    if (cpu->sites_loose) hv_site_drop(cpu);
+    if (cpu->sites_loose || cpu->ksites_loose) hv_site_drop(cpu);
     HvPerCpu *p = cpu->pc_state;
     if (!hv_knob[HV_K_REVAL] || !p || !cpu->m || current_asid(cpu) < 0 || !(cpu->sctlr_el1 & 1) || p->ijc_low) {
         if (p) p->ijc_low = 0;
@@ -628,7 +628,7 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
 /* TTBR0 changed or an ASID was dropped: only user-half (TTBR0) translations go;
    the kernel's TTBR1 entries stay. */
 void hv_tlb_flush_user(HvCpu *cpu) {
-    hv_site_drop(cpu);
+    hv_usite_drop(cpu); /* HV_KSITES have none of these */
     __atomic_thread_fence(__ATOMIC_SEQ_CST); /* what this CPU did through the entries comes before they go, for others that look (drop_remote_slot) */
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
@@ -645,7 +645,7 @@ void hv_tlb_flush_user(HvCpu *cpu) {
 /* A TLBI for a big user range: only the user entries filled since the last
    flush that fall in it (all of them if there were too many to list). */
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
-    if (cpu->sites_loose & hv_site_bits(va, len)) hv_site_drop(cpu);
+    if (cpu->sites_loose & hv_site_bits(va, len)) hv_usite_drop(cpu);
     uint32_t n = cpu->nuser_fills;
     if (n > HV_USER_FILLS) {
         hv_tlb_flush_user(cpu);
@@ -669,7 +669,7 @@ void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
    second, Sequoia none). Up to 64 MB page by page, as small ranges are; past that, a scan for kernel entries in the range
    and the kernel half of the branch caches. */
 void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
-    if (cpu->sites_loose & hv_site_bits(va, len)) hv_site_drop(cpu);
+    if ((cpu->sites_loose | cpu->ksites_loose) & hv_site_bits(va, len)) hv_site_drop(cpu);
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.kernel_ranges++;
     uint64_t first = va & ~(uint64_t)PAGE_MASK;
     if (len <= (4096ull << HV_TLB_PAGE_BITS)) {
@@ -862,11 +862,11 @@ static int entry_maps(const HvTlbEntry *e, uint64_t va) {
    Whichever address space the TLBI names: one by VA drops global pages too (the shared region's), and entries do not say
    whether they are. */
 static void clear_va(HvCpu *cpu, uint64_t va, uint32_t idx) {
-    if (cpu->sites_loose & hv_site_bits(va, 1)) hv_site_drop(cpu);
+    if ((cpu->sites_loose | (va >> 55 & 1 ? cpu->ksites_loose : 0)) & hv_site_bits(va, 1)) hv_site_drop(cpu); /* HV_KSITES: kernel pages alone */
     int exact = hv_knob[HV_K_TLBIEXACT];
     for (int el = 0; el < 3; el++) {
         uint32_t code = hv_tlb_code(idx, el);
-        if (exact || (!el && cpu->sites_used)) { /* another page's entry gone would take every site with it (hv_tlb_set) */
+        if (exact || (el ? cpu->ksites_used : cpu->sites_used)) { /* another page's entry gone would take every site with it (hv_tlb_set) */
             HvTlbEntry e = hv_tlb_get(cpu, code);
             if (!entry_maps(&e, va)) continue;
         }
@@ -1166,6 +1166,10 @@ static void drop_tag(HvPerCpu *p, uint64_t *tag, uint64_t have, uint64_t empty, 
     __atomic_compare_exchange_n(tag, &have, empty, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED); /* else target just put another there: a walk of its */
 }
 
+/* HV_KSITES: may target have copies of its kernel entries? Once the knob is off no code fills them, but what was filled before stays
+   until the CPU drops it; the knob may come back on before. */
+static int ksites_on(const HvCpu *target) { return target->m->ksites || __atomic_load_n(&target->ksites_used, __ATOMIC_RELAXED); }
+
 /* target's entries in slot idx for pages that lie in the span from va (by the low 56 bits). Returns whether one was for execution. */
 static int drop_remote_slot(HvCpu *target, uint32_t idx, uint64_t va, uint64_t span, int *wait) {
     HvPerCpu *p = target->pc_state;
@@ -1182,6 +1186,7 @@ static int drop_remote_slot(HvCpu *target, uint32_t idx, uint64_t va, uint64_t s
             if ((((page & low) - (va & low)) & 0x00ffffffffffffffull) >= span) continue;
             drop_tag(p, tag[k], have, empty, wait);
             if (k < 2 && !t) *wait |= HV_DROP_SITES;
+            else if (k < 2 && (page >> 55 & 1) && ksites_on(target)) *wait |= HV_DROP_KSITES; /* only kernel pages are copied there */
             fetched |= k == 2;
         }
     }
@@ -1193,8 +1198,10 @@ static int others_open(HvPerCpu *p, int wait) { return __atomic_load_n(&p->drops
 
 static void drop_others(HvCpu *target, uint64_t va, uint64_t span, int *wait) {
     HvPerCpu *p = target->pc_state;
-    if (others_open(p, *wait)) *wait |= HV_DROP_WAIT | HV_DROP_SITES;
+    int ks = ksites_on(target) ? HV_DROP_KSITES : 0;
+    if (others_open(p, *wait)) *wait |= HV_DROP_WAIT | HV_DROP_SITES | ks;
     if (__atomic_load_n(&target->sites_loose, __ATOMIC_ACQUIRE) & hv_site_bits(va, span)) *wait |= HV_DROP_WAIT | HV_DROP_SITES;
+    if ((va >> 55 & 1) && __atomic_load_n(&target->ksites_loose, __ATOMIC_ACQUIRE) & hv_site_bits(va, span)) *wait |= HV_DROP_WAIT | HV_DROP_KSITES;
     for (int k = 0; k < WALK_LOG; k++) {
         uint64_t pg = __atomic_load_n(&p->walk_page[k], __ATOMIC_RELAXED);
         if (pg != HV_WALK_ANY && ((pg - (va & WALK_PAGE_BITS)) & 0x00ffffffffffffffull) < span) *wait |= HV_DROP_WAIT;
@@ -1752,7 +1759,8 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     HvPerCpu *p = cpu->pc_state;
     HvMachine *m = cpu->m;
     if (old == now) return; /* the same address space: a TLB tagged by ASID would keep everything too */
-    hv_site_drop(cpu);
+    if (cpu->sites_used) cpu->site_stat.switches++; /* HV_SITE_STAT */
+    hv_usite_drop(cpu); /* HV_KSITES have kernel pages alone */
     if (p) memset(p->ran_user, 0, sizeof p->ran_user); /* in the kernel now: no user page's code runs */
     __atomic_thread_fence(__ATOMIC_SEQ_CST); /* TTBR0 is now's before anything of now's is read: against may_run's */
     static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */

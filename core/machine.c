@@ -25,7 +25,7 @@ static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT], hv_no_fast_resume;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC", "HV_REGIONS", "HV_STACK", "HV_SITES",
-    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES", "HV_SHORT_EXITS", "HV_IJC_WAY1", "HV_HOT_SIGNAL", "HV_HOT_FULLSEG"};
+    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES", "HV_SHORT_EXITS", "HV_IJC_WAY1", "HV_HOT_SIGNAL", "HV_HOT_FULLSEG", "HV_KSITES", "HV_SITE_STACK"};
 
 /* Waiting and waking (dispatch.c, wait_for_interrupt): what the environment does not set. */
 static void wait_knobs_init(void) {
@@ -146,6 +146,10 @@ static int init_rest(HvMachine *m) {
     /* HV_HOT_SIGNAL=1: HV_HOT's looks (hot.c) are a signal the CPU's thread takes, not thread_get_state, which stops it. */
     if (getenv("HV_HOT_SIGNAL")) hv_knob[HV_K_HOTSIGNAL] = atoi(getenv("HV_HOT_SIGNAL"));
     if (getenv("HV_KSTACK")) hv_knob[HV_K_KSTACK] = atoi(getenv("HV_KSTACK"));
+    /* HV_KSITES: the kernel's loads and stores remember their page too (HvCpu.ksites), a sum of HV_KSITES_* (15: all). Off: unmeasured. */
+    if (getenv("HV_KSITES")) hv_knob[HV_K_KSITES] = atoi(getenv("HV_KSITES"));
+    /* HV_SITE_STACK: sites off SP (1) and x29 (2) are a part of their own (HV_SITES_STACK_READ). Off: unmeasured. */
+    if (getenv("HV_SITE_STACK")) hv_knob[HV_K_SITESTACK] = atoi(getenv("HV_SITE_STACK"));
     if (getenv("HV_STACK")) hv_knob[HV_K_STACK] = atoi(getenv("HV_STACK"));
     if (getenv("HV_REGIONS")) hv_knob[HV_K_REGIONS] = atoi(getenv("HV_REGIONS"));
     if (getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = atoi(getenv("HV_GROUPS"));
@@ -183,6 +187,8 @@ static int init_rest(HvMachine *m) {
     m->stack = hv_knob[HV_K_STACK];
     m->kstack = hv_knob[HV_K_KSTACK];
     m->short_exits = hv_knob[HV_K_SHORTEXITS] && m->max_slots <= HV_SHORT_SLOT;
+    m->ksites = hv_knob[HV_K_KSITES];
+    m->site_stack = hv_knob[HV_K_SITESTACK];
     m->sites = hv_knob[HV_K_SITES];
     m->gsites = hv_knob[HV_K_GSITES];
     hv_memstat_setup(m);
@@ -335,7 +341,8 @@ void hv_cpu_process_requests(HvCpu *cpu) {
     } else {
         for (uint32_t i = 0; i < n; i++) hv_tlbi_apply(cpu, q[i].op1, q[i].crn, q[i].crm, q[i].op2, q[i].xt);
     }
-    if (flags & HV_REQ_SITES) hv_site_drop(cpu);
+    if (flags & HV_REQ_SITES) hv_usite_drop(cpu);
+    if (flags & HV_REQ_KSITES) hv_ksite_drop(cpu);
     if (flags & HV_REQ_RET) hv_ijc_drop_code_page(cpu, 1);
     if (flags & HV_REQ_IJC_RESET) {
         hv_ijc_reset(cpu, 0);
@@ -1029,6 +1036,6 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     /* Architectural reset value has the MMU and caches off; RES1 bits set. */
     cpu->sctlr_el1 = 0x30d00980; /* RES1 bits, and ITD and SED, which read as 1 without AArch32 at EL0 */
     cpu->nkernel_fills = HV_KERNEL_FILLS + 1; /* nothing is logged yet: make every entry invalid */
-    cpu->sites_used = 1; /* and these */
+    cpu->sites_used = cpu->ksites_used = 1; /* and these */
     hv_tlb_flush(cpu);
 }
