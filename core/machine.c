@@ -397,6 +397,10 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
     }
     if (s) {
         __atomic_store_n(&s->tlb_live, 1, __ATOMIC_SEQ_CST);
+        /* A CPU that posts a request reads tlb_live after, and goes on if it is 0: so the load of req_seq here may not be
+           done before the store above is seen, or both miss and the TLBI is over while this one runs on in its block (a
+           TLBI's helper; HV_OP_SYS leaves it only if a request was done). An acquire load (LDAPR) alone may. */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         hv_cpu_process_requests(self); /* anything that came in while we were not live */
         __atomic_store_n(&s->phase, HV_PHASE_HELPER, __ATOMIC_RELAXED); /* TLBIs are waited for from a helper */
     }

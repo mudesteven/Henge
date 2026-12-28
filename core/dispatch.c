@@ -363,6 +363,7 @@ static void unpark(HvCpu *cpu) {
     }
     if (__atomic_load_n(&m->kicker_resting, __ATOMIC_SEQ_CST)) hv_kicker_go(m);
     __atomic_store_n(&p->tlb_live, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* the store seen before req_seq is read: see hv_cpu_sync */
     hv_cpu_process_requests(cpu); /* what came in while it was parked */
 }
 
