@@ -12,6 +12,7 @@
 #include "dispatch.h"
 #include "machine.h"
 #include "mmu.h"
+#include "translate.h"
 
 #define PT 0x80000000ull
 #define RAM 0x90000000ull
@@ -164,10 +165,56 @@ static void sampler_test(int signals) {
     hv_knob[HV_K_HOTSIGNAL] = 0;
 }
 
+/* HV_HOT_FULLSEG=1: segments as long as a B reaches back, 2^25 words. 256 MB in two (HV_JIT_SEGMENTS=2), as 1 GB in eight. */
+static void fullseg_test(void) {
+    hv_knob[HV_K_JITSEGS] = 2, hv_knob[HV_K_HOTFULLSEG] = 1;
+    fresh(1);
+    check(m.jit.nseg == 4, "not a word more than 2^25 a segment", (long long)m.jit.seg_words);
+    hv_knob[HV_K_JITCAP] = 256, hv_knob[HV_K_HOTFULLSEG] = 0; /* of it, 256 MB */
+    fresh(1);
+    check(m.jit.seg_words == 1u << 24 && m.jit.nseg == 4, "under 30 M words a segment, as before", (long long)m.jit.seg_words);
+    hv_knob[HV_K_HOTFULLSEG] = 1;
+    fresh(1);
+    size_t seg = m.jit.seg_words;
+    check(seg == 1u << 25 && m.jit.nseg == 2 && m.jit.arena == seg / 16, "2^25 words a segment", (long long)seg);
+    /* The farthest a first translation is from its second: the last word of a segment to the first of its arena. Run it. */
+    uint32_t *first = m.jit.base, *last = m.jit.base + seg - 1, b = hv_chain_insn(last, first);
+    check(b == (0x14000000u | (uint32_t)(-(int64_t)(seg - 1) & 0x3ffffff)), "the B from the far end", b);
+    static const uint32_t ret42[2] = {0xd2800540, 0xd65f03c0}; /* movz x0, #42; ret */
+    hv_jit_write(&m.jit, first, ret42, sizeof ret42), hv_jit_finish(&m.jit, first, 2);
+    hv_jit_write(&m.jit, last, &b, 4), hv_jit_finish(&m.jit, last, 1);
+    check(b && ((uint64_t (*)(void))(void *)last)() == 42, "runs", 0); /* not a 0 word: that would stop the test */
+    check(!hv_chain_insn(last + 2, first), "a word more would not reach", 0);
+
+    /* Real blocks at the far end: the CPU's next chunk is the segment's last 1 MB, and their second translations go to
+       its arena, more than 30 M words back. */
+    fresh(1);
+    check(hv_jit_reserve(&m.jit, seg - m.jit.arena - 256 * 1024) == m.jit.base + m.jit.arena, "the segment, but its last chunk", 0);
+    check(go(0, VA, 2) && cpu[0].x[0] == sum(), "the program at the far end", 0);
+    HvBlock *bl;
+    for (uint32_t k = 0; k < FUNCS; k++) if ((bl = block(func(k))) && !second(bl)) sample(bl->code, func(k));
+    int64_t farthest = 0;
+    int moved = 0, wrong = 0;
+    for (uint32_t k = 0; k < FUNCS; k++) {
+        if (!(bl = block(func(k))) || !second(bl) || bl->hot == HV_HOT_NEVER) continue;
+        const uint32_t *from = m.hots[bl->hot - 1].first;
+        if ((size_t)(from - m.jit.base) >= seg) continue; /* placed in the next segment */
+        int64_t off = bl->code - from;
+        moved++, wrong += *from != (0x14000000u | (uint32_t)(off & 0x3ffffff)) || (size_t)(bl->code - m.jit.base) >= m.jit.arena;
+        if (off < farthest) farthest = off;
+    }
+    check(moved > 50 && !wrong, "second translations in segment 0's arena, the first leading there", moved * 1000 + wrong);
+    check(farthest < -(30ll << 20), "farther back than 30 M words", farthest);
+    check(go(0, VA, 3) && cpu[0].x[0] == sum(), "the program through them", 0);
+    for (int i = 0; i < 3; i++) hv_evict_blocks(&m);
+    check(go(0, VA, 3) && cpu[0].x[0] == sum(), "and after every segment went", 0);
+    hv_knob[HV_K_JITSEGS] = 0, hv_knob[HV_K_HOTFULLSEG] = 0, hv_knob[HV_K_JITCAP] = 0;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     pt = aligned_alloc(PAGE, 4 * PAGE), ram = aligned_alloc(PAGE, PAGES * PAGE);
-    if (hv_machine_init(&m, 128 << 20)) return 1;
+    if (hv_machine_init(&m, (256 << 20) + (64 << 10))) return 1; /* two segments of 2^25 words and a little (fullseg_test) */
     hv_machine_add_ram(&m, PT, 4 * PAGE, pt, 0), hv_machine_add_ram(&m, RAM, PAGES * PAGE, ram, 0);
 
     /* When, where to and what leads there. */
@@ -226,6 +273,8 @@ int main(void) {
     for (int i = 0; i < HV_JIT_MAX_SEGS; i++) none -= m.hot_room[i].piece != 0;
     check(none == HV_SITES && !m.nhot_slots, "nothing is left after every segment went", none);
     check(go(0, VA, 1) && cpu[0].x[0] == sum(), "the program after that too", 1);
+
+    fullseg_test();
 
     sampler_test(0);
     sampler_test(-1);

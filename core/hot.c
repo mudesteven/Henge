@@ -38,7 +38,13 @@ void hv_jit_layout(HvMachine *m) {
     uint32_t n = hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8;
     m->jit.arena = 0;
     if (m->hot && n >= 2) {
-        while (n < HV_JIT_MAX_SEGS && cap / n > 30u << 20) n *= 2; /* a B reaches 32 M words */
+        /* A first translation leads to its second, in its segment's arena, with a B: 2^25 words back at most. A segment of
+           exactly that is still in reach (the farthest B is 2^25 - 1 back), but up to HV_HOT_FULLSEG=1 HV_HOT kept them
+           under 30 M words: a 1 GB cache was 16 segments, not 8, and with HV_HOT=4 the iPad evicted (every CPU stopped)
+           61-64 times in 150 s, against 38-46 without (g1 apps, 2026-12-27). What else reaches across a segment is checked
+           where it is made (hv_chain_insn, hv_branch_retarget); a second translation has no chunk's shared exits. */
+        size_t most = hv_knob[HV_K_HOTFULLSEG] ? (size_t)1 << 25 : (size_t)30 << 20;
+        while (n < HV_JIT_MAX_SEGS && cap / n > most) n *= 2;
         m->jit.arena = cap / n / 16 & ~(size_t)1;
     }
     hv_jit_ring(&m->jit, n);
