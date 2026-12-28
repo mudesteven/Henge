@@ -110,6 +110,7 @@ static void put_code(uint32_t page, const uint32_t *from) {
 
 static int round_of(const char *name, const uint32_t *user, uint32_t off, const uint32_t *mover, const uint32_t *first, int off_core, double secs, const uint32_t *in, int kind) { /* kind: 0, 1 a global page, 2 the kernel's */
     int n = first ? 3 : 2;
+    if (getenv("ONLY") && !strstr(name, getenv("ONLY"))) return 0; /* ONLY=text: just the rounds whose names have it */
     memset(pt, 0, 5 * PAGE), memset(ram, 0, 10 * PAGE);
     if (hv_machine_init(&m, 16 << 20)) return 1;
     hv_machine_add_ram(&m, PT, 5 * PAGE, pt, 0);
@@ -303,8 +304,7 @@ int main(void) {
         f += round_of("VAE1IS, called directly", g_run_direct, 0, g_vae1is, NULL, 1, s, g_in_ret, kind);
         if (kind == 2) f += round_of("VAE1IS, it does TLBIs itself", g_run, 0, g_vae1is, NULL, 1, s, g_in_tlbi, kind);
     }
-    f += exits_stay_in_their_page();
-    f += storm(2 * s);
+    if (!getenv("ONLY")) f += exits_stay_in_their_page(), f += storm(2 * s);
     printf("TLBI: %d failures\n", f);
     return f != 0;
 }

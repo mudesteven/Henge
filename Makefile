@@ -12,7 +12,7 @@ ENGINE = $(CORE) $(HOST)
 METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
-        $(B)/test_mmu $(B)/test_exc $(B)/test_fastexc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash $(B)/test_pvg_pages $(B)/test_wake $(B)/test_anyva $(B)/test_regions $(B)/test_codewrite $(B)/test_tlbi $(B)/test_tlbi_irq $(B)/test_global $(B)/test_empty $(B)/test_stack $(B)/test_sites $(B)/test_gsites $(B)/test_hot $(B)/test_movimm $(B)/test_kstack $(B)/test_ksites $(B)/test_ackquiet $(B)/test_nocopies $(B)/test_exits $(B)/test_ijc $(B)/test_misalign $(B)/test_mmu_bench $(B)/test_memstat \
+        $(B)/test_mmu $(B)/test_exc $(B)/test_fastexc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash $(B)/test_pvg_pages $(B)/test_wake $(B)/test_anyva $(B)/test_regions $(B)/test_codewrite $(B)/test_tlbi $(B)/test_ack $(B)/test_tlbi_irq $(B)/test_global $(B)/test_empty $(B)/test_stack $(B)/test_sites $(B)/test_gsites $(B)/test_hot $(B)/test_movimm $(B)/test_kstack $(B)/test_ksites $(B)/test_ackquiet $(B)/test_nocopies $(B)/test_exits $(B)/test_ijc $(B)/test_misalign $(B)/test_mmu_bench $(B)/test_memstat \
         $(B)/test_net $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
@@ -127,6 +127,9 @@ $(B)/test_regions: tests/test_regions.c $(ENGINE)
 
 $(B)/test_tlbi: tests/test_tlbi.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_tlbi.c $(ENGINE) -o $@
+
+$(B)/test_ack: tests/test_ack.c $(ENGINE)
+	$(CC) $(CFLAGS) tests/test_ack.c $(ENGINE) -o $@
 
 $(B)/test_tlbi_irq: tests/test_tlbi_irq.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_tlbi_irq.c $(ENGINE) -o $@
