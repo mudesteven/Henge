@@ -361,15 +361,22 @@ static void put_ijc_jump(Emit *e, int check) {
     put(e, CBNZ_X(7));
     put(e, LDR_X(6, 6, 8));
     put(e, BR_X(6));                                        /* hit: x0, x1 are the guest's */
-    if (!p0) cold_on(e);
+    /* HV_IJC_WAY1=1: way 1 right after way 0, in the hot part, not out of line. A fill puts the new target in way 0 and
+       moves the old one to way 1, where a hit stays, so a set used by two targets sends one of them out of line every
+       time; on the iPad the first word there was 1.9-2.2% of translated-code samples (profiles t7, prof-spawn), more
+       than way 0's own load. Five words more in the hot part for each BR and BLR. */
+    int way1_hot = !p0 && hv_knob[HV_K_IJCWAY1];
+    if (!p0 && !way1_hot) cold_on(e);
     link_here(e, to_way1, p0);
     put(e, LDR_X(7, 6, 16));                                /* way 1's */
     put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);
     uint32_t to_miss = e->n;
+    int miss_from = e->in_cold;
     put(e, CBNZ_X(7));
     put(e, LDR_X(6, 6, 24));
     put(e, BR_X(6));
-    patch_branch(&e->w[to_miss], (int64_t)e->n - to_miss);  /* miss: x15 is the tag, so the VA is x15 ^ salt */
+    if (way1_hot) cold_on(e);
+    link_here(e, to_miss, miss_from);                       /* miss: x15 is the tag, so the VA is x15 ^ salt */
     put(e, LDR_X(7, 28, salt));
     put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15: the VA */
     put(e, STR_X(30, 28, HV_CPU_X(30)));
