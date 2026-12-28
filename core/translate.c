@@ -1144,7 +1144,9 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
    address's base register (31: SP), or -1. With HV_SITE_STACK, what is off the stack goes round in the last ones of its part
    (HV_SITES_STACK_READ, _WRITE), and the rest in the others: never a read's for a write, nor the other way round. */
 static uint32_t site_new(Emit *e, int store, int base) {
-    if (e->again) {
+    int stack = (base == 31 && (e->site_stack & HV_SITE_STACK_SP)) || (base == 29 && (e->site_stack & HV_SITE_STACK_FP));
+    if ((e->site_stack & HV_SITE_STACK_ONLY) && !e->again && !stack) return 0;
+    if (e->again && !stack) {
         uint32_t n = hv_hot_site(e->m, e->again, store);
         e->site_round = e->again;
         return n == ~0u ? 0 : HV_CPU_SITES + n * (uint32_t)sizeof(HvSite);
@@ -1152,7 +1154,7 @@ static uint32_t site_new(Emit *e, int store, int base) {
     uint32_t first = store ? HV_SITES_READ : 0, of = store ? HV_SITES - HV_SITES_READ : HV_SITES_READ, *next = &e->m->next_site[store];
     if (e->site_stack) {
         uint32_t part = store ? HV_SITES_STACK_WRITE : HV_SITES_STACK_READ;
-        if ((base == 31 && (e->site_stack & HV_SITE_STACK_SP)) || (base == 29 && (e->site_stack & HV_SITE_STACK_FP)))
+        if (stack) /* (HV_HOT's own are never these: hv_hot_site) */
             first += of - part, of = part, next = &e->m->next_ssite[store];
         else
             of -= part;
@@ -2769,6 +2771,8 @@ static int emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) 
     int all = !m->hot || e->again;
     e->m = m;
     e->sites = all ? m->sites : 0, e->gsites = all ? m->gsites : 0, e->regions = all ? m->regions : 0, e->stack = all ? m->stack : 0, e->site_stack = all ? m->site_stack : 0;
+    if (!all && m->sites && (m->site_stack & (HV_SITE_STACK_SP | HV_SITE_STACK_FP))) /* HV_SITE_STACK with HV_HOT: the stack's sites in all code */
+        e->sites = m->sites, e->gsites = m->gsites, e->site_stack = m->site_stack | HV_SITE_STACK_ONLY;
     /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
        plain copies make the code about 15% bigger, so the JIT region fills sooner). */
     if ((for_this(e, hv_knob[HV_K_GROUPS]) || e->regions > 0) && !m->memstat) {

@@ -89,6 +89,7 @@ int main(void) {
     pt = aligned_alloc(PAGE, 5 * PAGE), pt2 = aligned_alloc(PAGE, 5 * PAGE), ram = aligned_alloc(PAGE, 8 * PAGE);
     if (hv_machine_init(&m, 16 << 20)) return 1;
     if (getenv("SITES_BASE")) base_reg = atoi(getenv("SITES_BASE"));
+    if (!stack_base()) hv_knob[HV_K_SITESTACK] &= ~HV_SITE_STACK_ONLY; /* about sites these loads and stores have */
     if (hv_knob[HV_K_HOT] > 0) hv_knob[HV_K_HOT] = -1; /* this is about what only hot code has: all of it at once */
     hv_knob[HV_K_SITES] = 2, hv_knob[HV_K_GSITES] = 15, hv_knob[HV_K_GROUPS] = 1, hv_knob[HV_K_REGIONS] = 64;
     if (getenv("GSITES_PLAIN")) hv_knob[HV_K_GSITES] = 15 | HV_GSITES_PLAIN, hv_knob[HV_K_REGIONS] = 0; /* groups outside regions */

@@ -67,6 +67,7 @@ int main(void) {
     pt = aligned_alloc(PAGE, 5 * PAGE), pt2 = aligned_alloc(PAGE, 5 * PAGE), ram = aligned_alloc(PAGE, 8 * PAGE);
     if (hv_machine_init(&m, 16 << 20)) return 1;
     if (getenv("SITES_BASE")) base_reg = atoi(getenv("SITES_BASE"));
+    if (!stack_base()) hv_knob[HV_K_SITESTACK] &= ~HV_SITE_STACK_ONLY; /* about sites these loads and stores have */
     if (hv_knob[HV_K_HOT] > 0) hv_knob[HV_K_HOT] = -1; /* this is about what only hot code has: all of it at once */
     hv_knob[HV_K_SITES] = 2;
     hv_machine_add_ram(&m, PT, 5 * PAGE, pt, 0), hv_machine_add_ram(&m, PT2, 5 * PAGE, pt2, 0), hv_machine_add_ram(&m, RAM, 8 * PAGE, ram, 0);
@@ -253,6 +254,18 @@ int main(void) {
         hv_tlb_flush(&cpu), was = cpu.site_stat;
         go(0, P, 0), go(0, P, 0), go(0, P, 0);
         check(cpu.site_stat.misses - was.misses >= 1 && cpu.site_stat.taken == was.taken, "a miss after a drop is not another's doing", shared);
+    }
+    /* HV_SITE_STACK with HV_SITE_STACK_ONLY: loads off another register have none, and still load what is there. */
+    if (!stack_base() && !hv_knob[HV_K_HOT]) {
+        int was = hv_knob[HV_K_SITESTACK];
+        hv_knob[HV_K_SITESTACK] = HV_SITE_STACK_SP | HV_SITE_STACK_FP | HV_SITE_STACK_ONLY;
+        hv_flush_blocks(&m), hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
+        int any = 0;
+        for (int i = 0; i < 3; i++) check(go(0, P, 64) == 0x15 && cpu.x[3] == word(1, 64), "a load without a site", i);
+        for (int i = 0; i < HV_SITES; i++) any += cpu.sites[i].page != HV_TLB_INVALID;
+        check(!any && !cpu.sites_used, "no site for what is not off the stack", any);
+        hv_knob[HV_K_SITESTACK] = was;
+        hv_flush_blocks(&m);
     }
     printf("load sites: %d checks, %d failures\n", checks, failures);
     return failures != 0;

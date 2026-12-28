@@ -192,9 +192,10 @@ int main(void) {
     for (int i = 0; i < 3; i++) for (uint32_t k = 0; k < FUNCS; k++) if ((b = block(func(k))) && !second(b)) sample(b->code, func(k));
     check(m.hot_stats.made > 1000 && m.hot_stats.no_site > 200 && !m.hot_stats.taken_back, "more than there are entries for", (long long)m.hot_stats.no_site);
     check(go(0, VA, 3) && cpu[0].x[0] == sum(), "the program, all of it translated again", 0);
-    int none = 0;
-    for (int i = 0; i < HV_SITES; i++) none += !m.site_owner[i];
-    check(!none, "entries nobody has", none);
+    int none = 0, stack = 0; /* HV_SITE_STACK: the stack's part, never hot code's own */
+    for (int i = 0; i < HV_SITES; i++)
+        none += !m.site_owner[i], stack += m.site_stack && (i < HV_SITES_READ ? i >= HV_SITES_READ - HV_SITES_STACK_READ : i >= HV_SITES - HV_SITES_STACK_WRITE) && !m.site_owner[i];
+    check(none == stack && stack == (m.site_stack ? HV_SITES_STACK_READ + HV_SITES_STACK_WRITE : 0), "entries nobody has", none);
     for (int i = 0; i < HV_HOT_MAX; i++) m.hots[i].seen -= 1000;
     at(func(3))[8] = 0;
     hv_invalidate_code(&m, RAM + (func(3) - VA));
