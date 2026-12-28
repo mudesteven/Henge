@@ -84,9 +84,15 @@ typedef struct HvStats {
     uint64_t kick_src[5];     /* exit_req set by: a request (TLBI), hv_cpu_wake, kick_all, hv_machine_wake, the CPU itself */        /* of them, exits to another page (TLB-checked) */
     uint64_t syncs, sync_ticks;        /* TLBI acks waited for, and host ticks spent waiting */
     uint64_t sync_len[4], sync_len_ticks[4]; /* those waits by length: under 10 us, 100 us, 1 ms, longer */
-    uint64_t sync_probe[4];            /* a wait 100 us long looks at the other CPU: thread off a core, on one, mid walk, mid cache fill */
-    uint64_t sync_phase[6];            /* a wait 1 ms long: the other CPU running (guest code or dispatcher), translating, in a helper,
-                                          waiting for acks itself, at the flush barrier; or its thread off a core */
+    /* The same waits by why (a TLBI; a page becoming code, settle_code_page), and what the CPU waited for was doing once the
+       wait was 100 us long, and 1 ms ([0], [1]): running (guest code or the dispatcher), translating, in a helper, waiting
+       for acks itself, at the flush barrier, ticking devices; its thread stopped in guest code (a fault on guest memory:
+       the host bringing a page back), stopped anywhere else (a lock, a fault in C). Its thread "running" may be off its
+       core all the same, waiting for one. */
+    uint64_t sync_src[2], sync_src_ticks[2];
+    uint64_t sync_look[2][8];
+    uint64_t sync_quiet;               /* waits HV_ACK_QUIET ended: the CPU waited for was translating or ticking */
+    uint64_t quiet_again;              /* lookups made again after one (a TLBI may have changed the page's mapping) */
     uint64_t dev_waits, dev_wait_ticks; /* device lock taken while another CPU held it */
     uint64_t tr_waits, tr_wait_ticks;   /* translation lock likewise */
     uint64_t words_inline, words_ool, words_pool; /* translated code size by part */
@@ -271,6 +277,7 @@ typedef struct HvPerCpu {
     uint64_t ran_user[1 << 10], ran_kernel[1 << 12];
     uint32_t drops_open;         /* CPUs that dropped entries of its TLB from outside and have not seen it leave its block since (hv_tlbi_drop_remote_va) */
     uint32_t ack_waiters;        /* CPUs asleep in hv_cpu_sync waiting for ack_seq to move (HV_SYNC_WAIT) */
+    uint32_t quiet_skips;        /* HV_ACK_QUIET: waits for it others gave up because it was quiet (hv_cpu_quiet) */
     uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
     uint64_t walk_page[8];       /* the page walk k (walk_seq 2k -> 2k+1) fills, at [k % 8]; HV_WALK_ANY: a process switch */
     uint32_t ijc_seq;            /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
@@ -312,7 +319,7 @@ typedef struct HvHot {
 #define HV_HOT_PIECE (256u * 1024) /* words: the parts of a block reach each other within it */
 
 enum { HV_WAKE_POSTED = 1, HV_WAKE_ASLEEP = 2 };
-enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
+enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH, HV_PHASE_TICK };
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
 #define HV_REQ_IJC_RESET 2u /* drop the branch cache (code changed) */
 #define HV_REQ_SITES 4u     /* drop its sites (HvCpu.sites) */
@@ -595,7 +602,7 @@ int hv_ic_ivau_drops(void);
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
 enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_JITSEGS, HV_K_FASTEXC, HV_K_REGIONS, HV_K_STACK, HV_K_SITES,
-    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_KSTACK, HV_K_NOCOPIES, HV_K_SHORTEXITS, HV_K_IJCWAY1, HV_K_HOTSIGNAL, HV_K_HOTFULLSEG, HV_K_KSITES, HV_K_SITESTACK, HV_K_COUNT };
+    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_KSTACK, HV_K_NOCOPIES, HV_K_SHORTEXITS, HV_K_IJCWAY1, HV_K_HOTSIGNAL, HV_K_HOTFULLSEG, HV_K_KSITES, HV_K_SITESTACK, HV_K_ACKQUIET, HV_K_COUNT };
 /* HV_GSITES, a sum of: what has a site (HvCpu.sites) as single loads do with HV_SITES. */
 /* PLAIN: groups (those of the two above) have one outside HV_REGIONS too, with HV_GROUPS alone. */
 enum { HV_GSITES_LOAD_GROUPS = 1, HV_GSITES_STORE_GROUPS = 2, HV_GSITES_STORES = 4, HV_GSITES_PAIRS = 8, HV_GSITES_PLAIN = 16 };
@@ -661,6 +668,12 @@ uint64_t hv_cpu_post_ijc_page(HvCpu *target, uint64_t v);
 void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v);
 /* Wait until target has done everything up to seq (or is parked, and will before it runs). */
 void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq);
+extern __thread int hv_sync_src; /* why this thread's hv_cpu_sync waits, for --stats: 0 a TLBI, 1 a page becoming code */
+/* HV_ACK_QUIET: around work in the dispatcher that holds no translation another CPU's TLBI could make stale (translating
+   a block, ticking devices), a CPU is quiet: others need not wait for its ack. hv_cpu_quiet returns what to pass to
+   hv_cpu_loud, which returns whether a wait was given up meanwhile (then what was looked up before must be again). */
+uint32_t hv_cpu_quiet(HvCpu *cpu);
+int hv_cpu_loud(HvCpu *cpu, uint32_t was);
 /* The owner: do what other CPUs asked. */
 void hv_cpu_process_requests(HvCpu *cpu);
 void hv_cpu_ack_wake(HvCpu *cpu);

@@ -25,7 +25,7 @@ static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT], hv_no_fast_resume;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC", "HV_REGIONS", "HV_STACK", "HV_SITES",
-    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES", "HV_SHORT_EXITS", "HV_IJC_WAY1", "HV_HOT_SIGNAL", "HV_HOT_FULLSEG", "HV_KSITES", "HV_SITE_STACK"};
+    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES", "HV_SHORT_EXITS", "HV_IJC_WAY1", "HV_HOT_SIGNAL", "HV_HOT_FULLSEG", "HV_KSITES", "HV_SITE_STACK", "HV_ACK_QUIET"};
 
 /* Waiting and waking (dispatch.c, wait_for_interrupt): what the environment does not set. */
 static void wait_knobs_init(void) {
@@ -58,7 +58,7 @@ int hv_knob_set(HvMachine *m, const char *name, int value) {
     for (int i = 0; i < HV_K_COUNT; i++)
         if (!strcmp(name, hv_knob_names[i])) {
             hv_knob[i] = value;
-            if ((i >= HV_K_WFI_EXACT && i <= HV_K_VBLANK_DUE) || i == HV_K_PHASES || i == HV_K_HOTSIGNAL) return 1; /* waiting and waking, and sampling: nothing translated depends on these */
+            if ((i >= HV_K_WFI_EXACT && i <= HV_K_VBLANK_DUE) || i == HV_K_PHASES || i == HV_K_HOTSIGNAL || i == HV_K_ACKQUIET) return 1; /* waiting and waking, and sampling: nothing translated depends on these */
             __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
             hv_machine_kick_all(m);
             return 1;
@@ -148,6 +148,9 @@ static int init_rest(HvMachine *m) {
     if (getenv("HV_KSTACK")) hv_knob[HV_K_KSTACK] = atoi(getenv("HV_KSTACK"));
     /* HV_KSITES: the kernel's loads and stores remember their page too (HvCpu.ksites), a sum of HV_KSITES_* (15: all). Off: unmeasured. */
     if (getenv("HV_KSITES")) hv_knob[HV_K_KSITES] = atoi(getenv("HV_KSITES"));
+    /* HV_ACK_QUIET=1: a CPU translating a block (with the waits for the host to bring code or the JIT region back, and for
+       the lock to publish it) or ticking devices is quiet: a TLBI or a page becoming code need not wait for its ack. If one
+       did not, it looks the block up again (hv_cpu_quiet, hv_cpu_loud; test_ackquiet). Off: unmeasured. */
     /* HV_SITE_STACK: sites off SP (1) and x29 (2) are a part of their own (HV_SITES_STACK_READ). Off: unmeasured. */
     if (getenv("HV_SITE_STACK")) hv_knob[HV_K_SITESTACK] = atoi(getenv("HV_SITE_STACK"));
     if (getenv("HV_STACK")) hv_knob[HV_K_STACK] = atoi(getenv("HV_STACK"));
@@ -354,6 +357,44 @@ void hv_cpu_process_requests(HvCpu *cpu) {
     ack_wake(p);
 }
 
+/* For --stats: what target is doing (HvStats.sync_look). Its thread state, then where it stopped if it did. */
+static int sync_look(HvMachine *m, HvPerCpu *t) {
+    thread_basic_info_data_t ti;
+    mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+    if (!t->thread || thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) != KERN_SUCCESS || ti.run_state == TH_STATE_RUNNING)
+        return __atomic_load_n(&t->phase, __ATOMIC_RELAXED) % 6;
+    arm_thread_state64_t st;
+    mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(t->thread, ARM_THREAD_STATE64, (thread_state_t)&st, &n) != KERN_SUCCESS) return 7;
+    uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(st), base = (uintptr_t)m->jit.base;
+    return pc >= base && pc < base + m->jit.capacity * 4 ? 6 : 7;
+}
+
+__thread int hv_sync_src;
+
+uint32_t hv_cpu_quiet(HvCpu *cpu) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!hv_knob[HV_K_ACKQUIET] || !p || !__atomic_load_n(&p->tlb_live, __ATOMIC_RELAXED)) return ~0u;
+    uint32_t was = __atomic_load_n(&p->quiet_skips, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&p->tlb_live, 0, __ATOMIC_SEQ_CST);
+    ack_wake(p);
+    return was;
+}
+
+/* A waiter gives up only after it has counted in quiet_skips and then still found tlb_live 0 (hv_cpu_sync): so its count
+   comes before tlb_live goes back to 1 here, and is seen below. Then what came in is done now (the caller drops what it
+   looked up); else not before the dispatcher's next turn: an ack here would tell a waiter that is still waiting that the
+   TLBI is over for this CPU, which may yet use what it looked up before (that one ran old code in test_ackquiet). */
+int hv_cpu_loud(HvCpu *cpu, uint32_t was) {
+    HvPerCpu *p = cpu->pc_state;
+    if (was == ~0u) return 0;
+    __atomic_store_n(&p->tlb_live, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&p->quiet_skips, __ATOMIC_SEQ_CST) == was) return 0;
+    hv_cpu_process_requests(cpu);
+    if (cpu->m->stats_interval) cpu->m->stats.quiet_again++;
+    return 1;
+}
+
 void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
     HvPerCpu *t = target->pc_state, *s = self ? self->pc_state : NULL;
     HvMachine *mm = target->m;
@@ -367,23 +408,21 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
     for (uint32_t spins = 0;; spins++) {
         uint64_t ack = __atomic_load_n(&t->ack_seq, __ATOMIC_ACQUIRE);
         if (ack >= seq) break;
-        if (!probed && !(spins & 63) && mach_absolute_time() - t0 >= 2400) { /* 100 us: what is it doing? */
-            probed = 1;
-            thread_basic_info_data_t ti;
-            mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
-            int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
-            mm->stats.sync_probe[on ? 1 : 0]++;
-            if (__atomic_load_n(&t->walk_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[2]++;
-            if (__atomic_load_n(&t->ijc_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[3]++;
+        /* What is it doing at 100 us, and at 1 ms? (Asleep below, a turn is up to 100 us: looked at every turn from then.) */
+        if (!probed_long && (spins >= 64 || !(spins & 15))) {
+            uint64_t dt = mach_absolute_time() - t0;
+            if (!probed && dt >= 2400) probed = 1, mm->stats.sync_look[0][sync_look(mm, t)]++;
+            if (probed && dt >= 24000) probed_long = 1, mm->stats.sync_look[1][sync_look(mm, t)]++;
         }
-        if (probed && !probed_long && !(spins & 63) && mach_absolute_time() - t0 >= 24000) { /* 1 ms */
-            probed_long = 1;
-            thread_basic_info_data_t ti;
-            mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
-            int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
-            mm->stats.sync_phase[on ? __atomic_load_n(&t->phase, __ATOMIC_RELAXED) % 5 : 5]++;
+        if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) { /* parked: it does the work before it runs again */
+            if (!hv_knob[HV_K_ACKQUIET] || !__atomic_load_n(&t->active, __ATOMIC_SEQ_CST)) break;
+            /* Maybe only quiet (hv_cpu_quiet): counted first, so it sees this once it is not. */
+            __atomic_add_fetch(&t->quiet_skips, 1, __ATOMIC_SEQ_CST);
+            if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) {
+                if (mm->stats_interval) __atomic_add_fetch(&mm->stats.sync_quiet, 1, __ATOMIC_RELAXED);
+                break;
+            }
         }
-        if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) break; /* parked: it does the work before it runs again */
         if (self) hv_cpu_process_requests(self);
         if (sleep && spins >= 64) {
             __atomic_add_fetch(&t->ack_waiters, 1, __ATOMIC_SEQ_CST);
@@ -407,6 +446,8 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
         mm->stats.sync_ticks += dt;
         mm->stats.sync_len[b]++;
         mm->stats.sync_len_ticks[b] += dt;
+        mm->stats.sync_src[hv_sync_src & 1]++;
+        mm->stats.sync_src_ticks[hv_sync_src & 1] += dt;
     }
 }
 
