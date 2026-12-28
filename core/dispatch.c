@@ -1141,8 +1141,8 @@ static void print_stats(HvCpu *cpu, int force) {
             for (uint32_t i = 0; i < HV_HOT_MAX; i++) live += m->hots[i].b != NULL;
             __typeof__(m->hot_stats) h = m->hot_stats;
             double n = (double)(h.samples - was.samples) + 1e-9;
-            fprintf(stderr, "  hot code: %.0f%% of %.0f samples in it, %.0f%% in other blocks, CPUs stopped for %llu; translated again %llu (%u of them now), entries in use %u for reads %u for writes; since the start: accesses left without one %llu, entries taken back %llu, no room %llu, not mapped then %llu, exits moved %llu\n",
-                    100 * (double)(h.hot - was.hot) / n, n, 100 * (double)(h.cold - was.cold) / n, (unsigned long long)(h.looks - was.looks), (unsigned long long)h.made, live, of[0], of[1], (unsigned long long)h.no_site,
+            fprintf(stderr, "  hot code: %.0f%% of %.0f samples in it, %.0f%% in other blocks, CPUs stopped for %llu (by a signal %llu); translated again %llu (%u of them now), entries in use %u for reads %u for writes; since the start: accesses left without one %llu, entries taken back %llu, no room %llu, not mapped then %llu, exits moved %llu\n",
+                    100 * (double)(h.hot - was.hot) / n, n, 100 * (double)(h.cold - was.cold) / n, (unsigned long long)(h.looks - was.looks), (unsigned long long)(h.signalled - was.signalled), (unsigned long long)h.made, live, of[0], of[1], (unsigned long long)h.no_site,
                     (unsigned long long)h.taken_back, (unsigned long long)h.no_room, (unsigned long long)h.retry, (unsigned long long)h.moved);
             was = h;
         }
@@ -1371,11 +1371,13 @@ static void stop_the_world(HvCpu *cpu) {
 
 int hv_run(HvCpu *cpu) {
     if (cpu->pc_state) cpu->pc_state->thread = mach_thread_self();
+    hv_hot_thread(cpu, 1);
     hv_big_lock(cpu->m);
     hv_fp_enter(cpu);
     int r = run(cpu, 0);
     hv_fp_leave(cpu);
     hv_big_unlock(cpu->m);
+    hv_hot_thread(cpu, 0);
     return r;
 }
 

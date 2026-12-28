@@ -2,6 +2,7 @@
 // HvCpu.sites are; and all of it while the guest's page tables change, code is written, segments are taken back and everything is flushed.
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -90,8 +91,15 @@ static HvBlock *block(uint64_t va) {
 static void sample(const uint32_t *where, uint64_t va) { cpu[0].pc = va, hv_hot_sampled(&cpu[0], where, 0); }
 static int second(const HvBlock *b) { return (size_t)(b->code - m.jit.base) % m.jit.seg_words < m.jit.arena; }
 
+/* A stack of its own for signals, as hv_vm_prepare_cpu_thread gives a CPU's thread: only then is a look a signal (HV_HOT_SIGNAL). */
+static void own_stack(void) {
+    stack_t ss = {.ss_sp = malloc(1u << 16), .ss_size = 1u << 16, .ss_flags = 0};
+    if (!ss.ss_sp || sigaltstack(&ss, NULL)) check(0, "a stack for signals", 0);
+}
+static int with_stack;
 static void *runner(void *arg) {
     int i = (int)(intptr_t)arg;
+    if (with_stack) own_stack();
     while (!atomic_load(&stop)) {
         int ok = go(i, VA, 20);
         if (!ok || cpu[i].x[0] != sum()) { atomic_store(&stop, 1); check(0, "the sum, or how it ended", (long long)cpu[i].x[0]); }
@@ -121,8 +129,10 @@ static void loop_code(void) {
     };
     memcpy(at(LOOP), c, sizeof c);
 }
-static void sampler_test(void) {
+static void sampler_test(int signals) {
     pthread_t th;
+    uint64_t sig0 = m.hot_stats.signalled;
+    hv_knob[HV_K_HOTSIGNAL] = signals != 0;
     fresh(1000000);
     loop_code();
     atomic_store(&stop, 0);
@@ -148,6 +158,10 @@ static void sampler_test(void) {
     was = m.hot_stats.samples - was, looks = m.hot_stats.looks - looks;
     check(was > 100 && looks && looks * 8 < was, "seldom stopped once all is translated again", (long long)(looks * 1000 / (was + 1)));
     atomic_store(&stop, 1), pthread_join(th, NULL);
+    /* 1: looks are signals; -1: the knob is on, but the thread has no stack for them: it is stopped as before; 0: the knob is off. */
+    uint64_t sig = m.hot_stats.signalled - sig0;
+    check(signals > 0 ? sig > 0 : !sig, signals > 0 ? "the looks were signals" : "no signal without a stack of its own", (long long)sig);
+    hv_knob[HV_K_HOTSIGNAL] = 0;
 }
 
 int main(void) {
@@ -213,13 +227,20 @@ int main(void) {
     check(none == HV_SITES && !m.nhot_slots, "nothing is left after every segment went", none);
     check(go(0, VA, 1) && cpu[0].x[0] == sum(), "the program after that too", 1);
 
-    sampler_test();
+    sampler_test(0);
+    sampler_test(-1);
+    own_stack(); /* this thread's from now on */
+    sampler_test(1);
+    sampler_test(0); /* and the knob off: stopped, stack or not */
 
     /* All at once. The data page moves between two; the one left is spoiled once both CPUs have done the TLBI. */
     uint64_t made = 0, moves = 0, gone = 0;
-    for (int anyva = 0; anyva < 3; anyva++) {
+    for (int round = 0; round < 6; round++) {
+        int anyva = round % 3;
         hv_knob[HV_K_ANYVA] = anyva;
         fresh(1);
+        with_stack = round >= 3, hv_knob[HV_K_HOTSIGNAL] = with_stack; /* the second three, with signals */
+        uint64_t sig0 = m.hot_stats.signalled;
         uint64_t made0 = m.hot_stats.made, gone0 = m.hot_stats.gone;
         atomic_store(&stop, 0);
         pthread_t th[3];
@@ -250,7 +271,9 @@ int main(void) {
         atomic_store(&stop, 1);
         for (int i = 0; i < 3; i++) pthread_join(th[i], NULL);
         made += m.hot_stats.made - made0, gone += m.hot_stats.gone - gone0;
+        if (with_stack) check(m.hot_stats.signalled > sig0, "signals in the race", anyva);
     }
+    hv_knob[HV_K_HOTSIGNAL] = 0;
     check(made > 100 && moves > 50 && gone, "second translations made in the race", (long long)made);
     printf("hot code: %d checks, %d failures; in the race %llu second translations (%llu taken back with their segment), %llu TLBIs\n", checks, failures, (unsigned long long)made,
            (unsigned long long)gone, (unsigned long long)moves);

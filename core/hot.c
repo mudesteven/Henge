@@ -21,6 +21,7 @@
    may have them. The old code goes on using them too, which costs misses and nothing else (reads and writes stay apart).  */
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <signal.h>
 #include <string.h>
 
 #include "dispatch.h"
@@ -166,6 +167,58 @@ void hv_hot_evicted(HvMachine *m, uint32_t seg) {
     counts_reset(m);
 }
 
+/* HV_HOT_SIGNAL=1: a look is a signal the CPU's own thread takes where it is, which notes its pc. thread_get_state stops the
+   thread until the kicker, which may wait for a core, has its state. On the iPad (g1 apps, 2026-12-27, % of a CPU) HV_HOT=4
+   with HV_NO_COPIES=1 against neither: waiting for TLBI acks 16.6 against 8.9, most of the difference in waits over 1 ms;
+   for a code-cache flush's stop 8.5 against 3.4; stopped or blocked in C, which is not a lock it counts, 10.0 against 3.5.
+   Only in the intervals with looks (40-50 a second); so, it seems, others waiting for a CPU held stopped. Only a thread with
+   a stack of its own for signals takes one (hv_vm_prepare_cpu_thread): while a block runs, SP holds the guest's. */
+#define HV_LOOK_SIGNAL SIGUSR2
+static __thread HvPerCpu *look_self;
+static __thread const uint32_t *look_lo, *look_hi;
+static int look_ok;
+
+static void on_look(int sig, siginfo_t *info, void *ctx) {
+    (void)sig, (void)info;
+    HvPerCpu *p = look_self;
+    if (!p) return;
+    const ucontext_t *uc = ctx;
+    const uint32_t *pc = (const uint32_t *)(uintptr_t)arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+    if (pc >= look_lo && pc < look_hi) __atomic_store_n(&p->hot_pc, (uint64_t)(uintptr_t)pc, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->hot_due, 1, __ATOMIC_RELAXED); /* after hot_pc, as hv_hot_sample has it */
+}
+
+static void look_install(void) {
+    struct sigaction was, sa = {.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART};
+    sa.sa_sigaction = on_look;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(HV_LOOK_SIGNAL, NULL, &was) != 0 || (!(was.sa_flags & SA_SIGINFO) && was.sa_handler != SIG_DFL)) return; /* someone else's */
+    look_ok = sigaction(HV_LOOK_SIGNAL, &sa, NULL) == 0;
+}
+
+void hv_hot_thread(HvCpu *cpu, int on) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p) return;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, HV_LOOK_SIGNAL);
+    if (!on) {
+        __atomic_store_n(&p->hot_sig, 0, __ATOMIC_SEQ_CST);
+        if (look_self == p) pthread_sigmask(SIG_BLOCK, &set, NULL), look_self = NULL;
+        return;
+    }
+    stack_t ss;
+    if (sigaltstack(NULL, &ss) != 0 || (ss.ss_flags & SS_DISABLE) || ss.ss_size < MINSIGSTKSZ) return;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, look_install);
+    if (!look_ok) return;
+    look_lo = cpu->m->jit.base, look_hi = cpu->m->jit.base + cpu->m->jit.capacity;
+    look_self = p; /* the handler's first use of these is not their first */
+    p->hot_thread = pthread_self();
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+    __atomic_store_n(&p->hot_sig, 1, __ATOMIC_RELEASE);
+}
+
 void hv_hot_sample(HvMachine *m) {
     static int last;
     for (int k = 1; k <= m->ncpus; k++) {
@@ -179,6 +232,13 @@ void hv_hot_sample(HvMachine *m) {
             arm_thread_state64_t st;
             mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
             m->hot_stats.looks++;
+            if (hv_knob[HV_K_HOTSIGNAL] && __atomic_load_n(&p->hot_sig, __ATOMIC_ACQUIRE) && pthread_kill(p->hot_thread, HV_LOOK_SIGNAL) == 0) {
+                m->hot_stats.signalled++;
+                uint32_t back = __atomic_load_n(&p->hot_back, __ATOMIC_RELAXED);
+                __atomic_store_n(&p->hot_back, back < HOT_REST * 4 ? back * 2 + 1 : back, __ATOMIC_RELAXED);
+                p->hot_rest = back;
+                return; /* hot_due: on_look, once it has the pc */
+            }
             if (thread_get_state(p->thread, ARM_THREAD_STATE64, (thread_state_t)&st, &n) != KERN_SUCCESS) return;
             const uint32_t *pc = (const uint32_t *)(uintptr_t)arm_thread_state64_get_pc(st);
             if (pc >= m->jit.base && pc < m->jit.base + m->jit.capacity) __atomic_store_n(&p->hot_pc, (uint64_t)(uintptr_t)pc, __ATOMIC_RELAXED);
