@@ -145,6 +145,28 @@ int main(void) {
     want(HV_MR_NONE, 0, 0, 0, "every page is known");
     hv_knob[HV_K_MEMSTAT] = 0;
 
+    /* HV_JIT_CAP lowered (memory pressure A/B): the code cache beyond it is zeroed at the flush, and only then. */
+    {
+        uint32_t *far = m.jit.base + (12u << 20) / 4, *near = m.jit.base + (6u << 20) / 4, w = 0xd503201f;
+        hv_jit_write(&m.jit, far, &w, 4), hv_jit_write(&m.jit, near, &w, 4), hv_jit_finish(&m.jit, far, 1);
+        hv_knob[HV_K_JITCAP] = 8; /* MB of 16 */
+        hv_flush_blocks(&m);
+        check(*far == 0 && *near == w && m.jit_clean == (8u << 20) / 4, "beyond the cap, zeros; below it, untouched");
+        go(80);
+        hv_jit_write(&m.jit, far, &w, 4), hv_jit_finish(&m.jit, far, 1);
+        hv_flush_blocks(&m);
+        check(*far == w, "zeroed once, not at every flush");
+        hv_knob[HV_K_JITCAP] = 0;
+        hv_flush_blocks(&m);
+        check(*far == w && m.jit_clean == m.jit.capacity, "the cap raised: nothing zeroed");
+        hv_knob[HV_K_JITCAP] = 4;
+        hv_flush_blocks(&m);
+        check(*far == 0 && *near == 0, "and lowered again: all beyond it");
+        hv_knob[HV_K_JITCAP] = 0;
+        hv_flush_blocks(&m);
+        go(80);
+    }
+
     /* Where the time goes: a program that misses the TLB all the time. */
     check(hv_phases_kind_at((const void *)hv_tlb_refill) != NULL && hv_phases_kind_at((const void *)main) == NULL, "functions are told apart");
     static HvStats last;
@@ -159,7 +181,10 @@ int main(void) {
     check(hv_phases_samples() > 20, "samples were taken");
     hv_stats_collect(&m);
     hv_phases_report(&m, &m.stats, &last, 0.3);
-    double st[HV_PHASES_HOSTS], no_core;
+    double st[HV_PHASES_HOSTS], no_core, foot, dec_ours, dec_all;
+    int pressure;
+    hv_phases_last_memory(&foot, &dec_ours, &dec_all, &pressure);
+    check(foot > 1 && dec_ours >= 0 && dec_all >= 0 && (pressure == 1 || pressure == 2 || pressure == 4), "the host's memory, told");
     hv_phases_last_states(st, &no_core);
     printf("  ready %.1f, held %.1f, suspended %.1f, waiting %.1f, uninterruptibly %.1f %% of a CPU; on no core %.1f%%\n", st[0], st[1], st[2], st[3], st[4], no_core);
     check(st[0] > 50 && st[1] + st[2] < 5 && no_core >= 0 && no_core <= 100, "running, by the host's thread state");

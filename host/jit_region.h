@@ -55,6 +55,10 @@ void hv_jit_finish_branch(HvJitRegion *region, uint32_t *word);
 /* After rewriting single words with hv_jit_write while no CPU runs translated code: one barrier for all of them, not
    one per word (an eviction can undo hundreds of thousands of chained exits). */
 void hv_jit_finish_words(HvJitRegion *region, uint32_t *const *words, size_t n);
+/* Zeros over code nothing will run before it is written there anew (the region beyond HV_JIT_CAP, after a flush): what
+   iOS's compressor keeps for next to nothing, where old code would be kept compressed. No instruction-cache work: the
+   next code written there is finished as it is written. */
+void hv_jit_discard(HvJitRegion *region, uint32_t *start, size_t words);
 /* Debugging (HV_JIT_POISON): zero `words` instructions at start (an executable address), so running them faults. */
 void hv_jit_poison(HvJitRegion *region, uint32_t *start, size_t words);
 

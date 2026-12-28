@@ -94,6 +94,11 @@ void hv_flush_blocks(HvMachine *m) {
     for (int i = 0; i < HV_JIT_MAX_SEGS; i++) m->seg_slots_len[i] = 0;
     for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
+    /* HV_JIT_CAP lowered: what is beyond it is zeroed once, so it costs iOS nothing to keep (memory pressure A/B: the
+       old code there would stay in the compressor). Every CPU is stopped; nothing leads there any more. */
+    size_t cap = m->jit.limit && m->jit.limit < m->jit.capacity ? m->jit.limit : m->jit.capacity, clean = m->jit_clean ? m->jit_clean : m->jit.capacity;
+    if (cap < clean) hv_jit_discard(&m->jit, m->jit.base + cap, clean - cap);
+    m->jit_clean = cap;
     hv_jit_layout(m); /* after the limit: segments of what is used; empties it */
     /* HV_JIT_POISON: nothing old is left to run, so a stale pointer faults where it is used. */
     m->gen_checks = poison_on();

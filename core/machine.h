@@ -328,6 +328,7 @@ typedef struct HvMachine {
     int nmmio;
 
     HvJitRegion jit;
+    size_t jit_clean;            /* words from here to the region's end hold no code (zeros); 0: all of it, never used */
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;

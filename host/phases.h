@@ -15,6 +15,9 @@ uint64_t hv_phases_samples(void);
    time between two samples running or ready that a thread was on no core. */
 #define HV_PHASES_HOSTS 6
 void hv_phases_last_states(double state[HV_PHASES_HOSTS], double *no_core);
+/* Tests: of the last report's memory line, our footprint (MB; -1: not told), our pages decompressed a second, the
+   device's, and the pressure level (1 normal, 2 warning, 4 critical; -1: not told). */
+void hv_phases_last_memory(double *footprint_mb, double *task_decompressions_per_s, double *device_decompressions_per_s, int *pressure);
 const char *hv_phases_kind_at(const void *pc);
 
 #endif

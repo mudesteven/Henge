@@ -10,8 +10,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <TargetConditionals.h>
 #include <sys/resource.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 
 #include "dispatch.h"
 #include "exception.h"
@@ -312,6 +317,70 @@ static void cpu_time(HvMachine *m, double *user, double *sys) {
     }
 }
 
+/* How short of memory the host is, our task's part and the whole device's: a page touched again after iOS compressed it
+   (or swapped it out, iPadOS's swap) is a fault, and a thread may wait out the rest of the system's paging there
+   ("waiting" or "waiting uninterruptibly" above). Rates are since the last report with this line. */
+static struct {
+    int ok;
+    double footprint_mb, compressed_mb, available_mb, task_decompressions, task_faults, task_pageins;
+    double free_mb, compressor_mb, compressor_holds_mb, decompressions, compressions, swapins, swapouts;
+    int pressure;
+} mem;
+static void memory_line(void) {
+    static uint64_t d0, c0, si0, so0, t0;
+    static uint32_t td0, tf0, tp0;
+    static int had;
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    int have_vi = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS;
+    int have_dec = have_vi && n >= TASK_VM_INFO_REV5_COUNT;
+    task_events_info_data_t ev;
+    mach_msg_type_number_t ne = TASK_EVENTS_INFO_COUNT;
+    int have_ev = task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&ev, &ne) == KERN_SUCCESS;
+    vm_statistics64_data_t hs;
+    mach_msg_type_number_t nh = HOST_VM_INFO64_COUNT;
+    mach_port_t host = mach_host_self();
+    int have_hs = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&hs, &nh) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), host);
+    vm_size_t page = vm_kernel_page_size;
+    int level = -1;
+    size_t ln = sizeof level;
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &ln, NULL, 0) != 0) level = -1;
+    uint64_t t = mach_absolute_time();
+    double mb = 1.0 / (1 << 20), per = had && t > t0 ? 24e6 / (double)(t - t0) : 0; /* 24 MHz */
+    t0 = t;
+    mem.ok = have_vi;
+    mem.footprint_mb = have_vi ? vi.phys_footprint * mb : 0, mem.compressed_mb = have_vi ? vi.compressed * mb : 0;
+    mem.available_mb = -1;
+#if TARGET_OS_IPHONE
+    mem.available_mb = os_proc_available_memory() * mb;
+#endif
+    mem.task_decompressions = have_dec && had ? (uint32_t)((uint32_t)vi.decompressions - td0) * per : 0;
+    mem.task_faults = have_ev && had ? (uint32_t)((uint32_t)ev.faults - tf0) * per : 0;
+    mem.task_pageins = have_ev && had ? (uint32_t)((uint32_t)ev.pageins - tp0) * per : 0;
+    mem.free_mb = have_hs ? (double)hs.free_count * page * mb : 0;
+    mem.compressor_mb = have_hs ? (double)hs.compressor_page_count * page * mb : 0;
+    mem.compressor_holds_mb = have_hs ? (double)hs.total_uncompressed_pages_in_compressor * page * mb : 0;
+    mem.decompressions = have_hs && had ? (hs.decompressions - d0) * per : 0, mem.compressions = have_hs && had ? (hs.compressions - c0) * per : 0;
+    mem.swapins = have_hs && had ? (hs.swapins - si0) * per : 0, mem.swapouts = have_hs && had ? (hs.swapouts - so0) * per : 0;
+    mem.pressure = level;
+    if (have_dec) td0 = (uint32_t)vi.decompressions;
+    if (have_ev) tf0 = (uint32_t)ev.faults, tp0 = (uint32_t)ev.pageins;
+    if (have_hs) d0 = hs.decompressions, c0 = hs.compressions, si0 = hs.swapins, so0 = hs.swapouts;
+    had = 1;
+    fprintf(stderr, "phases: memory: ours %.0f MB (%.0f MB of it compressed), %.0f pages/s decompressed%s, faults %.0f/s, page-ins %.0f/s; available before iOS closes us ",
+            mem.footprint_mb, mem.compressed_mb, mem.task_decompressions, have_dec ? "" : " (not told)", mem.task_faults, mem.task_pageins);
+    if (mem.available_mb >= 0) fprintf(stderr, "%.0f MB", mem.available_mb);
+    else fprintf(stderr, "(not told)");
+    fprintf(stderr, "; the device: free %.0f MB, the compressor %.0f MB holding %.0f MB, pages/s decompressed %.0f compressed %.0f swapped in %.0f out %.0f; pressure level %d (1 normal, 2 warning, 4 critical)\n",
+            mem.free_mb, mem.compressor_mb, mem.compressor_holds_mb, mem.decompressions, mem.compressions, mem.swapins, mem.swapouts, mem.pressure);
+}
+
+void hv_phases_last_memory(double *footprint_mb, double *task_decompressions_per_s, double *device_decompressions_per_s, int *pressure) {
+    *footprint_mb = mem.ok ? mem.footprint_mb : -1, *task_decompressions_per_s = mem.task_decompressions;
+    *device_decompressions_per_s = mem.decompressions, *pressure = mem.pressure;
+}
+
 void hv_phases_report(HvMachine *m, const HvStats *now, const HvStats *last, double dt) {
     static int on;
     static double user0, sys0, all0;
@@ -371,6 +440,7 @@ void hv_phases_report(HvMachine *m, const HvStats *now, const HvStats *last, dou
             fprintf(stderr, "%s +%#lx%s%s %.1f [%s]", i ? ";" : "", (unsigned long)stop[i].start, name ? " " : "", name ? name : "", stop[i].n * per, host_names[stop[i].kind < HOSTS ? stop[i].kind : HOST_OTHER]);
         }
         fprintf(stderr, "\n");
+        memory_line();
         qsort(top, TOPS, sizeof top[0], by_count);
         fprintf(stderr, "phases: most in these functions (offset in the app%s):", "");
         for (int i = 0; i < 16 && top[i].n; i++) {
