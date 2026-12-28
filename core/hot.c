@@ -245,7 +245,10 @@ void hv_hot_sample(HvMachine *m) {
                 p->hot_rest = back;
                 return; /* hot_due: on_look, once it has the pc */
             }
-            if (thread_get_state(p->thread, ARM_THREAD_STATE64, (thread_state_t)&st, &n) != KERN_SUCCESS) return;
+            __atomic_store_n(&p->hot_held, 1, __ATOMIC_RELAXED);
+            kern_return_t got = thread_get_state(p->thread, ARM_THREAD_STATE64, (thread_state_t)&st, &n);
+            __atomic_store_n(&p->hot_held, 0, __ATOMIC_RELAXED);
+            if (got != KERN_SUCCESS) return;
             const uint32_t *pc = (const uint32_t *)(uintptr_t)arm_thread_state64_get_pc(st);
             if (pc >= m->jit.base && pc < m->jit.base + m->jit.capacity) __atomic_store_n(&p->hot_pc, (uint64_t)(uintptr_t)pc, __ATOMIC_RELAXED);
             /* Back to HOT_REST by hv_hot_sampled if it was news. */

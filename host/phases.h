@@ -10,6 +10,11 @@
 void hv_phases_report(HvMachine *m, const HvStats *now, const HvStats *last, double dt); /* with each stats line; starts and stops it too */
 /* Tests: samples so far, and the kind a host PC in our own code is taken for (its name, or NULL). */
 uint64_t hv_phases_samples(void);
+/* Tests: of the last report, % of a CPU not idle by what the host had the thread doing: ready to run (or running), held by
+   HV_HOT's kicker for a look, suspended or stopped by another thread, waiting, waiting uninterruptibly, other; and % of the
+   time between two samples running or ready that a thread was on no core. */
+#define HV_PHASES_HOSTS 6
+void hv_phases_last_states(double state[HV_PHASES_HOSTS], double *no_core);
 const char *hv_phases_kind_at(const void *pc);
 
 #endif

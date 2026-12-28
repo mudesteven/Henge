@@ -50,6 +50,19 @@ static int run_at(uint64_t pc, uint64_t loops) {
     return hv_run(&cpu);
 }
 static void go(uint64_t loops) { check(run_at(PROG, loops) == HV_EXIT_HALT && cpu.esr_el1 >> 26 == 0x15, "the program ran to its SVC"); }
+/* Another thread holding the CPU's stopped most of the time, as thread_get_state does for a moment. */
+static volatile int stopping; /* 1: as anything might; 2: saying it is HV_HOT's kicker (hot_held) */
+static void *stopper(void *unused) {
+    (void)unused;
+    while (stopping) {
+        thread_act_t th = m.percpu[0].thread;
+        if (stopping == 2) __atomic_store_n(&m.percpu[0].hot_held, 1, __ATOMIC_SEQ_CST);
+        if (th && thread_suspend(th) == KERN_SUCCESS) usleep(3000), thread_resume(th);
+        __atomic_store_n(&m.percpu[0].hot_held, 0, __ATOMIC_SEQ_CST);
+        usleep(500);
+    }
+    return NULL;
+}
 static void *runner(void *loops) {
     run_at(PROG + 256, *(uint64_t *)loops); /* until it is halted */
     return NULL;
@@ -146,6 +159,23 @@ int main(void) {
     check(hv_phases_samples() > 20, "samples were taken");
     hv_stats_collect(&m);
     hv_phases_report(&m, &m.stats, &last, 0.3);
+    double st[HV_PHASES_HOSTS], no_core;
+    hv_phases_last_states(st, &no_core);
+    printf("  ready %.1f, held %.1f, suspended %.1f, waiting %.1f, uninterruptibly %.1f %% of a CPU; on no core %.1f%%\n", st[0], st[1], st[2], st[3], st[4], no_core);
+    check(st[0] > 50 && st[1] + st[2] < 5 && no_core >= 0 && no_core <= 100, "running, by the host's thread state");
+    for (int how = 1; how <= 2; how++) {
+        pthread_t s;
+        stopping = how;
+        pthread_create(&s, NULL, stopper, NULL);
+        usleep(300000);
+        hv_stats_collect(&m);
+        hv_phases_report(&m, &m.stats, &last, 0.3);
+        stopping = 0;
+        pthread_join(s, NULL);
+        hv_phases_last_states(st, &no_core);
+        printf("  stopped from outside (%d): ready %.1f, held %.1f, suspended %.1f, waiting %.1f, uninterruptibly %.1f %% of a CPU; on no core %.1f%%\n", how, st[0], st[1], st[2], st[3], st[4], no_core);
+        check(st[how == 1 ? 2 : 1] > 40 && st[0] < 50 && st[3] < 10, how == 1 ? "suspended from outside, and seen so" : "held for a look, and seen so");
+    }
     hv_knob[HV_K_PHASES] = 0;
     hv_phases_report(&m, &m.stats, &last, 0.3);
     hv_machine_halt(&m, HV_HALT_HOST);

@@ -278,6 +278,7 @@ typedef struct HvPerCpu {
     uint32_t hot_due;            /* its turn to be sampled: the block it goes on with after the kick */
     uint32_t hot_look;           /* the last sample was of code that runs a lot: worth finding out where exactly */
     uint32_t hot_rest, hot_back; /* the kicker's: turns until it may look again, and how many after the last look */
+    uint32_t hot_held;           /* HV_HOT's kicker has it stopped for a look (thread_get_state), for HV_PHASES */
     uint32_t hot_sig;            /* HV_HOT_SIGNAL: its thread takes HV_LOOK_SIGNAL on a stack of its own (hv_hot_thread), hot_thread */
     pthread_t hot_thread;
     uint32_t thread;             /* its host thread (mach_port_t), for --stats: is a CPU waited for running at all */
