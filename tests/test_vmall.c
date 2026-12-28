@@ -201,7 +201,32 @@ static void cases(int mode) {
         }
     }
 
-    /* 7. A user page as it was is still called, through the cache or not. */
+    /* 7. Many ids given out with no reset of the user half in between (a process dropped at each switch after a VMALLE1):
+       a code change still drops the targets of every process that has one in the page. */
+    {
+        reset();
+        uint64_t c3 = pa_of(ROOT_B) | 3ull << 48; /* a third process, B's tables */
+        warm(0, 1, "A, before");
+        for (int i = 0; i < 700; i++) {
+            vmalle1();
+            enter(SPACE_B);
+            uint64_t old = cpu.ttbr0_el1;
+            cpu.ttbr0_el1 = c3, hv_tlb_switch_user(&cpu, old, c3), hv_ijc_switch(&cpu);
+            enter(SPACE_A);
+        }
+        warm(0, 1, "A, after many ids");
+        enter(SPACE_B);
+        uint32_t *w = (uint32_t *)(void *)(ram + PAGE);
+        w[0] = 0xd2800004 | 9u << 5; /* mov x4, #9 */
+        hv_invalidate_code(&m, RAM + PAGE);
+        enter(SPACE_A);
+        check(call(0) == 9, "A, its called page's code changed, after many ids");
+        w[0] = 0xd2800004 | 1u << 5;
+        hv_invalidate_code(&m, RAM + PAGE);
+        check(call(0) == 1, "A, its called page's code changed back");
+    }
+
+    /* 8. A user page as it was is still called, through the cache or not. */
     reset();
     warm(0, 1, "A, before");
     vmalle1();

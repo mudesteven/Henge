@@ -424,6 +424,21 @@ static int page_global(HvPerCpu *p, uint64_t va, uint64_t npages) {
     return 0;
 }
 
+/* The ASIDs given ids since the user half was last reset, each once, and only those with an id now. Without resets at TLBIs
+   of everything (HV_VMALL_KEEP) the log would run over, and then a code change would drop every process's targets. */
+static void asid_log_compact(HvCpu *cpu) {
+    uint64_t seen[65536 / 64];
+    for (uint32_t i = 0; i < 65536 / 64; i++) seen[i] = 0;
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < cpu->nasid_log; k++) {
+        uint16_t a = cpu->asid_log[k];
+        if (!cpu->asid_cid[a] || seen[a >> 6] >> (a & 63) & 1) continue;
+        seen[a >> 6] |= 1ull << (a & 63);
+        cpu->asid_log[n++] = a;
+    }
+    cpu->nasid_log = n;
+}
+
 void hv_ijc_switch(HvCpu *cpu) {
     int asid = current_asid(cpu);
     ret_new(cpu, 0); /* a switch forgets the old process's returns: its frames miss once at worst */
@@ -452,6 +467,7 @@ void hv_ijc_switch(HvCpu *cpu) {
     }
     if (fresh) {
         if (cpu->m && cpu->m->stats_interval && fresh == 1) cpu->m->stats.cid_why[cpu->asid_cid[asid] ? 1 : 0]++;
+        if (cpu->nasid_log == HV_ASID_LOG && hv_knob[HV_K_VMALLKEEP]) asid_log_compact(cpu);
         cpu->asid_cid[asid] = fresh_cid(cpu);
         cpu->asid_base[asid] = base;
         cpu->cid_asid[cpu->asid_cid[asid]] = (uint16_t)asid;
