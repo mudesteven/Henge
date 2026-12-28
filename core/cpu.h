@@ -53,6 +53,14 @@ typedef struct HvSite { uint64_t page; int64_t addend; } HvSite;
    another site had the entry meanwhile: whether the entries are too few for what runs. by: whose each is, the number of the round in
    which it was given out. */
 typedef struct HvSiteStat { uint64_t misses, taken, drops; uint16_t by[HV_SITES]; } HvSiteStat;
+/* HV_KSITES: the same for the kernel (HvCpu.ksites), copies of entries of TLB tables 1 and 2 for pages of the kernel's half alone
+   (VA bit 55), so that what only drops user entries (a process switch, a TLBI of user pages) leaves them. Out of a load's reach
+   from the HvCpu: one ADD more before each. By table (1, then 2: PAN), each with its reads first. Dropped all at once, as the
+   user's are, by ksites_used and ksites_loose (hv_ksite_drop); everything that drops every site drops these too. */
+#define HV_KSITES_TABLE 1024
+#define HV_KSITES_READ 640
+#define HV_KSITES (2 * HV_KSITES_TABLE)
+#define HV_CPU_KSITES 0x406000
 
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
    the mapping is what it was with one comparison. Given the addend it gives the VA back. */
@@ -162,6 +170,8 @@ typedef struct HvCpu {
     /* HV_KSTACK: the same as stack_page for accesses off SP at EL1, by TLB table (1; 2, with PAN): a copy of a live write entry
        of that table. Entries of other pages coming and going leave it (hv_tlb_set). */
     HvSite kstack[2];        /* 0x5b0 */
+    uint64_t ksites_used;    /* 0x5d0: HV_KSITES, as sites_used and sites_loose are for sites */
+    uint64_t ksites_loose;   /* 0x5d8 */
     HvSite sites[HV_SITES] __attribute__((aligned(128))); /* 0x600 */
     /* 0x7c00: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing. Each entry (by its code,
@@ -184,6 +194,8 @@ typedef struct HvCpu {
     uint64_t group_stat[3];  /* refilled; failed again with no other refill since (at once, or its page went later); the refill was no use */
     uint64_t fill_seq;       /* light refills so far */
     uint64_t plain_pc;       /* the next block, if it is there, is to be one without groups (HV_BLOCK_PLAIN); or ~0 */
+    char ksites_pad[HV_CPU_KSITES - 0x405130];
+    HvSite ksites[HV_KSITES]; /* 0x406000: HV_KSITES */
 
     /* The rest is only touched by C. */
     struct HvMachine *m;
@@ -293,6 +305,7 @@ typedef struct HvCpu {
 #define HV_CPU_KSTACK      0x5b0
 #define HV_CPU_GROUP_THUNK 0x5a8
 #define HV_CPU_GROUP_TRY   0x405000
+#define HV_CPU_KSITES_USED 0x5d0
 #define HV_CPU_SITES       0x600
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
@@ -339,6 +352,8 @@ _Static_assert(offsetof(HvCpu, group_try) == HV_CPU_GROUP_TRY && offsetof(HvCpu,
 _Static_assert(offsetof(HvCpu, stack_addend) == HV_CPU_STACK_ADDEND, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sites_used) == HV_CPU_SITES_USED, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sites) == HV_CPU_SITES, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ksites) == HV_CPU_KSITES && offsetof(HvCpu, ksites_pad) == 0x405130 && offsetof(HvCpu, ksites_used) == HV_CPU_KSITES_USED, "HvCpu layout");
+_Static_assert(HV_CPU_KSITES % 4096 == 0 && HV_KSITES * sizeof(HvSite) <= 0x8000 && HV_CPU_KSITES >> 12 < 4096, "an ADD of the 4 KB, then a load");
 _Static_assert(offsetof(HvCpu, memstat) == HV_CPU_MEMSTAT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_r) == HV_CPU_TLB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_w) == HV_CPU_TLB + HV_TLB_W_OFF, "HvCpu layout");
@@ -455,7 +470,8 @@ static inline uint64_t hv_site_bits(uint64_t va, uint64_t span) {
     return bits;
 }
 
-static inline void hv_site_drop(HvCpu *cpu) {
+/* The user's sites (of table 0, which has user pages alone). */
+static inline void hv_usite_drop(HvCpu *cpu) {
     hv_stack_drop(cpu); /* HV_REQ_SITES: another CPU's drop of an entry may be under way, its tag gone and the stack's page not yet */
     if (!cpu->sites_used) return;
     for (int i = 0; i < HV_SITES; i++) cpu->sites[i].page = HV_TLB_INVALID;
@@ -464,15 +480,31 @@ static inline void hv_site_drop(HvCpu *cpu) {
     __atomic_store_n(&cpu->sites_loose, 0, __ATOMIC_RELEASE);
 }
 
+/* HV_KSITES: the kernel's (kernel pages of tables 1 and 2). */
+static inline void hv_ksite_drop(HvCpu *cpu) {
+    hv_stack_drop(cpu); /* as for the user's: HV_REQ_KSITES */
+    if (!cpu->ksites_used) return;
+    for (int i = 0; i < HV_KSITES; i++) cpu->ksites[i].page = HV_TLB_INVALID;
+    cpu->ksites_used = 0;
+    __atomic_store_n(&cpu->ksites_loose, 0, __ATOMIC_RELEASE);
+}
+
+static inline void hv_site_drop(HvCpu *cpu) {
+    hv_usite_drop(cpu);
+    hv_ksite_drop(cpu);
+}
+
 /* Put a whole entry at code: the addend into tlb_r whatever the tags (C reads it there), into tlb_w if stores may use it. */
 static inline void hv_tlb_set(HvCpu *cpu, uint32_t code, HvTlbEntry v) {
     uint64_t rt = hv_tlb_tag(cpu->tlb_r[code].tag), wt = hv_tlb_tag(cpu->tlb_w[code].tag), was = rt != HV_TLB_INVALID ? rt : wt;
-    if (code < HV_TLB_SIZE && cpu->sites_used && was != HV_TLB_INVALID &&
+    int user = code < HV_TLB_SIZE; /* else HV_KSITES: only kernel pages are copied there */
+    if ((user ? cpu->sites_used : cpu->ksites_used && ((was + HV_TLB_ADJ) >> 55 & 1)) && was != HV_TLB_INVALID &&
         ((rt != HV_TLB_INVALID && rt != v.read_tag) || (wt != HV_TLB_INVALID && wt != v.write_tag) || cpu->tlb_r[code].addend != v.addend)) {
         uint64_t other = v.read_tag != HV_TLB_INVALID ? v.read_tag : v.write_tag; /* neither: cleared, or now for execution only */
-        if (other == HV_TLB_INVALID || other == was) hv_site_drop(cpu);
+        uint64_t *loose = user ? &cpu->sites_loose : &cpu->ksites_loose;
+        if (other == HV_TLB_INVALID || other == was) user ? hv_usite_drop(cpu) : hv_ksite_drop(cpu);
         else {
-            __atomic_store_n(&cpu->sites_loose, cpu->sites_loose | hv_site_bits(was + HV_TLB_ADJ, 1), __ATOMIC_RELAXED);
+            __atomic_store_n(loose, *loose | hv_site_bits(was + HV_TLB_ADJ, 1), __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_RELEASE); /* seen by whoever sees the entry replaced (drop_others) */
         }
     }

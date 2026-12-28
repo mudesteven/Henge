@@ -260,7 +260,7 @@ void hv_memstat_setup(HvMachine *m) {
         S = p;
     }
     m->memstat = 1;
-    m->sites = m->gsites = m->stack = m->regions = m->hot = 0;
+    m->sites = m->gsites = m->stack = m->regions = m->hot = m->ksites = 0;
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
             hv_memstat_cpu(m->cpus[i]);

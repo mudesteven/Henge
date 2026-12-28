@@ -66,6 +66,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->regions = hv_knob[HV_K_REGIONS];
     m->stack = hv_knob[HV_K_STACK];
     m->kstack = hv_knob[HV_K_KSTACK];
+    m->ksites = hv_knob[HV_K_KSITES];
     m->sites = hv_knob[HV_K_SITES];
     m->gsites = hv_knob[HV_K_GSITES];
     hv_hot_reset(m);
@@ -454,7 +455,7 @@ static void settle_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
         if (!c || !hv_tlb_protect_code_page(c, ram, pg)) continue;
         /* It has had a write entry for the page: a store may remember that yet, whatever became of the entry (HV_GSITES). */
         if (c == cpu) hv_site_drop(c);
-        else if (!m->big_lock_on) seq[i] = hv_cpu_post(c, HV_REQ_SITES);
+        else if (!m->big_lock_on) seq[i] = hv_cpu_post(c, HV_REQ_SITES | HV_REQ_KSITES);
     }
     for (int i = 0; i < n; i++)
         if (seq[i]) hv_cpu_sync(cpu, m->cpus[i], seq[i]);

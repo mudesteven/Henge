@@ -1152,6 +1152,24 @@ static uint32_t site_new(Emit *e, int store) {
     return HV_CPU_SITES + (n % of + (store ? HV_SITES_READ : 0)) * (uint32_t)sizeof(HvSite);
 }
 
+/* HV_KSITES: a new entry of HvCpu.ksites, in the part of the block's TLB table and of what it is for. They go round, as sites do
+   without HV_HOT (the kernel's code is not translated again). */
+static uint32_t ksite_new(Emit *e, int store) {
+    uint32_t t = (e->flags & HV_BLOCK_PAN) ? 1 : 0, of = store ? HV_KSITES_TABLE - HV_KSITES_READ : HV_KSITES_READ;
+    uint32_t n = __atomic_fetch_add(&e->m->next_ksite[t][store ? 1 : 0], 1, __ATOMIC_RELAXED) % of;
+    return HV_CPU_KSITES + (t * HV_KSITES_TABLE + (store ? HV_KSITES_READ : 0) + n) * (uint32_t)sizeof(HvSite);
+}
+
+/* ldr xR, [x28, #at], also past a load's reach (HvCpu.ksites): then the 4 KB first, into xR. */
+static void put_cpu_load(Emit *e, int r, uint32_t at) {
+    if (at < 0x8000) {
+        put(e, LDR_X(r, 28, at));
+        return;
+    }
+    put(e, 0x91400000u | (at >> 12) << 10 | 28u << 5 | (uint32_t)r); /* add xR, x28, #at & ~0xfff */
+    put(e, LDR_X(r, r, at & 0xfff));
+}
+
 /* HV_SITE_STAT: counts a miss of the site made last (HvSiteStat). xP and xA are free; no flags. */
 static void put_site_stat(Emit *e, uint32_t site, int P, int A) {
     uint32_t at = (uint32_t)offsetof(HvCpu, site_stat), lo = at & 0xfff, by = lo + (uint32_t)offsetof(HvSiteStat, by) + (site - HV_CPU_SITES) / (uint32_t)sizeof(HvSite) * 2, r = e->site_round;
@@ -1180,7 +1198,7 @@ static void put_site_stat(Emit *e, uint32_t site, int P, int A) {
    another page than the site's. xP is spoiled. By page numbers, which HV_TLB_INVALID is not (HvSite): no address passes for an empty
    site, nor one that has every bit of the page different. */
 static uint32_t put_site_check(Emit *e, uint32_t site, int addr, int64_t bytes, int P, int A) {
-    put(e, LDR_X(P, 28, site));
+    put_cpu_load(e, P, site);
     if (bytes > 1) { /* the last byte's page too */
         put_add_imm(e, A, addr, bytes - 1);
         put(e, EOR_LSR(A, P, A, HV_TLB_PAGE_BITS));
@@ -1189,7 +1207,7 @@ static uint32_t put_site_check(Emit *e, uint32_t site, int addr, int64_t bytes, 
     if (bytes > 1) put(e, 0xaa000000u | (uint32_t)A << 16 | (uint32_t)P << 5 | (uint32_t)P); /* orr P, P, A */
     uint32_t to_miss = e->n;
     put(e, CBNZ_X(P));
-    put(e, LDR_X(A, 28, site + 8));
+    put_cpu_load(e, A, site + 8);
     return to_miss;
 }
 
@@ -1213,11 +1231,12 @@ static void put_stack_fill(Emit *e, uint32_t k, int addr, int T, int U, uint32_t
     patch_branch(&e->w[to_same], (int64_t)e->n - to_same);
 }
 
-/* Its miss, in the cold part: the lookup, with a branch to `slow` for what the TLB does not have, and the site gets what it finds. Goes on
-   to `hit` in the hot part. */
-static void put_site_miss(Emit *e, uint32_t site, int addr, int64_t bytes, int store, int P, int A, uint32_t hit, Ool slow) {
-    if (hv_knob[HV_K_SITESTAT]) put_site_stat(e, site, P, A);
-    uint32_t tlb = put_tlb_slot(e, P, addr, 0, store);
+/* Its miss, in the cold part: the lookup in TLB table `table`, with a branch to `slow` for what the TLB does not have, and the site gets
+   what it finds. Goes on to `hit` in the hot part. HV_KSITES (a site in HvCpu.ksites): only a page of the kernel's half is remembered. */
+static void put_site_miss(Emit *e, uint32_t site, int table, int addr, int64_t bytes, int store, int P, int A, uint32_t hit, Ool slow) {
+    int k = site >= HV_CPU_KSITES;
+    if (hv_knob[HV_K_SITESTAT] && !k) put_site_stat(e, site, P, A);
+    uint32_t tlb = put_tlb_slot(e, P, addr, table, store);
     put(e, LDR_X(A, P, tlb));
     put(e, SUB_X(A, addr, A));
     put_add_imm(e, A, A, bytes - 1 - HV_TLB_ADJ); /* exactly: what is always in a page's last bytes must get its entry too */
@@ -1226,10 +1245,22 @@ static void put_site_miss(Emit *e, uint32_t site, int addr, int64_t bytes, int s
     slow.tag_off = tlb;
     put_ool(e, slow);
     put(e, LDR_X(A, P, tlb + 8));
+    if (k) {
+        uint32_t lo = site & 0xfff, user = e->n;
+        put(e, 0xb6000000u | 23u << 19 | (uint32_t)addr);             /* tbz addr, #55: a user page, not remembered */
+        put(e, 0x91400000u | (site >> 12) << 10 | 28u << 5 | (uint32_t)P); /* add P, x28, #site & ~0xfff */
+        put(e, STR_X(A, P, lo + 8));
+        put(e, UBFM_X(A, addr, HV_TLB_PAGE_BITS, 63));
+        put(e, STR_X(A, P, lo));
+        put(e, LDR_X(A, P, lo + 8));
+        put(e, STR_X(28, 28, HV_CPU_KSITES_USED)); /* anything but 0 */
+        patch_branch(&e->w[user], (int64_t)e->n - user);
+    } else {
     put(e, UBFM_X(P, addr, HV_TLB_PAGE_BITS, 63));
     put(e, STR_X(A, 28, site + 8));
     put(e, STR_X(P, 28, site));
     put(e, STR_X(28, 28, HV_CPU_SITES_USED)); /* anything but 0 */
+    }
     put(e, B_OP);
     plink(e, e->n - 1, 1, hit, 0);
 }
@@ -1266,6 +1297,12 @@ static int sites_here(const Emit *e) {
     return e->sites > 0 && !e->m->big_lock_on && !(e->flags & HV_BLOCK_EL1) && !e->in_cold && !e->flat && !e->slow_mem;
 }
 
+/* HV_KSITES: does `what` (HV_KSITES_*) of the kernel's code get a site here? Not in a group's plain copy, which seldom runs. */
+static int ksites_here(const Emit *e, int what) {
+    return (e->m->ksites & what) && (e->flags & HV_BLOCK_EL1) && !e->m->big_lock_on && !e->region && !(e->nogroup && e->ngrp) && !e->in_cold && !e->flat &&
+           !e->slow_mem;
+}
+
 static void translate_grouped(Emit *e, const HvMemOp *op, const Group *g, int role) {
     uint32_t held = HV_CPU_GADDEND + 8 * g->slot;
     if (role == 1 && op->rn == 31 && e->stack && !(e->flags & HV_BLOCK_EL1)) {
@@ -1300,7 +1337,7 @@ static void translate_grouped(Emit *e, const HvMemOp *op, const Group *g, int ro
             put(e, STR_X(15, 28, held));
             cold_on(e);
             link_here(e, to_miss, 0);
-            put_site_miss(e, site, at, len, g->store, 7, 15, hit, (Ool){.kind = OOL_COPY, .pc = e->cur_i});
+            put_site_miss(e, site, 0, at, len, g->store, 7, 15, hit, (Ool){.kind = OOL_COPY, .pc = e->cur_i});
             cold_off(e);
         } else {
         uint32_t tlb = put_tlb_slot(e, 7, at, !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1, g->store);
@@ -1421,11 +1458,21 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             ch = op.rn;
         }
         Ool gslow = {.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}, .addr = (uint8_t)ch, .t = (uint8_t)g_el, .retry = retry};
+        uint32_t gsite = 0;
         if (kstack_here(e, &op)) {
             uint32_t to_miss = put_site_check(e, HV_CPU_KSTACK + (uint32_t)sizeof(HvSite) * (uint32_t)(g_el - 1), ch, len, T, U), hit = e->n;
             cold_on(e);
             link_here(e, to_miss, 0);
             put_kstack_miss(e, g_el, ch, len, grp->store, T, U, hit, gslow);
+            cold_off(e);
+        } else if (g_el ? ksites_here(e, HV_KSITES_GROUPS) && (gsite = ksite_new(e, grp->store)) :
+                          sites_here(e) && (e->gsites & HV_GSITES_PLAIN) && (e->gsites & (grp->store ? HV_GSITES_STORE_GROUPS : HV_GSITES_LOAD_GROUPS)) &&
+                              (gsite = site_new(e, grp->store))) {
+            /* HV_KSITES, HV_GSITES_PLAIN: the page the group was last in first (as a single access does below); the lookup out of line */
+            uint32_t to_miss = put_site_check(e, gsite, ch, len, T, U), hit = e->n;
+            cold_on(e);
+            link_here(e, to_miss, 0);
+            put_site_miss(e, gsite, g_el, ch, len, grp->store, T, U, hit, gslow);
             cold_off(e);
         } else {
         uint32_t gtlb = put_tlb_slot(e, T, ch, g_el, grp->store);
@@ -1492,11 +1539,15 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* HV_SITES: the page this instruction found last time first (a register offset seldom leaves it: 93-100% of the time), so
        that the access does not wait for the lookup; the lookup is out of line, and leaves the page for the next time. */
     int site = sites_here(e) && !role && !op.unpriv && !op.align && ((op.kind == HV_MEM_SINGLE && op.load) || (e->gsites & HV_GSITES_STORES && op.kind == HV_MEM_SINGLE) || (e->gsites & HV_GSITES_PAIRS && op.kind == HV_MEM_PAIR)) &&
-               (op.mode == HV_ADDR_REG || e->sites > 1) && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST;
+               (op.mode == HV_ADDR_REG || e->sites > 1) && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST &&
+               !(e->gsites & HV_GSITES_PLAIN && e->nogroup && e->ngrp); /* HV_GSITES_PLAIN: a group's plain copy, which seldom runs once the group has one */
     uint32_t site_miss = 0, site_hit = 0, site_no = 0;
     if (site && !(site_no = site_new(e, op.store ? 1 : 0))) site = 0;
     int ks = !role && kstack_here(e, &op); /* never both: sites are for EL0 */
     if (ks) site_no = HV_CPU_KSTACK + (uint32_t)sizeof(HvSite) * (uint32_t)(el_idx - 1);
+    else if (!site && !role && el_idx && !op.align && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST &&
+             ksites_here(e, op.kind == HV_MEM_PAIR ? HV_KSITES_PAIRS : op.kind == HV_MEM_SINGLE ? (op.load ? HV_KSITES_LOADS : HV_KSITES_STORES) : 0))
+        site = 1, site_no = ksite_new(e, op.store); /* HV_KSITES: as HV_SITES, for the kernel */
     if (site || ks) {
         site_miss = put_site_check(e, site_no, addr, op.bytes, T, U);
         site_hit = e->n;
@@ -1653,9 +1704,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (ks) put_kstack_miss(e, el_idx, addr, op.bytes, op.store, T, U, site_hit, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                                 .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                                 .rflags = refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0});
-        else put_site_miss(e, site_no, addr, op.bytes, op.store, T, U, site_hit, copy ? (Ool){.kind = OOL_COPY, .pc = e->cur_i} :
+        else put_site_miss(e, site_no, el_idx, addr, op.bytes, op.store, T, U, site_hit, copy ? (Ool){.kind = OOL_COPY, .pc = e->cur_i} :
                                    (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}, .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U,
-                                         .bytes = (uint8_t)op.bytes, .rflags = 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (op.bytes - 1) << 3});
+                                         .bytes = (uint8_t)op.bytes, .rflags = 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
         if (!copy) { /* a refilled miss, and the helper once it has done the access, come back through here */
             e->ool[k].retry = e->n;
             put(e, B_OP);
