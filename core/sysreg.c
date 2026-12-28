@@ -437,7 +437,8 @@ static void tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uin
                 }
             }
         }
-        hv_tlb_flush_all(cpu);
+        if (crn == 8 && op1 == 0 && crm == 7 && op2 == 0) hv_tlb_flush_local(cpu); /* VMALLE1 */
+        else hv_tlb_flush_all(cpu);
     }
 }
 

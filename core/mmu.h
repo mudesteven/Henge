@@ -34,6 +34,7 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out);
 
 void hv_tlb_flush(HvCpu *cpu);
 void hv_tlb_flush_all(HvCpu *cpu); /* a TLBI of everything: what the page tables still say may stay (HV_REVAL) */
+void hv_tlb_flush_local(HvCpu *cpu); /* a TLBI VMALLE1 of this CPU's own: the branch caches are checked, not emptied (HV_VMALL_KEEP) */
 int hv_tlb_other_asid(HvCpu *cpu, int asid); /* TLBI ASIDE1 of asid leaves the live user entries alone (HV_TLBI_EXACT) */
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va);
 void hv_tlb_flush_user(HvCpu *cpu);

@@ -1,0 +1,216 @@
+// A TLBI VMALLE1 asks that no translation read before it be used after it. A cached branch target is one: after the TLBI,
+// a branch to a page remapped without a TLBI of its own must run the page's new code, whichever process or half it is in
+// and whatever HV_VMALL_KEEP keeps. Each case caches a target (an indirect call to another page, run until it hits),
+// remaps the page under it, sends the TLBI the way xnu's process switch does or otherwise, and calls it again.
+//
+// With HV_VMALL_KEEP=2 another process's targets stay unchecked (xnu sends a TLBI for a process at its own switch when
+// something of it may be stale), so the cases where a process not running at the TLBI, nor the first one after it, finds
+// its page remapped without a TLBI are left out there; with a TLBI naming it they are not.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "dispatch.h"
+#include "machine.h"
+#include "mmu.h"
+#include "sysreg.h"
+
+#define PAGE 16384ull
+#define PT 0x80000000ull  /* the tables, one page each (below) */
+#define RAM 0x90000000ull /* page 0: the caller, 1..7: callees that say their number in x4 */
+#define VA 0x40000000ull  /* user: the caller at VA, the callee at VA + PAGE */
+#define KVA 0xffffff8040000000ull
+#define VEC 0x600000000ull
+#define NG (1u << 11)
+
+enum { ROOT_A, ROOT_B, ROOT_EMPTY, L1_A, L2_A, L3_A, L1_B, L2_B, L3_B, ROOT_K, L1_K, L2_K, L3_K, NPT };
+enum { SPACE_A, SPACE_B, SPACE_EMPTY };
+
+static HvMachine m;
+static HvCpu cpu;
+static uint8_t *pt, *ram;
+static int failures, checks;
+static const char *mode_name;
+
+static uint64_t *table(int t) { return (uint64_t *)(void *)(pt + t * PAGE); }
+static uint64_t pa_of(int t) { return PT + t * PAGE; }
+static void check(int ok, const char *what) {
+    checks++;
+    if (!ok) printf("  FAIL (HV_VMALL_KEEP=%s) %s\n", mode_name, what), failures++;
+}
+static uint64_t user_desc(uint32_t page) { return (RAM + page * PAGE) | 3 | 3u << 8 | 1u << 10 | 3u << 6 | NG; }
+static uint64_t kernel_desc(uint32_t page) { return (RAM + page * PAGE) | 3 | 3u << 8 | 1u << 10 | 2u << 6; }
+static uint64_t *leaf(int l3, uint64_t va) { return table(l3) + (va >> 14 & 0x7ff); }
+static void map_tables(int root, int l1, int l2, int l3, uint64_t va) {
+    table(root)[va >> 47 & 1] = pa_of(l1) | 3;
+    table(l1)[va >> 36 & 0x7ff] = pa_of(l2) | 3;
+    table(l2)[va >> 25 & 0x7ff] = pa_of(l3) | 3;
+}
+static uint64_t ttbr0(int s) { return s == SPACE_A ? pa_of(ROOT_A) | 1ull << 48 : s == SPACE_B ? pa_of(ROOT_B) | 2ull << 48 : pa_of(ROOT_EMPTY); }
+
+/* A process switch, as the MSR to TTBR0_EL1 does it. */
+static void enter(int s) {
+    uint64_t old = cpu.ttbr0_el1;
+    cpu.ttbr0_el1 = ttbr0(s);
+    hv_tlb_switch_user(&cpu, old, cpu.ttbr0_el1), hv_ijc_switch(&cpu);
+}
+/* TLBIs from EL1, as hv_sysreg_sys does them on this CPU. */
+static void tlbi(uint32_t crm, uint32_t op2, uint64_t xt) {
+    uint32_t el = cpu.el;
+    cpu.el = 1;
+    hv_tlbi_apply(&cpu, 0, 8, crm, op2, xt);
+    cpu.el = el;
+}
+static void vmalle1(void) { tlbi(7, 0, 0); }
+
+/* The caller at EL0 (or EL1 at KVA): x4 is the number of the page it called, 0 if that faulted. */
+static uint64_t call(int kernel) {
+    uint64_t at = kernel ? KVA : VA;
+    cpu.el = kernel ? 1 : 0, cpu.daif = 0, cpu.spsel = kernel, cpu.pc = at, cpu.x[2] = at + PAGE, cpu.x[4] = 0;
+    int r = hv_run(&cpu);
+    if (r != HV_EXIT_HALT) printf("  FAIL run returned %d\n", r), failures++;
+    return cpu.esr_el1 >> 26 == 0x15 ? cpu.x[4] : 0;
+}
+/* Called until it is sure to be a cached target. */
+static void warm(int kernel, uint64_t want, const char *what) {
+    for (int i = 0; i < 4; i++) check(call(kernel) == want, what);
+}
+
+static void reset(void) {
+    *leaf(L3_A, VA + PAGE) = user_desc(1);
+    *leaf(L3_B, VA + PAGE) = user_desc(3);
+    *leaf(L3_K, KVA + PAGE) = kernel_desc(5);
+    cpu.ttbr0_el1 = ttbr0(SPACE_A);
+    hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
+}
+
+static void cases(int mode) {
+    static char name[8];
+    snprintf(name, sizeof name, "%d", mode);
+    mode_name = name;
+    hv_knob[HV_K_VMALLKEEP] = mode;
+    char what[160];
+#define WHAT(...) (snprintf(what, sizeof what, __VA_ARGS__), what)
+
+    /* 1. The running process's own page. */
+    for (int k = 0; k < 2; k++) {
+        reset();
+        warm(0, 1, "own page, before");
+        *leaf(L3_A, VA + PAGE) = k ? 0 : user_desc(2);
+        vmalle1();
+        check(call(0) == (k ? 0 : 2), WHAT("own page %s, after VMALLE1", k ? "unmapped" : "remapped"));
+    }
+
+    /* 2. A switch, then the TLBI: both processes' pages remapped before it. */
+    reset();
+    warm(0, 1, "A, before");
+    enter(SPACE_B);
+    warm(0, 3, "B, before");
+    *leaf(L3_A, VA + PAGE) = user_desc(2), *leaf(L3_B, VA + PAGE) = user_desc(4);
+    vmalle1();
+    check(call(0) == 4, "B, remapped before the VMALLE1 just after a switch to it");
+    enter(SPACE_A);
+    check(call(0) == 2, "A, remapped before the VMALLE1 just after a switch away from it");
+
+    /* 3. xnu's order between shared regions: TTBR0 to an empty table (ASID 0), the TLBI, then the next process. */
+    for (int k = 0; k < 2; k++) {
+        reset();
+        warm(0, 1, "A, before");
+        enter(SPACE_B);
+        warm(0, 3, "B, before");
+        enter(SPACE_EMPTY);
+        *leaf(L3_A, VA + PAGE) = user_desc(2), *leaf(L3_B, VA + PAGE) = user_desc(4);
+        vmalle1();
+        enter(k ? SPACE_A : SPACE_B);
+        check(call(0) == (k ? 2 : 4), WHAT("%s, the first process after an empty TTBR0 and a VMALLE1", k ? "A" : "B"));
+        /* The other one, at a later switch. xnu would have sent a TLBI naming it if its page had changed: so does the
+           second round, for HV_VMALL_KEEP=2. */
+        for (int named = 0; named < 2; named++) {
+            if (!named && mode == 2) continue;
+            int other = k ? SPACE_B : SPACE_A;
+            if (named) {
+                enter(other);
+                *leaf(other == SPACE_A ? L3_A : L3_B, VA + PAGE) = user_desc(other == SPACE_A ? 6 : 7);
+                tlbi(7, 1, (VA + PAGE) >> 12 | (uint64_t)(other == SPACE_A ? 1 : 2) << 48); /* VAE1, its ASID */
+                enter(k ? SPACE_A : SPACE_B);
+            }
+            enter(SPACE_EMPTY);
+            enter(other);
+            uint64_t want = named ? (other == SPACE_A ? 6 : 7) : (other == SPACE_A ? 2 : 4);
+            check(call(0) == want, WHAT("%s, a later process after the VMALLE1%s", other == SPACE_A ? "A" : "B", named ? ", its page remapped with a TLBI by VA" : ""));
+        }
+    }
+
+    /* 4. A process that does not run until two switches after the TLBI, remapped after it (no TLB may hold its
+       page then, so no TLBI is owed). */
+    if (mode != 2) {
+        reset();
+        warm(0, 1, "A, before");
+        enter(SPACE_B);
+        warm(0, 3, "B, before");
+        enter(SPACE_EMPTY);
+        vmalle1();
+        enter(SPACE_B);
+        check(call(0) == 3, "B, kept");
+        *leaf(L3_A, VA + PAGE) = user_desc(2);
+        enter(SPACE_EMPTY);
+        enter(SPACE_A);
+        check(call(0) == 2, "A, remapped after the VMALLE1 while it was not running");
+    }
+
+    /* 5. The kernel's page, alone or right after a switch; the kernel's targets after a TLBI that keeps them, and a
+       mapping that stays as it was. */
+    for (int k = 0; k < 3; k++) {
+        reset();
+        warm(1, 5, "kernel, before");
+        if (k == 1) enter(SPACE_B);
+        if (k < 2) *leaf(L3_K, KVA + PAGE) = kernel_desc(6);
+        vmalle1();
+        check(call(1) == (k < 2 ? 6 : 5), WHAT("kernel page %s, after VMALLE1%s", k < 2 ? "remapped" : "as it was", k == 1 ? " just after a switch" : ""));
+        if (k < 2) {
+            *leaf(L3_K, KVA + PAGE) = 0;
+            vmalle1();
+            check(call(1) == 0, "kernel page unmapped, after VMALLE1");
+        }
+    }
+
+    /* 6. A user page as it was is still called, through the cache or not. */
+    reset();
+    warm(0, 1, "A, before");
+    vmalle1();
+    warm(0, 1, "A, mapping as it was, after VMALLE1");
+#undef WHAT
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    pt = aligned_alloc(PAGE, NPT * PAGE), ram = aligned_alloc(PAGE, 8 * PAGE);
+    memset(pt, 0, NPT * PAGE), memset(ram, 0, 8 * PAGE);
+    if (hv_machine_init(&m, 16 << 20)) return 1;
+    hv_machine_add_ram(&m, PT, NPT * PAGE, pt, 0), hv_machine_add_ram(&m, RAM, 8 * PAGE, ram, 0);
+    m.chain = 1;
+    uint32_t *c = (uint32_t *)(void *)ram;
+    c[0] = 0xd63f0040; /* blr x2 */
+    c[1] = 0xd4000001; /* svc #0 */
+    for (uint32_t p = 1; p < 8; p++) {
+        uint32_t *w = (uint32_t *)(void *)(ram + p * PAGE);
+        w[0] = 0xd2800004 | p << 5; /* mov x4, #p */
+        w[1] = 0xd65f03c0;          /* ret */
+    }
+    map_tables(ROOT_A, L1_A, L2_A, L3_A, VA);
+    map_tables(ROOT_B, L1_B, L2_B, L3_B, VA);
+    map_tables(ROOT_K, L1_K, L2_K, L3_K, KVA);
+    *leaf(L3_A, VA) = user_desc(0), *leaf(L3_B, VA) = user_desc(0);
+    *leaf(L3_K, KVA) = kernel_desc(0);
+    hv_cpu_reset(&cpu, &m);
+    /* 16 KB granules, 48-bit VAs both halves, 16-bit ASIDs in TTBR0. */
+    cpu.cpacr_el1 = 3u << 20, cpu.mair_el1 = 0xff, cpu.tcr_el1 = 16 | 2u << 14 | 16u << 16 | 1u << 30 | 5ull << 32 | 1ull << 36;
+    cpu.ttbr1_el1 = pa_of(ROOT_K), cpu.vbar_el1 = VEC;
+    cpu.sctlr_el1 |= 1 | 1u << 2 | 1u << 12;
+    m.stop_pc = VEC + 0x400, m.stop_pc2 = VEC + 0x200; /* an SVC or abort from EL0; from EL1 */
+    int start = hv_knob[HV_K_VMALLKEEP];
+    for (int mode = 0; mode < 3; mode++) cases(mode);
+    hv_knob[HV_K_VMALLKEEP] = start;
+    printf("VMALLE1 and cached branch targets: %d checks, %d failures\n", checks, failures);
+    return failures != 0;
+}

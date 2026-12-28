@@ -336,6 +336,7 @@ static uint16_t fresh_cid(HvCpu *cpu) {
     if (cpu->pc_state && cpu->pc_state->cid_head) {
         cpu->pc_state->cid_head[cpu->next_cid] = 0;
         cpu->pc_state->cid_epoch[cpu->next_cid] = cpu->pc_state->ijc_epoch;
+        cpu->pc_state->cid_vmall[cpu->next_cid] = cpu->pc_state->vmall_epoch;
     }
     if (cpu->pc_state && cpu->pc_state->cid_chunks) memset(cpu->pc_state->cid_chunks[cpu->next_cid], 0, sizeof cpu->pc_state->cid_chunks[0]);
     return (uint16_t)cpu->next_cid++;
@@ -432,16 +433,35 @@ void hv_ijc_switch(HvCpu *cpu) {
         return;
     }
     uint64_t base = cpu->ttbr0_el1 & OA_MASK & ~1ull;
-    if (!cpu->asid_cid[asid] || cpu->asid_base[asid] != base) {
-        if (cpu->m && cpu->m->stats_interval) cpu->m->stats.cid_why[cpu->asid_cid[asid] ? 1 : 0]++;
+    HvPerCpu *p = cpu->pc_state;
+    int fresh = !cpu->asid_cid[asid] || cpu->asid_base[asid] != base;
+    /* A local TLBI VMALLE1 left its targets alone (hv_tlb_flush_local). The first switch after it walks for them: xnu's
+       switch between shared regions empties TTBR0, sends the TLBI, and then sets the new process's (ASID 0 is that empty
+       table's). Any other is dropped; with HV_VMALL_KEEP=2 kept unchecked, since xnu flushes for a process at its own
+       switch when something of it may be stale. Whatever the knob is now: one may have been left by it set before. */
+    int vmall = !fresh && p && p->cid_vmall[cpu->asid_cid[asid]] != p->vmall_epoch;
+    if (vmall && !p->vmall_next) {
+        if (hv_knob[HV_K_VMALLKEEP] == 2) {
+            p->cid_vmall[cpu->asid_cid[asid]] = p->vmall_epoch;
+            vmall = 0;
+            if (cpu->m && cpu->m->stats_interval) cpu->m->stats.vmall_unchecked++;
+        } else {
+            fresh = 2;
+            if (cpu->m && cpu->m->stats_interval) cpu->m->stats.vmall_dropped++;
+        }
+    }
+    if (fresh) {
+        if (cpu->m && cpu->m->stats_interval && fresh == 1) cpu->m->stats.cid_why[cpu->asid_cid[asid] ? 1 : 0]++;
         cpu->asid_cid[asid] = fresh_cid(cpu);
         cpu->asid_base[asid] = base;
         cpu->cid_asid[cpu->asid_cid[asid]] = (uint16_t)asid;
         if (cpu->nasid_log < HV_ASID_LOG) cpu->asid_log[cpu->nasid_log] = (uint16_t)asid;
         if (cpu->nasid_log <= HV_ASID_LOG) cpu->nasid_log++;
-    } else if (cpu->pc_state && cpu->pc_state->cid_epoch[cpu->asid_cid[asid]] != cpu->pc_state->ijc_epoch) {
+    } else if (p && (vmall || p->cid_epoch[cpu->asid_cid[asid]] != p->ijc_epoch)) {
+        if (vmall && cpu->m && cpu->m->stats_interval) cpu->m->stats.vmall_reval++;
         ijc_reval(cpu, cpu->asid_cid[asid]); /* a TLBI of everything came while it was not running (hv_tlb_flush_all) */
     }
+    if (p && asid) p->vmall_next = 0;
     cpu->ijc_salt[0] = (uint64_t)cpu->asid_cid[asid] << 48;
 }
 
@@ -519,6 +539,7 @@ static void ijc_reval(HvCpu *cpu, uint32_t cid) {
     }
     p->last_fill[cid ? 0 : 1] = 0;
     p->cid_epoch[cid] = p->ijc_epoch;
+    p->cid_vmall[cid] = p->vmall_epoch;
     if (cpu->m->stats_interval) {
         cpu->m->stats.reval_ids++;
         cpu->m->stats.reval_pages += n;
@@ -588,6 +609,37 @@ void hv_tlb_flush_all(HvCpu *cpu) {
     }
 }
 
+/* A local TLBI VMALLE1 (HV_VMALL_KEEP). xnu sends one at a process switch between two shared regions, for the old region's
+   global entries (and the new process's ASID if another one had it): on the iPad most of them, up to ~900 a second, and each
+   emptied both halves of the branch cache, whose refills were most of the fills. Here a process's targets are under its own
+   id, so none of the old region's can be found anyway; what may be out of date is a target whose page was remapped without
+   a TLBI of its own. So the TLB goes as before, but the kernel's cached targets and the running process's are walked for
+   and kept where the page tables still have them (ijc_reval); every other process's are walked for at the first switch
+   after this, or dropped at their next switch (hv_ijc_switch). */
+void hv_tlb_flush_local(HvCpu *cpu) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!hv_knob[HV_K_VMALLKEEP] || hv_knob[HV_K_REVAL] || !p || !cpu->m || current_asid(cpu) < 0 || !(cpu->sctlr_el1 & 1) || p->ijc_low) {
+        hv_tlb_flush_all(cpu);
+        return;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* as in hv_tlb_flush; and the walks come after whatever led to the TLBI */
+    cpu->m->stats.tlb_flushes++;
+    uint64_t t0 = cpu->m->stats_interval ? ticks() : 0;
+    tlb_empty(cpu);
+    hv_tlb_stash_drop(cpu, -1);
+    ret_new(cpu, 0);
+    ret_new(cpu, 1);
+    p->vmall_epoch++;
+    ijc_reval(cpu, 0);
+    uint32_t cid = (uint32_t)(cpu->ijc_salt[0] >> 48);
+    if (cid) ijc_reval(cpu, cid);
+    p->vmall_next = 1;
+    if (cpu->m->stats_interval) {
+        cpu->m->stats.vmall_kept++;
+        cpu->m->stats.vmall_ticks += ticks() - t0;
+    }
+}
+
 void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid) {
     if (cpu->m) cpu->m->stats.ijc_resets++;
     cpu->asid_cid[asid] = 0;
@@ -611,6 +663,9 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
             ijc_clear(cpu, 1);
             cpu->kernel_gen = 1;
         }
+        /* None of the kernel's pages has targets now: hv_tlb_flush_local walks for those cached after this only. */
+        if (hv_knob[HV_K_VMALLKEEP] && cpu->pc_state && cpu->pc_state->cid_head)
+            for (uint32_t k = cpu->pc_state->cid_head[0]; k; k = cpu->pc_state->ucode_next[k - 1]) cpu->pc_state->ucode_host[k - 1] = 0;
         cpu->ijc_salt[1] = (uint64_t)cpu->kernel_gen << 48;
         return;
     }
@@ -1385,6 +1440,17 @@ int hv_group_refill(HvCpu *cpu, uint64_t va, const uint32_t *info) {
     return no;
 }
 
+/* Is a user hint slot's key (page ^ salt | 1) of an id no ASID has now? Then no lookup can match its targets, nothing of
+   them needs dropping, and the slot can be another page's. A reset of the user half empties the hints, and with
+   HV_VMALL_KEEP there are few: without this they would fill with ~0, and every drop of a page would look at all of it.
+   (User code VAs have nothing in bits 63..48, as everywhere hints are keyed; the kernel's hints all have the generation
+   now, as a new one empties them.) */
+static int hint_dead(const HvCpu *cpu, uint64_t key, int kernel) {
+    uint32_t c = (uint32_t)(key >> 48);
+    if (kernel || key == ~0ull || !c) return 0;
+    return cpu->asid_cid[cpu->cid_asid[c]] != c;
+}
+
 /* Put block b in this CPU's indirect-branch cache under its VA (b->va must be in
    the half its flags say: kernel blocks, kernel VAs). */
 void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
@@ -1423,7 +1489,7 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
         uint64_t key = (page ^ cpu->ijc_salt[kernel]) | 1, bit = 1ull << ((b->va >> 8) & 63);
         __typeof__(pcs->ijc_hint[0][0]) *h = &pcs->ijc_hint[kernel][hint_slot(key)];
         if (h->key == key) h->bits |= bit;
-        else if (!h->key) h->bits = bit, __atomic_store_n(&h->key, key, __ATOMIC_RELEASE);
+        else if (!h->key || (hv_knob[HV_K_VMALLKEEP] && hint_dead(cpu, h->key, kernel))) h->bits = bit, __atomic_store_n(&h->key, key, __ATOMIC_RELEASE);
         else if (h->key != ~0ull) h->bits = ~0ull, __atomic_store_n(&h->key, ~0ull, __ATOMIC_RELEASE);
     }
     uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);

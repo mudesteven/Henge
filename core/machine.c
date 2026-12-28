@@ -24,7 +24,7 @@ static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT], hv_no_fast_resume;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC", "HV_REGIONS", "HV_STACK", "HV_SITES",
-    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES"};
+    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES", "HV_VMALL_KEEP"};
 
 /* Waiting and waking (dispatch.c, wait_for_interrupt): what the environment does not set. */
 static void wait_knobs_init(void) {
@@ -210,7 +210,8 @@ static int init_rest(HvMachine *m) {
         p->page_head = calloc(1u << HV_PAGE_IDS_BITS, sizeof *p->page_head);
         p->page_next = calloc(1u << HV_UCODE_BITS, sizeof *p->page_next);
         p->cid_epoch = calloc(65536, sizeof *p->cid_epoch);
-        if (!p->ijc || !p->ucode || !p->cid_chunks || !p->ucode_host || !p->ucode_next || !p->cid_head || !p->cid_epoch || !p->page_head || !p->page_next) return -1;
+        p->cid_vmall = calloc(65536, sizeof *p->cid_vmall);
+        if (!p->ijc || !p->ucode || !p->cid_chunks || !p->ucode_host || !p->ucode_next || !p->cid_head || !p->cid_epoch || !p->cid_vmall || !p->page_head || !p->page_next) return -1;
         for (int k = 0; k < HV_STASHES; k++) {
             p->stash[k].slot = calloc(HV_STASH_CAP, sizeof *p->stash[k].slot);
             p->stash[k].ent = calloc(HV_STASH_CAP, sizeof *p->stash[k].ent);
@@ -518,6 +519,7 @@ void hv_machine_free(HvMachine *m) {
         free(m->percpu[i].cid_head);
         free(m->percpu[i].page_head);
         free(m->percpu[i].page_next);
+        free(m->percpu[i].cid_vmall);
         free(m->percpu[i].cid_epoch);
         free(m->percpu[i].cid_chunks);
         for (int k = 0; k < HV_STASHES; k++) {
@@ -880,6 +882,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     p->ucode_count = 0;
     p->last_fill[0] = p->last_fill[1] = 0;
     p->ijc_low = 0;
+    p->vmall_next = 0;
     memset(p->jc, 0, sizeof p->jc);
     cpu->ijc = (uint64_t)(uintptr_t)p->ijc;
     cpu->lines_ptr = (uint64_t)(uintptr_t)&p->irq_line;
