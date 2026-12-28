@@ -470,6 +470,7 @@ static void settle_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
     int failed = 0;
+    uint32_t quiet = ~0u; /* HV_ACK_QUIET: from here to the end, va's mapping is not used (see hv_cpu_quiet) */
     if (hv_anyva(m, va, flags)) flags |= HV_BLOCK_ANYVA;
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     __typeof__(cpu->pc_state->jc[0]) *jc = cpu->pc_state->jc;
@@ -488,9 +489,15 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
 
     if (m->flush_pending) goto flush_unlocked;
     if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_ACQUIRE) != 2) {
+        hv_sync_src = 1;
         settle_code_page(cpu, ram, pg);
+        hv_sync_src = 0;
         return LOOKUP_AGAIN;
     }
+    /* Translating (and placing, and waiting for the lock to publish) may take long: the host may have to bring the page's
+       code or the JIT region's back first. No CPU need wait for this one meanwhile; if one did not, va's mapping may have
+       changed, and the block, made for pa, is looked up again. */
+    quiet = hv_cpu_quiet(cpu);
     /* Translate without the lock, into this thread's buffer... */
     HvBlock nb = {.va = key, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
@@ -521,7 +528,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         hv_translate_discard_slots(m);
         pthread_mutex_unlock(&m->tr_mu);
         jc[j].va = va, jc[j].b = b;
-        return b;
+        return hv_cpu_loud(cpu, quiet) ? LOOKUP_AGAIN : b;
     }
     if (m->flush_pending) {
         hv_translate_discard_slots(m);
@@ -566,7 +573,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b->next = m->hash[h];
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&m->tr_mu);
-    return b;
+    return hv_cpu_loud(cpu, quiet) ? LOOKUP_AGAIN : b;
 evict:
     request_evict(m);
     goto flush;
@@ -576,6 +583,7 @@ flush_unlocked:
 flush:
     pthread_mutex_unlock(&m->tr_mu);
     hv_machine_kick_all(m);
+    hv_cpu_loud(cpu, quiet);
     return NULL;
 }
 
@@ -1084,12 +1092,16 @@ static void print_stats(HvCpu *cpu, int force) {
         {
             double l = RATE(syncs) + 1e-9;
             fprintf(stderr, "  tlbi ack waits by length/s: <10us %.0f (%.1f%%), <100us %.0f (%.1f%%), <1ms %.0f (%.1f%%), longer %.0f (%.1f%%); "
-                            "at 100 us the CPU waited for was: off a core %.0f, on one %.0f (mid walk %.0f, mid cache fill %.0f)\n",
+                            "by why: a TLBI %.0f (%.1f%%), a page becoming code %.0f (%.1f%%); given up for a quiet CPU (HV_ACK_QUIET) %.0f, lookups again %.0f\n",
                     RATE(sync_len[0]), RATE(sync_len_ticks[0]) / 240000.0, RATE(sync_len[1]), RATE(sync_len_ticks[1]) / 240000.0,
                     RATE(sync_len[2]), RATE(sync_len_ticks[2]) / 240000.0, RATE(sync_len[3]), RATE(sync_len_ticks[3]) / 240000.0,
-                    RATE(sync_probe[0]), RATE(sync_probe[1]), RATE(sync_probe[2]), RATE(sync_probe[3]));
-            fprintf(stderr, "  at 1 ms the CPU waited for was/s: running %.1f, translating %.1f, in a helper %.1f, waiting for acks %.1f, at the flush barrier %.1f, off a core %.1f\n",
-                    RATE(sync_phase[0]), RATE(sync_phase[1]), RATE(sync_phase[2]), RATE(sync_phase[3]), RATE(sync_phase[4]), RATE(sync_phase[5]));
+                    RATE(sync_src[0]), RATE(sync_src_ticks[0]) / 240000.0, RATE(sync_src[1]), RATE(sync_src_ticks[1]) / 240000.0,
+                    RATE(sync_quiet), RATE(quiet_again));
+            for (int k = 0; k < 2; k++)
+                fprintf(stderr, "  at %s the CPU waited for was/s: running %.1f, translating %.1f, in a helper %.1f, waiting for acks %.1f, at the flush barrier %.1f, "
+                                "ticking %.1f; stopped in guest code %.1f, stopped elsewhere %.1f\n", k ? "1 ms" : "100 us",
+                        RATE(sync_look[k][0]), RATE(sync_look[k][1]), RATE(sync_look[k][2]), RATE(sync_look[k][3]), RATE(sync_look[k][4]),
+                        RATE(sync_look[k][5]), RATE(sync_look[k][6]), RATE(sync_look[k][7]));
             (void)l;
         }
         fprintf(stderr, "  translated/s by VA (same physical code seen at another VA; same VA, other code): kernel %.0f (%.0f; %.0f), shared region %.0f (%.0f; %.0f), other user %.0f (%.0f; %.0f)\n",
@@ -1465,7 +1477,13 @@ static int run_loop(HvCpu *cpu, int one) {
            CPU) or once this CPU's own timer is due. */
         if (m->tick && (kicked || (++since_tick >= 64 && (since_tick = 0, (next_due = cpu->timer_due) && mach_absolute_time() >= next_due)))) {
             since_tick = 0;
+            /* Between blocks: nothing looked up yet that a TLBI could make stale (HV_ACK_QUIET). */
+            uint32_t quiet = hv_cpu_quiet(cpu);
+            uint8_t phase0 = cpu->pc_state ? cpu->pc_state->phase : 0;
+            if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_TICK, __ATOMIC_RELAXED);
             next_due = do_tick(cpu);
+            if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
+            hv_cpu_loud(cpu, quiet);
             cpu->timer_due = next_due;
         }
         int why = pending_chain ? 0 : kicked ? 1 : last_reason != HV_EXIT_BRANCH ? 2 : 5;
