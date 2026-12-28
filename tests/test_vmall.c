@@ -63,14 +63,15 @@ static void tlbi(uint32_t crm, uint32_t op2, uint64_t xt) {
 }
 static void vmalle1(void) { tlbi(7, 0, 0); }
 
-/* The caller at EL0 (or EL1 at KVA): x4 is the number of the page it called, 0 if that faulted. */
-static uint64_t call(int kernel) {
+/* The caller at EL0 (or EL1 at KVA) calls to: x4 is the number of the page it called, 0 if that faulted. */
+static uint64_t call_to(int kernel, uint64_t to) {
     uint64_t at = kernel ? KVA : VA;
-    cpu.el = kernel ? 1 : 0, cpu.daif = 0, cpu.spsel = kernel, cpu.pc = at, cpu.x[2] = at + PAGE, cpu.x[4] = 0;
+    cpu.el = kernel ? 1 : 0, cpu.daif = 0, cpu.spsel = kernel, cpu.pc = at, cpu.x[2] = to, cpu.x[4] = 0;
     int r = hv_run(&cpu);
     if (r != HV_EXIT_HALT) printf("  FAIL run returned %d\n", r), failures++;
     return cpu.esr_el1 >> 26 == 0x15 ? cpu.x[4] : 0;
 }
+static uint64_t call(int kernel) { return call_to(kernel, (kernel ? KVA : VA) + PAGE); }
 /* Called until it is sure to be a cached target. */
 static void warm(int kernel, uint64_t want, const char *what) {
     for (int i = 0; i < 4; i++) check(call(kernel) == want, what);
@@ -112,8 +113,10 @@ static void cases(int mode) {
     enter(SPACE_A);
     check(call(0) == 2, "A, remapped before the VMALLE1 just after a switch away from it");
 
-    /* 3. xnu's order between shared regions: TTBR0 to an empty table (ASID 0), the TLBI, then the next process. */
-    for (int k = 0; k < 2; k++) {
+    /* 3. xnu's order between shared regions: TTBR0 to an empty table (ASID 0), the TLBI, then the next process (with
+       via, by way of the empty table again first, as a switch to a kernel thread would). */
+    for (int kv = 0; kv < 4; kv++) {
+        int k = kv & 1, via = kv >> 1;
         reset();
         warm(0, 1, "A, before");
         enter(SPACE_B);
@@ -121,8 +124,9 @@ static void cases(int mode) {
         enter(SPACE_EMPTY);
         *leaf(L3_A, VA + PAGE) = user_desc(2), *leaf(L3_B, VA + PAGE) = user_desc(4);
         vmalle1();
+        if (via) enter(SPACE_EMPTY);
         enter(k ? SPACE_A : SPACE_B);
-        check(call(0) == (k ? 2 : 4), WHAT("%s, the first process after an empty TTBR0 and a VMALLE1", k ? "A" : "B"));
+        check(call(0) == (k ? 2 : 4), WHAT("%s, the first process after an empty TTBR0 and a VMALLE1%s", k ? "A" : "B", via ? ", by way of it again" : ""));
         /* The other one, at a later switch. xnu would have sent a TLBI naming it if its page had changed: so does the
            second round, for HV_VMALL_KEEP=2. */
         for (int named = 0; named < 2; named++) {
@@ -174,7 +178,30 @@ static void cases(int mode) {
         }
     }
 
-    /* 6. A user page as it was is still called, through the cache or not. */
+    /* 6. A TLBI by VA after a fill of another page took the hint slot of the target's page (ijc_clear_page reads it): the
+       slot of a live id's page is never given away. */
+    {
+        reset();
+        warm(0, 1, "A, before");
+        uint64_t salt = cpu.ijc_salt[0], page2 = 0;
+        uint32_t want_slot = (uint32_t)(((((VA + PAGE) ^ salt) | 1) * 0x9e3779b97f4a7c15ull) >> 52);
+        /* The 32 MB after VA's share its last-level table, so there are pages enough to choose from. */
+        for (uint64_t p = VA + 2 * PAGE; p < VA + (16ull << 25) && !page2; p += PAGE)
+            if ((p >> 14 & 0x7ff) > 1 && (uint32_t)((((p ^ salt) | 1) * 0x9e3779b97f4a7c15ull) >> 52) == want_slot) page2 = p;
+        check(page2 != 0, "a page with the same hint slot");
+        if (page2) {
+            *leaf(L3_A, page2) = user_desc(7);
+            hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
+            warm(0, 1, "A, before, again");
+            for (int i = 0; i < 3; i++) check(call_to(0, page2) == 7, "the page with the same hint slot");
+            *leaf(L3_A, VA + PAGE) = user_desc(2);
+            tlbi(7, 1, (VA + PAGE) >> 12 | 1ull << 48); /* VAE1, A's ASID */
+            check(call(0) == 2, "remapped with a TLBI by VA, its hint slot shared");
+            *leaf(L3_A, page2) = 0;
+        }
+    }
+
+    /* 7. A user page as it was is still called, through the cache or not. */
     reset();
     warm(0, 1, "A, before");
     vmalle1();
@@ -200,6 +227,7 @@ int main(void) {
     map_tables(ROOT_A, L1_A, L2_A, L3_A, VA);
     map_tables(ROOT_B, L1_B, L2_B, L3_B, VA);
     map_tables(ROOT_K, L1_K, L2_K, L3_K, KVA);
+    for (uint64_t c = 1; c < 16; c++) table(L2_A)[(VA >> 25 & 0x7ff) + c] = pa_of(L3_A) | 3;
     *leaf(L3_A, VA) = user_desc(0), *leaf(L3_B, VA) = user_desc(0);
     *leaf(L3_K, KVA) = kernel_desc(0);
     hv_cpu_reset(&cpu, &m);
