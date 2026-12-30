@@ -24,6 +24,11 @@ enum EngineTuning {
         // but process starts +8%. The Mac tool leaves both off.
         "HV_SITES": "2",
         "HV_GSITES": "14",
+        // Sites only for hot code (HV_HOT=4), and blocks without plain copies of their groups (HV_NO_COPIES=1, code 18-24%
+        // smaller). M2 iPad, 2026-12-27, against sites everywhere: process starts -11%, gzip -2%, perl +4%, CPU while opening
+        // apps -17 to -19%; against no sites: JavaScript object creation -5%, object-heavy code +6%.
+        "HV_HOT": "4",
+        "HV_NO_COPIES": "1",
         "HV_PVG_VBLANK": "1",
         // No HV_BALLOON default (#214 set "0"), so MemoryRelief (KeepAlive.swift) finds no balloon and does nothing:
         // the balloon is untried on a phone, it can punch a whole 16 KB page for a 4 KB one the guest lists
@@ -42,7 +47,7 @@ enum EngineTuning {
         if [30, 120].contains(d.integer(forKey: refreshKey)) { env["HV_HZ"] = String(d.integer(forKey: refreshKey)) }
         if d.bool(forKey: superblocksKey) { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }
         if d.object(forKey: groupsKey) as? Bool == false { env["HV_GROUPS"] = "0" }
-        if d.object(forKey: sitesKey) as? Bool == false { env["HV_SITES"] = "0"; env["HV_GSITES"] = "0" }
+        if d.object(forKey: sitesKey) as? Bool == false { env["HV_SITES"] = "0"; env["HV_GSITES"] = "0"; env["HV_HOT"] = "0" }
         if d.bool(forKey: wfiSpinKey) { env["HV_WFI_SPIN"] = "50" }
         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
