@@ -25,7 +25,7 @@ static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT], hv_no_fast_resume;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC", "HV_REGIONS", "HV_STACK", "HV_SITES",
-    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES", "HV_SHORT_EXITS", "HV_IJC_WAY1", "HV_HOT_SIGNAL", "HV_HOT_FULLSEG", "HV_KSITES", "HV_SITE_STACK", "HV_ACK_QUIET"};
+    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES", "HV_SHORT_EXITS", "HV_IJC_WAY1", "HV_HOT_SIGNAL", "HV_HOT_FULLSEG", "HV_KSITES", "HV_SITE_STACK", "HV_ACK_QUIET", "HV_JIT_RELEASE", "HV_MEM_MAP"};
 
 /* Waiting and waking (dispatch.c, wait_for_interrupt): what the environment does not set. */
 static void wait_knobs_init(void) {
@@ -58,7 +58,7 @@ int hv_knob_set(HvMachine *m, const char *name, int value) {
     for (int i = 0; i < HV_K_COUNT; i++)
         if (!strcmp(name, hv_knob_names[i])) {
             hv_knob[i] = value;
-            if ((i >= HV_K_WFI_EXACT && i <= HV_K_VBLANK_DUE) || i == HV_K_PHASES || i == HV_K_HOTSIGNAL || i == HV_K_ACKQUIET) return 1; /* waiting and waking, and sampling: nothing translated depends on these */
+            if ((i >= HV_K_WFI_EXACT && i <= HV_K_VBLANK_DUE) || i == HV_K_PHASES || i == HV_K_HOTSIGNAL || i == HV_K_ACKQUIET || i == HV_K_JITRELEASE || i == HV_K_MEMMAP) return 1; /* waiting and waking, and sampling: nothing translated depends on these */
             __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
             hv_machine_kick_all(m);
             return 1;
@@ -151,6 +151,12 @@ static int init_rest(HvMachine *m) {
     /* HV_ACK_QUIET=1: a CPU translating a block (with the waits for the host to bring code or the JIT region back, and for
        the lock to publish it) or ticking devices is quiet: a TLBI or a page becoming code need not wait for its ack. If one
        did not, it looks the block up again (hv_cpu_quiet, hv_cpu_loud; test_ackquiet). Off: unmeasured. */
+    /* HV_JIT_RELEASE, a sum: 1, the pages of an evicted code-cache segment (and of the whole cache at a flush) go back to the
+       OS zeroed (MADV_ZERO through the writable view; MADV_FREE_REUSABLE+REUSE where that is refused, as macOS does for
+       MAP_JIT); 2, so do the block records of that segment (and every block and exit record at a flush). The segment is
+       written again right away, and iOS would otherwise bring each dead page back from its compressor or swap first.
+       HV_MEM_MAP=1: with HV_PHASES, a line of where our memory is (code cache, records, caches, guest RAM: in memory and
+       compressed). Both read where they are used; set live, neither needs a flush. Off: unmeasured. */
     /* HV_SITE_STACK: sites off SP (1) and x29 (2) are a part of their own (HV_SITES_STACK_READ). Off: unmeasured. */
     if (getenv("HV_SITE_STACK")) hv_knob[HV_K_SITESTACK] = atoi(getenv("HV_SITE_STACK"));
     if (getenv("HV_STACK")) hv_knob[HV_K_STACK] = atoi(getenv("HV_STACK"));

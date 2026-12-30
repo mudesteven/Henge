@@ -59,6 +59,16 @@ void hv_jit_finish_words(HvJitRegion *region, uint32_t *const *words, size_t n);
    iOS's compressor keeps for next to nothing, where old code would be kept compressed. No instruction-cache work: the
    next code written there is finished as it is written. */
 void hv_jit_discard(HvJitRegion *region, uint32_t *start, size_t words);
+/* HV_JIT_RELEASE: the whole pages of code nothing will run before it is written there anew go back to the OS, through the
+   writable view: madvise MADV_ZERO (they read as zeros after; what iOS had compressed or swapped out is dropped, not brought
+   back first). Where the kernel refuses that (macOS does for MAP_JIT memory), MADV_FREE_REUSABLE and MADV_FREE_REUSE: the
+   contents may stay. Never written by hand: that would bring the pages back. Partial pages at the ends are left as they
+   are. 1: MADV_ZERO took them; 2: the second way; -1: neither; 0: no whole page. */
+int hv_jit_release(HvJitRegion *region, uint32_t *start, size_t words);
+/* The same for ordinary memory (records). */
+int hv_mem_release(void *start, size_t bytes);
+/* HV_MEM_MAP: bytes of [start, start + bytes) in memory, and held by the compressor or swap (mincore). One caller at a time. */
+int hv_mem_count(const void *start, size_t bytes, uint64_t *resident, uint64_t *compressed);
 /* Debugging (HV_JIT_POISON): zero `words` instructions at start (an executable address), so running them faults. */
 void hv_jit_poison(HvJitRegion *region, uint32_t *start, size_t words);
 
