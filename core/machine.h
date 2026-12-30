@@ -131,6 +131,7 @@ typedef struct HvStats {
     uint64_t code_ijc[3];     /* code changes: no cached target into the page, its VA page's targets dropped, all dropped (HV_IJC_PAGES) */
     uint64_t ijc_reset_kind[4]; /* whole branch-cache drops: user half, kernel half, one process's by TLBI ASID, one process's by a range of 64 MB or more */
     uint64_t kernel_ranges;   /* big kernel-range TLBIs, dropped by range rather than with everything */
+    uint64_t klinear[4];      /* HV_KLINEAR: chunks filled; found not linear; looked at page by page (filled or not); dropped one by one (all at once not counted) */
     uint64_t tlb_range_flushes; /* and that dropped only the TLB entries in the range */     /* of hv_ijc_resolve's lookups, ones that walked for the target page */   /* hv_ijc_resolve could not: chaining off/odd target, filters full, no TLB entry, block not made yet */   /* the same for hv_ijc_resolve's fills */
     uint64_t fill_kind[4];    /* ijc fills into an empty slot, over another live salt, over the same salt, over a dead salt */
     uint64_t flush_why[8];
@@ -379,6 +380,7 @@ typedef struct HvMachine {
     int regions;             /* HV_REGIONS, likewise */
     int stack;               /* HV_STACK, likewise */
     int kstack;              /* HV_KSTACK, likewise */
+    int klinear;             /* HV_KLINEAR, likewise: EL1 loads look in HvCpu.klinear first (and refills fill it) */
     int short_exits;         /* HV_SHORT_EXITS, likewise */
     int ksites;              /* HV_KSITES, likewise: a sum of HV_KSITES_* */
     int sites;               /* HV_SITES, likewise */
@@ -602,7 +604,7 @@ int hv_ic_ivau_drops(void);
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
 enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_JITSEGS, HV_K_FASTEXC, HV_K_REGIONS, HV_K_STACK, HV_K_SITES,
-    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_KSTACK, HV_K_NOCOPIES, HV_K_SHORTEXITS, HV_K_IJCWAY1, HV_K_HOTSIGNAL, HV_K_HOTFULLSEG, HV_K_KSITES, HV_K_SITESTACK, HV_K_ACKQUIET, HV_K_COUNT };
+    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_KSTACK, HV_K_NOCOPIES, HV_K_SHORTEXITS, HV_K_IJCWAY1, HV_K_HOTSIGNAL, HV_K_HOTFULLSEG, HV_K_KSITES, HV_K_SITESTACK, HV_K_ACKQUIET, HV_K_KLINEAR, HV_K_COUNT };
 /* HV_GSITES, a sum of: what has a site (HvCpu.sites) as single loads do with HV_SITES. */
 /* PLAIN: groups (those of the two above) have one outside HV_REGIONS too, with HV_GROUPS alone. */
 enum { HV_GSITES_LOAD_GROUPS = 1, HV_GSITES_STORE_GROUPS = 2, HV_GSITES_STORES = 4, HV_GSITES_PAIRS = 8, HV_GSITES_PLAIN = 16 };

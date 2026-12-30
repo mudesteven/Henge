@@ -151,6 +151,7 @@ static int word_kind(uint32_t w) {
         int x_imm = (w & 0xff800000) == 0xf9000000;
         if (rn == 28) return x_imm && off < HV_CPU_X(31) ? USER_REGS : x_imm && off >= HV_CPU_SITES && off < HV_CPU_TLB ? USER_CHECK : USER_GLUE;
         if (x_imm && SCRATCH(rn) && (off == HV_CPU_TLB || off == HV_CPU_TLB + 8)) return USER_CHECK;
+        if (x_imm && SCRATCH(rn) && (off == (HV_CPU_KLINEAR & 0xfff) || off == (HV_CPU_KLINEAR & 0xfff) + 8)) return USER_CHECK; /* HV_KLINEAR (and a few grouped accesses there) */
         return USER_MEM;
     }
     if ((w & 0x7c000000) == 0x14000000 || (w & 0xfe000000) == 0xd6000000) return USER_GLUE; /* B, BR, RET: between blocks */

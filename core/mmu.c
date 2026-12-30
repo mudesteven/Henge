@@ -202,6 +202,43 @@ static int user_entry(const HvCpu *cpu, uint32_t code) {
     return !((entry_va(&e) >> 55) & 1);
 }
 
+/* ---- HV_KLINEAR (HvCpu.klinear) ----
+   Each live slot is a cached translation of a whole 32 MB chunk of kernel VAs, as a real TLB keeps a block entry. So whatever drops
+   the entry of any page in it drops it too: a TLBI by VA or range here (clear_va, hv_tlb_flush_kernel_range) or from another CPU
+   (klinear_drop_remote), and everything that empties the TLB (tlb_empty, hv_tlb_flush_all). Only loads use it, never stores: no
+   page in it may be read-only for them, nor code (settle_code_page). Filled by klinear_fill alone. */
+#define KLINEAR_SIZE (1ull << HV_KLINEAR_BITS)
+#define KLINEAR_LOW 0x00ffffffffffffffull /* tagged addresses: by the low 56 bits, as TLBIs name them */
+#define KLINEAR_PATIENCE 8 /* refills in a chunk of small pages before it is looked at page by page (2048 of them) */
+
+static void klinear_drop_all(HvCpu *cpu) {
+    if (!cpu->klinear_used) return;
+    for (uint32_t s = 0; s < HV_KLINEAR_SLOTS; s++) {
+        __atomic_store_n(&cpu->klinear[s].tag, hv_klinear_empty(s), __ATOMIC_RELAXED);
+        cpu->klinear_no[s] = 0;
+        cpu->klinear_seen[s] = 0;
+    }
+    cpu->klinear_used = 0;
+}
+
+/* The chunks of the span from va, by the CPU itself. */
+static void klinear_drop(HvCpu *cpu, uint64_t va, uint64_t len) {
+    if (!cpu->klinear_used) return;
+    uint64_t first = (va & KLINEAR_LOW) >> HV_KLINEAR_BITS, last = ((va & KLINEAR_LOW) + (len ? len - 1 : 0)) >> HV_KLINEAR_BITS;
+    if (last - first >= HV_KLINEAR_SLOTS) {
+        klinear_drop_all(cpu);
+        return;
+    }
+    for (uint64_t c = first; c <= last; c++) {
+        uint32_t s = (uint32_t)c & (HV_KLINEAR_SLOTS - 1);
+        uint64_t tag = cpu->klinear[s].tag;
+        if (((cpu->klinear_no[s] & KLINEAR_LOW) >> HV_KLINEAR_BITS) == c) cpu->klinear_no[s] = 0; /* may be linear now */
+        if (!hv_klinear_live(tag) || ((tag + HV_TLB_ADJ) & KLINEAR_LOW) >> HV_KLINEAR_BITS != c) continue;
+        __atomic_store_n(&cpu->klinear[s].tag, hv_klinear_empty(s), __ATOMIC_RELAXED);
+        if (cpu->m) cpu->m->stats.klinear[3]++;
+    }
+}
+
 static void tlb_empty(HvCpu *cpu);
 
 void hv_tlb_flush(HvCpu *cpu) {
@@ -229,6 +266,7 @@ static void tlb_empty(HvCpu *cpu) {
     }
     hv_stack_drop(cpu);
     hv_site_drop(cpu);
+    klinear_drop_all(cpu);
     cpu->nuser_fills = 0;
     cpu->nkernel_fills = 0;
 }
@@ -537,6 +575,7 @@ void hv_tlb_flush_all(HvCpu *cpu) {
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST); /* the walks come after whatever led to the TLBI */
     cpu->m->stats.tlb_flushes++;
+    klinear_drop_all(cpu); /* not walked again: filled again by the refills that need it */
     uint64_t t0 = cpu->m->stats_interval ? ticks() : 0;
     WalkCache wc;
     walk_cache_init(&wc);
@@ -685,6 +724,7 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
         uint64_t pg = tag & 0x00ffffffffffffffull;
         if (pg < hi && pg + PAGE_MASK + 1 > lo) hv_tlb_clear(cpu, c);
     }
+    klinear_drop(cpu, va, len);
     hv_ijc_reset(cpu, 1);
 }
 
@@ -862,6 +902,7 @@ static int entry_maps(const HvTlbEntry *e, uint64_t va) {
    Whichever address space the TLBI names: one by VA drops global pages too (the shared region's), and entries do not say
    whether they are. */
 static void clear_va(HvCpu *cpu, uint64_t va, uint32_t idx) {
+    klinear_drop(cpu, va, 1); /* a chunk holding the page */
     if ((cpu->sites_loose | (va >> 55 & 1 ? cpu->ksites_loose : 0)) & hv_site_bits(va, 1)) hv_site_drop(cpu); /* HV_KSITES: kernel pages alone */
     int exact = hv_knob[HV_K_TLBIEXACT];
     for (int el = 0; el < 3; el++) {
@@ -1166,6 +1207,23 @@ static void drop_tag(HvPerCpu *p, uint64_t *tag, uint64_t have, uint64_t empty, 
     __atomic_compare_exchange_n(tag, &have, empty, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED); /* else target just put another there: a walk of its */
 }
 
+/* HV_KLINEAR: target's chunks that hold pages of the span from va (by the low 56 bits), as drop_remote_slot does its entries:
+   it may be past its check of one, so it must be seen to leave its block (drop_tag says so). A chunk it fills meanwhile is filled in
+   a walk of every page (klinear_fill), which the TLBI finds raced. */
+static void klinear_drop_remote(HvCpu *target, uint64_t va, uint64_t span, int *wait) {
+    uint64_t first = (va & KLINEAR_LOW) >> HV_KLINEAR_BITS, last = ((va & KLINEAR_LOW) + (span ? span - 1 : 0)) >> HV_KLINEAR_BITS;
+    uint64_t n = last - first >= HV_KLINEAR_SLOTS ? HV_KLINEAR_SLOTS : last - first + 1; /* the slots those name: each once */
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t s = (uint32_t)(first + i) & (HV_KLINEAR_SLOTS - 1);
+        uint64_t have = __atomic_load_n(&target->klinear[s].tag, __ATOMIC_RELAXED);
+        if (!hv_klinear_live(have)) continue;
+        uint64_t c = ((have + HV_TLB_ADJ) & KLINEAR_LOW) >> HV_KLINEAR_BITS;
+        if (c < first || c > last) continue;
+        drop_tag(target->pc_state, &target->klinear[s].tag, have, hv_klinear_empty(s), wait);
+        if (target->m) target->m->stats.klinear[3]++;
+    }
+}
+
 /* HV_KSITES: may target have copies of its kernel entries? Once the knob is off no code fills them, but what was filled before stays
    until the CPU drops it; the knob may come back on before. */
 static int ksites_on(const HvCpu *target) { return target->m->ksites || __atomic_load_n(&target->ksites_used, __ATOMIC_RELAXED); }
@@ -1234,6 +1292,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid, int *wait) {
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     /* fetched: the target may be running code from the page: it must leave and look again */
     int fetched = drop_remote_slot(target, idx, va, 1ull << HV_TLB_PAGE_BITS, wait);
+    klinear_drop_remote(target, va, 1ull << HV_TLB_PAGE_BITS, wait);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (*wait & HV_DROP_OPEN) { /* the stack's page is a copy of an entry (hv_stack_drop) */
         hv_stack_drop(target);
@@ -1272,6 +1331,7 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
     int fetched = 0;
     for (uint64_t i = 0; i < npages && i < HV_TLB_SIZE; i++) /* past HV_TLB_SIZE pages the slots come round again */
         fetched |= drop_remote_slot(target, (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1), va, npages << HV_TLB_PAGE_BITS, wait);
+    klinear_drop_remote(target, va, npages << HV_TLB_PAGE_BITS, wait);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (*wait & HV_DROP_OPEN) { /* the stack's page is a copy of an entry (hv_stack_drop) */
         hv_stack_drop(target);
@@ -1340,6 +1400,60 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
     return p;
 }
 
+/* HV_KLINEAR: is the chunk from va (32 MB) mapped linearly onto one RAM region, by valid global entries of 16 KB or more that EL1
+   may read with PAN set (so whatever PAN is: EL0 has no access to any of it)? Then *addend is what translated code adds. */
+static int klinear_verify(HvCpu *cpu, uint64_t chunk, int64_t *addend, int *paged) {
+    WalkCache wc;
+    walk_cache_init(&wc);
+    uint64_t pa0 = 0;
+    for (uint64_t o = 0; o < KLINEAR_SIZE;) {
+        HvWalk w;
+        walk_cached(cpu, chunk + o, HV_ACC_READ, 1, 1, &w, &wc);
+        if (w.fsc || !w.r || w.ng || w.block_size < (1ull << HV_TLB_PAGE_BITS)) return 0;
+        if (!o) pa0 = w.pa;
+        else if (w.pa != pa0 + o) return 0;
+        if (w.block_size < KLINEAR_SIZE) *paged = 1;
+        o += w.block_size - ((chunk + o) & (w.block_size - 1)); /* to the next entry */
+    }
+    HvRam *ram = ram_of(cpu->m, pa0);
+    if (!ram || pa0 + KLINEAR_SIZE - ram->pa > ram->size) return 0;
+    *addend = (int64_t)((uint64_t)(uintptr_t)(ram->host + (pa0 - ram->pa)) - chunk);
+    return 1;
+}
+
+/* After a refill at EL1 of va, a kernel VA (w: its walk): its chunk, if it is linear and not known to be otherwise. A chunk of small
+   pages only once it has had a few refills (it takes 2048 looks). In a walk of every page, so that another CPU's TLBI of any of them
+   meanwhile finds it raced (hv_tlbi_drop_remote_va) and is tried again, or left to this CPU. */
+static void klinear_fill(HvCpu *cpu, uint64_t va, const HvWalk *w) {
+    uint32_t s = hv_klinear_slot(va);
+    uint64_t chunk = va & ~(KLINEAR_SIZE - 1);
+    if (cpu->klinear[s].tag == chunk - HV_TLB_ADJ || cpu->klinear_no[s] == chunk + 1) return;
+    cpu->klinear_used = 1;
+    if (w->ng || w->block_size < (1ull << HV_TLB_PAGE_BITS)) {
+        cpu->klinear_no[s] = chunk + 1;
+        return;
+    }
+    if (w->block_size < KLINEAR_SIZE) {
+        if (cpu->klinear_no[s] != chunk + 2) cpu->klinear_no[s] = chunk + 2, cpu->klinear_seen[s] = 0;
+        if (++cpu->klinear_seen[s] < KLINEAR_PATIENCE) return;
+    }
+    int64_t addend = 0;
+    int paged = 0;
+    walk_begin(cpu, HV_WALK_ANY);
+    int ok = klinear_verify(cpu, chunk, &addend, &paged);
+    if (ok) {
+        __atomic_store_n(&cpu->klinear[s].tag, hv_klinear_empty(s), __ATOMIC_RELAXED); /* another chunk's, until both halves are this one's */
+        cpu->klinear[s].addend = addend;
+        __atomic_store_n(&cpu->klinear[s].tag, chunk - HV_TLB_ADJ, __ATOMIC_RELEASE);
+        cpu->klinear_no[s] = 0;
+    } else {
+        cpu->klinear_no[s] = chunk + 1;
+    }
+    walk_end(cpu);
+    cpu->m->stats.klinear[ok ? 0 : 1]++;
+    if (paged) cpu->m->stats.klinear[2]++;
+}
+
 /* A TLB miss in translated code, before the full helper: walk and fill, and
    say whether the fast path will now succeed (0) or the helper must do the
    access (a fault, device memory, a write to a code page, an unusual spot in
@@ -1364,6 +1478,7 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     if (!w.fsc) tlb_fill(cpu, va, el, &w);
     walk_end(cpu);
     if (w.fsc) return 1;
+    if (table && (va >> 55 & 1) && cpu->m->klinear) klinear_fill(cpu, va, &w);
     uint32_t code = hv_tlb_code((va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t tag = write ? cpu->tlb_w[code].tag : cpu->tlb_r[code].tag;
     if (cpu->m->stats_interval) cpu->pc_state->hot.refills++;
