@@ -70,13 +70,17 @@ enum JITBootstrap {
     /// device has more than 8 GB.
     static let defaultCodeCacheMB: Int = {
         let limit = Entitlements.memoryLimitAtLaunch, physical = ProcessInfo.processInfo.physicalMemory
-        if limit >= 5_500 << 20 { return physical > 9 << 30 ? 1536 : 1024 }
+        // 768 MB, not 1 GB, on 8 GB devices: M2 iPad 2026-12-30, opening apps and Safari with a 3 GB Mac, 1 GB left
+        // iOS swapping (1.5-3.2K pages in/s, 4-7K decompressed/s) and cost 275% of a CPU; 768 MB 205% (-25%), swap-ins
+        // near 0. 512 MB came to 231%: it re-translates too often.
+        if limit >= 5_500 << 20 { return physical > 9 << 30 ? 1536 : 768 }
         return limit >= 3_500 << 20 ? 1024 : 512
     }()
     static let jitBytes: Int = {
         switch (UserDefaults.standard.object(forKey: codeCacheKey) as? Int) ?? defaultCodeCacheMB {
         case 1536: return 1536 << 20
         case 512: return 512 << 20
+        case 768: return 768 << 20
         default: return 1024 << 20
         }
     }()
