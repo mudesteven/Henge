@@ -141,7 +141,14 @@ static Exits consistent(const char *when) {
             memcpy(&lit, to + 2, 8);
             wrong += lit != m.slots[i];
             jumps[n++] = (uintptr_t)to;
-        } else bad++, why = "a B";
+        } else {
+            bad++, why = "a B";
+            if (bad <= 3) /* what it was: a site the eviction zeroed (HV_JIT_RELEASE) reads 0 */
+                printf("  site of slot %u: word %08x at seg %u (+%#llx), goes to +%#llx; code +%#llx stub +%#llx; the ring fills seg %u (+%#llx), tag %u\n", i, *site,
+                       hv_jit_seg_of(&m, site), (unsigned long long)(site - m.jit.base) * 4, (unsigned long long)(to - m.jit.base) * 4,
+                       (unsigned long long)(code - m.jit.base) * 4, (unsigned long long)(stub - m.jit.base) * 4, hv_jit_seg_of(&m, m.jit.base + m.jit.used),
+                       (unsigned long long)m.jit.used * 4, m.slot_tseg[i]);
+        }
         uint32_t *cond = hv_slot_dec(&m, m.slot_cond[i]); /* the branch before it goes there too, or to the exit's B */
         if (cond && (*cond & 0x7e000000) != 0x36000000) {
             const uint32_t *c = cond + ((*cond & 0x7c000000) == 0x14000000 ? (int32_t)(*cond << 6) >> 6 : (int32_t)(*cond << 8) >> 13);
