@@ -1228,6 +1228,12 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(fill_kind[0]) / 1e3, RATE(fill_kind[1]) / 1e3, RATE(fill_kind[3]) / 1e3, RATE(fill_kind[2]) / 1e3);
         fprintf(stderr, "  light fills into: empty %.0fK/s, live other salt %.0fK/s, dead salt %.0fK/s, same salt %.0fK/s\n",
                 RATE(light_kind[0]) / 1e3, RATE(light_kind[1]) / 1e3, RATE(light_kind[3]) / 1e3, RATE(light_kind[2]) / 1e3);
+        fprintf(stderr, "  light fills by branch: RET %.0fK/s, BR/BLR %.0fK/s, B/BL to another page %.0fK/s\n",
+                RATE(light_site[0]) / 1e3, RATE(light_site[1]) / 1e3, RATE(light_site[2]) / 1e3);
+        fprintf(stderr, "  user fills in the shared region, last filled on this CPU: not since a whole drop %.0fK/s, by another process %.0fK/s, by the same id %.0fK/s, by the same ASID under an older id %.0fK/s\n",
+                RATE(gshare[0]) / 1e3, RATE(gshare[1]) / 1e3, RATE(gshare[2]) / 1e3, RATE(gshare[3]) / 1e3);
+        fprintf(stderr, "  HV_IJC_GLOBAL: fills under the shared salt %.0fK/s light, %.0fK/s dispatcher; pages not global %.0f/s; walks %.0fK/s; shared drops/s whole %.0f, pages %.0f\n",
+                RATE(gfill[0]) / 1e3, RATE(gfill[1]) / 1e3, RATE(gfill[2]), RATE(gfill[3]) / 1e3, RATE(gdrop[0]), RATE(gdrop[1]));
         fprintf(stderr, "  misses at: RET %.0fK/s, BR/BLR %.0fK/s, B/BL %.0fK/s, conditional %.0fK/s, MSR %.0fK/s, other %.0fK/s, unknown %.0fK/s\n",
                 RATE(miss_kind[0]) / 1e3, RATE(miss_kind[1]) / 1e3, RATE(miss_kind[2]) / 1e3, RATE(miss_kind[3]) / 1e3,
                 RATE(miss_kind[4]) / 1e3, RATE(miss_kind[5]) / 1e3, RATE(miss_kind[6]) / 1e3);
@@ -1568,7 +1574,7 @@ static int run_loop(HvCpu *cpu, int one) {
         if (m->chain && !plain && at != m->stop_pc && at != m->stop_pc2 && (int)((at >> 55) & 1) == kernel) { /* branches go to the block with groups */
             HvPerCpu *pcs = cpu->pc_state;
             uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
-            uint64_t tag = at ^ cpu->ijc_salt[kernel];
+            uint64_t tag = at ^ hv_ijc_salt_of(cpu, at, kernel);
             uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
             if (why == 5 && (ent[0] == tag || ent[2] == tag)) {
                 why = 4; /* it was cached: not a miss */
@@ -1610,7 +1616,7 @@ static int run_loop(HvCpu *cpu, int one) {
                 int kind = !old ? 0 : (old >> 48) != (tag >> 48) ? 1 : 2;
                 if (kind == 1) { /* another salt: is it still in use, or dead (dropped address space, reset)? */
                     uint32_t c = (uint32_t)(old >> 48);
-                    int alive = kernel ? (c ^ 0xffff) == cpu->kernel_gen : cpu->asid_cid[cpu->cid_asid[c]] == c;
+                    int alive = kernel ? (c ^ 0xffff) == cpu->kernel_gen : c == cpu->ijc_gcid || cpu->asid_cid[cpu->cid_asid[c]] == c;
                     if (!alive) kind = 3;
                 }
                 cpu->pc_state->hot.fill_kind[kind]++;
