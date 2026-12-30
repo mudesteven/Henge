@@ -27,9 +27,13 @@ enum GuestMemory {
         // nothing kept back made a restart fail to start at all.
         let kept = henge_parked_ram_mb()
         let usable = max(reach > 512 ? reach - 512 : 0, kept)
-        let ram = min(UInt64(mac.ramMB), room, usable, fits) / 512 * 512
+        // HV_RAM_MB in henge-env.txt (read when Henge opens): at most that much, to compare guest RAM sizes on separate boots
+        // (2560 and the like, which the Settings stepper's whole GBs cannot give). Unset: no change.
+        let cap = getenv("HV_RAM_MB").flatMap { UInt64(String(cString: $0).trimmingCharacters(in: .whitespaces)) } ?? 0
+        let ram = min(UInt64(mac.ramMB), room, usable, fits, cap >= 1024 ? cap : UInt64.max) / 512 * 512
         HengeLog.log("session", "guest RAM \(ram) MB (asked \(mac.ramMB), disk room \(room), largest mapping \(reach), "
-                     + "this device fits \(fits == UInt64.max ? "any" : String(fits)), kept from the last Mac \(kept))")
+                     + "this device fits \(fits == UInt64.max ? "any" : String(fits)), kept from the last Mac \(kept)"
+                     + (cap >= 1024 ? ", HV_RAM_MB \(cap)" : "") + ")")
         return ram
     }
 }
