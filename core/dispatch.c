@@ -60,6 +60,30 @@ static int why_translated(const HvBlock *b, const uint32_t *code) {
     return same ? WHY_EVICTED : gen ? WHY_GEN : flags ? WHY_FLAGS : pa ? WHY_PA : va ? WHY_VA : WHY_NEW;
 }
 
+/* HV_JIT_RELEASE (a sum): 1, code nothing leads to any more (an evicted segment, a flushed cache) goes back to the OS
+   zeroed instead of staying dirty; 2, so do the block records (and, at a flush, the exit records) that described it.
+   Their pages would otherwise sit in iOS's compressor or swap until the space is used again, and then be brought back
+   only to be written over. Counted in HvStats.release_*. Every CPU is stopped. */
+static int release_note(HvMachine *m, int r, size_t bytes) {
+    if (r == 1) m->stats.released_mb += bytes >> 20;
+    else if (r == 2) m->stats.release_reusable_mb += bytes >> 20;
+    else if (r < 0) m->stats.release_refused_mb += bytes >> 20;
+    return r;
+}
+static int release_code(HvMachine *m, uint32_t *start, size_t words) {
+    if (!(hv_knob[HV_K_JITRELEASE] & 1) || !words) return 0;
+    uint64_t t0 = mach_absolute_time();
+    int r = release_note(m, hv_jit_release(&m->jit, start, words), words * sizeof(uint32_t));
+    m->stats.release_ticks += mach_absolute_time() - t0;
+    return r;
+}
+static void release_mem(HvMachine *m, void *start, size_t bytes) {
+    if (!(hv_knob[HV_K_JITRELEASE] & 2) || !bytes) return;
+    uint64_t t0 = mach_absolute_time();
+    release_note(m, hv_mem_release(start, bytes), bytes);
+    m->stats.release_ticks += mach_absolute_time() - t0;
+}
+
 void hv_flush_blocks(HvMachine *m) {
     m->stats.block_flushes++;
     m->anyva = hv_knob[HV_K_ANYVA];
@@ -84,6 +108,17 @@ void hv_flush_blocks(HvMachine *m) {
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
         }
     memset(m->hash, 0, sizeof m->hash);
+    size_t held = hv_jit_extent(&m->jit); /* before the layout below empties it */
+    if (m->nblocks) release_mem(m, m->blocks, (size_t)m->max_blocks * sizeof *m->blocks);
+    if (m->nslots) {
+        size_t n = m->nslots < m->max_slots ? m->nslots : m->max_slots;
+        release_mem(m, m->slots, n * sizeof *m->slots), release_mem(m, m->slot_site, n * sizeof *m->slot_site);
+        release_mem(m, m->slot_stub, n * sizeof *m->slot_stub), release_mem(m, m->slot_cond, n * sizeof *m->slot_cond);
+        release_mem(m, m->slot_xa, n * sizeof *m->slot_xa), release_mem(m, m->slot_xpa, n * sizeof *m->slot_xpa);
+        release_mem(m, m->slot_xnext, n * sizeof *m->slot_xnext), release_mem(m, m->slot_xprev, n * sizeof *m->slot_xprev);
+        release_mem(m, m->slot_tseg, n * sizeof *m->slot_tseg), release_mem(m, m->slot_tprev, n * sizeof *m->slot_tprev);
+        release_mem(m, m->slot_tnext, n * sizeof *m->slot_tnext);
+    }
     m->nblocks = 0;
     hv_reset_block_chunks(m);
     m->nslots = 0;
@@ -97,8 +132,9 @@ void hv_flush_blocks(HvMachine *m) {
     /* HV_JIT_CAP lowered: what is beyond it is zeroed once, so it costs iOS nothing to keep (memory pressure A/B: the
        old code there would stay in the compressor). Every CPU is stopped; nothing leads there any more. */
     size_t cap = m->jit.limit && m->jit.limit < m->jit.capacity ? m->jit.limit : m->jit.capacity, clean = m->jit_clean ? m->jit_clean : m->jit.capacity;
-    if (cap < clean) hv_jit_discard(&m->jit, m->jit.base + cap, clean - cap);
+    if (cap < clean && release_code(m, m->jit.base + cap, clean - cap) != 1) hv_jit_discard(&m->jit, m->jit.base + cap, clean - cap);
     m->jit_clean = cap;
+    release_code(m, m->jit.base, held < cap ? held : cap);
     hv_jit_layout(m); /* after the limit: segments of what is used; empties it */
     /* HV_JIT_POISON: nothing old is left to run, so a stale pointer faults where it is used. */
     m->gen_checks = poison_on();
@@ -161,6 +197,11 @@ void hv_evict_blocks(HvMachine *m) {
         dropped += len;
         m->chunk_len[c] = 0;
     }
+    if (first_c != ~0u && (hv_knob[HV_K_JITRELEASE] & 2))
+        for (uint32_t c = first_c;; c = m->chunk_next[c]) {
+            release_mem(m, &m->blocks[(size_t)c * m->block_chunk], (size_t)m->block_chunk * sizeof *m->blocks);
+            if (c == last_c) break;
+        }
     if (first_c != ~0u) {
         m->chunk_next[last_c] = m->free_chunk_head;
         m->free_chunk_head = first_c;
@@ -330,7 +371,7 @@ void hv_evict_blocks(HvMachine *m) {
     if (poison_on()) { /* HV_JIT_POISON: anything still leading into the segment faults there */
         m->gen_checks = 1;
         hv_jit_poison(r, (uint32_t *)lo, r->seg_words);
-    }
+    } else release_code(m, (uint32_t *)lo, r->seg_words);
 #undef GONE
     m->stats.evict_ticks += mach_absolute_time() - t0;
 }
@@ -1030,6 +1071,10 @@ static void print_stats(HvCpu *cpu, int force) {
             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)hv_jit_extent(&m->jit) * 4 / (1 << 20), (unsigned long long)s->flush_full,
             (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, RATE(chained), RATE(chained_next), RATE(chained_far), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
+    if (hv_knob[HV_K_JITRELEASE] || s->released_mb || s->release_refused_mb)
+        fprintf(stderr, "stats: HV_JIT_RELEASE=%d: dead code and records given back to the OS so far: %llu MB zeroed, %llu MB marked reusable (MADV_ZERO refused), %llu MB refused; %.1f ms in all, %.2f ms an eviction\n",
+                hv_knob[HV_K_JITRELEASE], (unsigned long long)s->released_mb, (unsigned long long)s->release_reusable_mb, (unsigned long long)s->release_refused_mb, (double)s->release_ticks / 24e3,
+                s->evictions ? (double)s->release_ticks / 24e3 / (double)s->evictions : 0.0);
     {
         double tot = 0;
         for (int k = 0; k < 6; k++) tot += RATE(why[k]);

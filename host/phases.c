@@ -376,6 +376,41 @@ static void memory_line(void) {
             mem.free_mb, mem.compressor_mb, mem.compressor_holds_mb, mem.decompressions, mem.compressions, mem.swapins, mem.swapouts, mem.pressure);
 }
 
+/* HV_MEM_MAP=1: where our memory is, by what holds it: in memory, and in the compressor or swap (MB). From the stats thread
+   every report; mincore walks every page of each (some 6 GB on a phone: a few ms). */
+static void map_add(uint64_t part[2], const void *p, size_t n) {
+    uint64_t r, c;
+    if (p && !hv_mem_count(p, n, &r, &c)) part[0] += r, part[1] += c;
+}
+static void memory_map_line(HvMachine *m) {
+    static const char *const name[8] = {"code cache", "block records", "exit records", "machine (block hash, CPU caches)",
+                                        "indirect-branch caches", "CPUs (TLBs)", "guest RAM", "guest RAM, other"};
+    uint64_t part[8][2] = {{0}};
+#define ADD(k, p, n) map_add(part[k], (p), (n))
+    ADD(0, m->jit.base, m->jit.capacity * sizeof(uint32_t));
+    ADD(1, m->blocks, (size_t)m->max_blocks * sizeof *m->blocks);
+    size_t ns = m->max_slots;
+    ADD(2, m->slots, ns * sizeof *m->slots), ADD(2, m->slot_site, ns * sizeof *m->slot_site), ADD(2, m->slot_stub, ns * sizeof *m->slot_stub);
+    ADD(2, m->slot_cond, ns * sizeof *m->slot_cond), ADD(2, m->slot_xa, ns * sizeof *m->slot_xa), ADD(2, m->slot_xpa, ns * sizeof *m->slot_xpa);
+    ADD(2, m->slot_xnext, ns * sizeof *m->slot_xnext), ADD(2, m->slot_xprev, ns * sizeof *m->slot_xprev), ADD(2, m->slot_tseg, ns * sizeof *m->slot_tseg);
+    ADD(2, m->slot_tprev, ns * sizeof *m->slot_tprev), ADD(2, m->slot_tnext, ns * sizeof *m->slot_tnext), ADD(2, m->slot_free, ns * sizeof *m->slot_free);
+    ADD(3, m, sizeof *m);
+    for (int i = 0; i < HV_MAX_CPUS; i++) ADD(4, m->percpu[i].ijc, (size_t)HV_IJC_TABLES * HV_IJC_TABLE_BYTES);
+    for (int i = 0; i < m->ncpus; i++) ADD(5, m->cpus[i], sizeof *m->cpus[i]);
+    for (int i = 0; i < m->nram; i++) ADD(m->main_ram == &m->ram[i] ? 6 : 7, m->ram[i].host, m->ram[i].size);
+#undef ADD
+    fprintf(stderr, "phases: memory by part (MB in memory / compressed or swapped):");
+    for (int k = 0; k < 8; k++) fprintf(stderr, "%s %s %.0f / %.0f", k ? ";" : "", name[k], part[k][0] / 1048576.0, part[k][1] / 1048576.0);
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS && n >= TASK_VM_INFO_REV5_COUNT)
+        fprintf(stderr, "; the task's ledgers: internal %.0f, compressed %.0f, reusable %.0f, graphics %.0f / %.0f, media %.0f / %.0f, purgeable %.0f / %.0f",
+                vi.internal / 1048576.0, vi.compressed / 1048576.0, vi.reusable / 1048576.0, vi.ledger_tag_graphics_footprint / 1048576.0,
+                vi.ledger_tag_graphics_footprint_compressed / 1048576.0, vi.ledger_tag_media_footprint / 1048576.0, vi.ledger_tag_media_footprint_compressed / 1048576.0,
+                vi.ledger_purgeable_nonvolatile / 1048576.0, vi.ledger_purgeable_novolatile_compressed / 1048576.0);
+    fprintf(stderr, "\n");
+}
+
 void hv_phases_last_memory(double *footprint_mb, double *task_decompressions_per_s, double *device_decompressions_per_s, int *pressure) {
     *footprint_mb = mem.ok ? mem.footprint_mb : -1, *task_decompressions_per_s = mem.task_decompressions;
     *device_decompressions_per_s = mem.decompressions, *pressure = mem.pressure;
@@ -441,6 +476,7 @@ void hv_phases_report(HvMachine *m, const HvStats *now, const HvStats *last, dou
         }
         fprintf(stderr, "\n");
         memory_line();
+        if (hv_knob[HV_K_MEMMAP]) memory_map_line(m);
         qsort(top, TOPS, sizeof top[0], by_count);
         fprintf(stderr, "phases: most in these functions (offset in the app%s):", "");
         for (int i = 0; i < 16 && top[i].n; i++) {
