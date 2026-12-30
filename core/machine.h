@@ -66,6 +66,11 @@ _Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN | HV
 
 #define HV_MAX_RAM 8
 #define HV_MAX_MMIO 48
+/* In the flags word an indirect-branch cache miss passes to hv_ijc_resolve: which kind of branch it was (--stats). */
+#define HV_IJC_SITE_RET (1u << 28)
+#define HV_IJC_SITE_BR (2u << 28)
+#define HV_IJC_SITE_B (3u << 28)
+#define HV_IJC_SITE_MASK (3u << 28)
 #define HV_BLOCK_HASH (1 << 21) /* one bucket per block: chains are walked on every front-cache miss */
 #define HV_JC_BITS 16
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
@@ -118,6 +123,11 @@ typedef struct HvStats {
     uint64_t fr_fail[5];    /* SVCs and ERETs that went to their block without the dispatcher */
     uint64_t protect_kind[3]; /* a page becoming code, per CPU: not mapped writable, one entry, scan */
     uint64_t light_region[2]; /* user light fills: in the shared region (0x18..0x28 << 28), elsewhere */
+    uint64_t light_site[3];   /* light fills by the kind of branch that missed: RET, BR/BLR, the rest (B/BL to another page, mostly) */
+    uint64_t gfill[4];        /* HV_IJC_GLOBAL: fills under the shared salt from hv_ijc_resolve, from the dispatcher; targets turned away
+                                 (page not global); walks to find out */
+    uint64_t gshare[4];       /* user fills in the shared region, by what this CPU last filled at the VA (gshadow_note in mmu.c) */
+    uint64_t gdrop[2];        /* HV_IJC_GLOBAL: shared salt started over; pages of it dropped */
     uint64_t chained_early;   /* exits chained as their block was placed */
     uint64_t chained_far;     /* exits chained out of their B's reach: the stub follows the slot */
     uint64_t chained_next;    /* exits chained to the block placed right after theirs: a NOP, no branch (hv_chain_insn) */
@@ -192,7 +202,8 @@ typedef struct HvTlbStash {
    per CPU in HvPerCpu.hot (one shared HvStats line pulled across cores at each of those): hv_stats_collect adds them
    into HvMachine.stats, under the same names, for the --stats line and the tests. */
 #define HV_HOT_ARRAYS(X) X(why, 6) X(helper, 12) X(fr_fail, 5) X(fill_kind, 4) X(light_kind, 4) X(light_region, 2) X(light_fail, 4) X(slow_why, 6) X(tlb_miss_kind, 4) \
-    X(wfi_end, 7) X(wfi_len, 8) X(wake_lat, 6) X(wake_from, 3) X(irq_ack, 5)
+    X(wfi_end, 7) X(wfi_len, 8) X(wake_lat, 6) X(wake_from, 3) X(irq_ack, 5) \
+    X(light_site, 3) X(gfill, 4) X(gshare, 4) X(gdrop, 2)
 #define HV_HOT_SCALARS(X) X(fast_resumes) X(ijc_fills) X(ijc_light) X(light_walks) X(refills) X(exceptions) X(interrupts) X(fetch_walks) X(wfi) X(wfi_ticks) X(wake_lat_ticks) X(timer_late_ticks)
 typedef struct HvHotStats {
 #define HV_HOT_A(f, n) uint64_t f[n];
@@ -275,6 +286,13 @@ typedef struct HvPerCpu {
     /* The global user pages (nG clear: macOS's shared region) it ever mapped, by the low 18 bits of the page number, and
        the lowest and highest. A TLBI that names an ASID drops them for every one (page_global). */
     uint64_t global_pages[1 << 12], global_lo, global_hi;
+    /* --stats: the last user fill of each (hashed) VA of the shared region, by which process (user id, ASID), and gshadow_gen
+       then, which goes up wherever HV_IJC_GLOBAL's shared salt would start over: so a fill says whether that salt would
+       have had the target already (hot.gshare). Touched only while stats are on. */
+    struct { uint64_t va; uint32_t cid, asid, gen, pad; } gshadow[1 << 14];
+    uint32_t gshadow_gen;
+    uint32_t gfill_light;        /* a fill from hv_ijc_resolve (for hot.gfill) */
+    uint64_t gwalk_va, gwalk_pa; /* HV_IJC_GLOBAL: the page hv_ijc_resolve just walked for (| 1), and its PA (| 1) if global, else 0 */
     /* The pages it may be running code from, hashed: the executable ones it mapped, of the process that runs (since it was
        switched to) and of the kernel (ever). See may_run. */
     uint64_t ran_user[1 << 10], ran_kernel[1 << 12];
@@ -605,7 +623,7 @@ int hv_ic_ivau_drops(void);
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
 enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_JITSEGS, HV_K_FASTEXC, HV_K_REGIONS, HV_K_STACK, HV_K_SITES,
-    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_KSTACK, HV_K_NOCOPIES, HV_K_SHORTEXITS, HV_K_IJCWAY1, HV_K_HOTSIGNAL, HV_K_HOTFULLSEG, HV_K_KSITES, HV_K_SITESTACK, HV_K_ACKQUIET, HV_K_JITRELEASE, HV_K_MEMMAP, HV_K_COUNT };
+    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_KSTACK, HV_K_NOCOPIES, HV_K_SHORTEXITS, HV_K_IJCWAY1, HV_K_HOTSIGNAL, HV_K_HOTFULLSEG, HV_K_KSITES, HV_K_SITESTACK, HV_K_ACKQUIET, HV_K_JITRELEASE, HV_K_MEMMAP, HV_K_IJCGLOBAL, HV_K_COUNT };
 /* HV_GSITES, a sum of: what has a site (HvCpu.sites) as single loads do with HV_SITES. */
 /* PLAIN: groups (those of the two above) have one outside HV_REGIONS too, with HV_GROUPS alone. */
 enum { HV_GSITES_LOAD_GROUPS = 1, HV_GSITES_STORE_GROUPS = 2, HV_GSITES_STORES = 4, HV_GSITES_PAIRS = 8, HV_GSITES_PLAIN = 16 };

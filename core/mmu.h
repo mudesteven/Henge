@@ -55,6 +55,13 @@ static inline uint32_t hv_ijc_index(uint64_t tag) {
 static inline uint32_t hv_ijc_key(uint64_t va, uint64_t salt) {
     return (uint32_t)(((va >> 14) * 0x9e3779b97f4a7c15ull ^ (salt >> 48) * 0xc2b2ae3d27d4eb4full) >> 44);
 }
+/* The salt a lookup of va uses (translated code computes the same): the kernel's, or the user one of va's piece, which is
+   the process's own or, HV_IJC_GLOBAL, the CPU's shared one (HvCpu.ijc_rsalt). */
+static inline uint64_t hv_ijc_salt_of(const HvCpu *cpu, uint64_t va, int kernel) {
+    return kernel ? cpu->ijc_salt[1] : cpu->rsalt_on ? cpu->ijc_rsalt[(va >> HV_IJC_RSALT_SHIFT) & (HV_IJC_RSALTS - 1)] : cpu->ijc_salt[0];
+}
+/* HV_IJC_GLOBAL: forget every target cached under the shared salt (a TLBI of everything, or one left out). */
+void hv_ijc_global_drop(HvCpu *cpu);
 /* Forget one address space's cached user targets. */
 void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid);
 /* TTBR0 changed: use the new address space's user entries. */

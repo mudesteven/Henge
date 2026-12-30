@@ -91,6 +91,14 @@ _Static_assert(HV_TLB_INVALID >> (64 - HV_TLB_PAGE_BITS) != 0, "no page has the 
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
 #define HV_CPU_TLB 0x7c00
 #define HV_CPU_RET_TAB 0x205000 /* just past the TLB */
+/* HV_IJC_GLOBAL: the salt for a user target, by its VA's 512 MB piece ((va >> 29) & 127: the first 64 GB, all of a
+   process's VA unless it asked for more). Every entry is ijc_salt[0], but those of the shared region's pieces
+   (0x180000000-0x27fffffff) when the knob is on: those hold the CPU's shared salt (ijc_gcid), one for every process. */
+#define HV_CPU_IJC_RSALT 0x1f0000
+#define HV_IJC_RSALT_SHIFT 29
+#define HV_IJC_RSALTS 128
+#define HV_IJC_GLO 12 /* the shared region's pieces: 12..19 */
+#define HV_IJC_GN 8
 
 /* Guest CPU state. While a translated block runs, host x28 points here and the
    guest's x0..x17, x19..x27, x29 and x30 live in the same host registers.
@@ -196,7 +204,9 @@ typedef struct HvCpu {
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - HV_CPU_TLB - HV_TLB_BYTES];
+    char rsalt_pad[HV_CPU_IJC_RSALT - HV_CPU_TLB - HV_TLB_BYTES];
+    uint64_t ijc_rsalt[HV_IJC_RSALTS]; /* HV_IJC_GLOBAL: see HV_CPU_IJC_RSALT. Only the CPU's own thread writes it (ijc_salts_sync). */
+    char ret_pad[HV_CPU_RET_TAB - HV_CPU_IJC_RSALT - 8 * HV_IJC_RSALTS];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
     /* HV_NO_COPIES: the groups whose check failed last (hv_group_refill), by where their HvHelperInfo is: which one, with the
        page (bit 63: and a refill was no use), and fill_seq after that refill. */
@@ -248,6 +258,11 @@ typedef struct HvCpu {
        by ASID) gets a fresh id, as the TLB stashes are keyed by the whole TTBR0. */
     uint64_t asid_base[65536];
     uint32_t next_cid, kernel_gen;
+    /* HV_IJC_GLOBAL: the user id of targets in global pages of the shared region, which every process of this CPU looks
+       up under it (0: none); pieces of the region (bit per piece from HV_IJC_GLO) where a target was found in a page that
+       is not global, so they use the process's own salt until the shared one is next started over; times the ids ran out. */
+    uint32_t ijc_gcid, ijc_gbad, cid_wraps;
+    uint32_t rsalt_on; /* ijc_rsalt is kept (the knob has been on): lookups in C take the salt from it too. Never goes back to 0. */
     uint64_t ttbr0_changed_at; /* --stats: host time of the last TTBR0 change */
 
     /* Generic timer: physical and virtual. The counter is host time scaled to 24 MHz. */
@@ -412,6 +427,7 @@ _Static_assert(offsetof(HvCpu, ijc_thunk) == HV_CPU_IJC_THUNK, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, spsel) == HV_CPU_SPSEL, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sp_el1) == HV_CPU_SP_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ijc_tab) == HV_CPU_IJC_TAB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ijc_rsalt) == HV_CPU_IJC_RSALT && (HV_CPU_IJC_RSALT & 0xfff) == 0, "HvCpu layout: one ADD (lsl 12) reaches it");
 _Static_assert(HV_IJC_TABLES == 16, "ijc_tab has one pointer per table");
 _Static_assert(sizeof(HvTlbHalf) == 16, "TLB loads and stores index tlb_r and tlb_w with lsl #4");
 

@@ -19,13 +19,13 @@ extern void hv_chain_thunk(void);
 extern void hv_ijc_thunk(void);
 extern void hv_xjump_thunk(void);
 extern void hv_group_thunk(void);
-extern void hv_short_chain(void), hv_short_xjump(void);
+extern void hv_short_chain(void), hv_short_xjump(void), hv_xjump_thunk_g(void), hv_short_xjump_g(void);
 
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT], hv_no_fast_resume;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC", "HV_REGIONS", "HV_STACK", "HV_SITES",
-    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES", "HV_SHORT_EXITS", "HV_IJC_WAY1", "HV_HOT_SIGNAL", "HV_HOT_FULLSEG", "HV_KSITES", "HV_SITE_STACK", "HV_ACK_QUIET", "HV_JIT_RELEASE", "HV_MEM_MAP"};
+    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES", "HV_SHORT_EXITS", "HV_IJC_WAY1", "HV_HOT_SIGNAL", "HV_HOT_FULLSEG", "HV_KSITES", "HV_SITE_STACK", "HV_ACK_QUIET", "HV_JIT_RELEASE", "HV_MEM_MAP", "HV_IJC_GLOBAL"};
 
 /* Waiting and waking (dispatch.c, wait_for_interrupt): what the environment does not set. */
 static void wait_knobs_init(void) {
@@ -1074,10 +1074,10 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->helper_thunk = (uint64_t)hv_helper_thunk;
     cpu->chain_thunk = (uint64_t)hv_chain_thunk;
     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
-    cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
+    cpu->xjump_thunk = (uint64_t)(hv_knob[HV_K_IJCGLOBAL] == 1 ? hv_xjump_thunk_g : hv_xjump_thunk); /* as ijc_salts_sync */
     cpu->group_thunk = (uint64_t)hv_group_thunk;
     cpu->short_chain = (uint64_t)hv_short_chain;
-    cpu->short_xjump = (uint64_t)hv_short_xjump;
+    cpu->short_xjump = (uint64_t)(hv_knob[HV_K_IJCGLOBAL] == 1 ? hv_short_xjump_g : hv_short_xjump);
     cpu->slots = (uint64_t)(uintptr_t)m->slots;
     cpu->plain_pc = ~0ull;
     cpu->el = 1;

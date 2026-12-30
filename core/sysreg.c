@@ -422,6 +422,7 @@ static void tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uin
         if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] && (since_switch < 480 || late) &&
             (hv_knob[HV_K_SWITCHFLUSH] < 2 || (nth++ & 127) || !hv_tlb_check_all(cpu))) {
             if (cpu->m->stats_interval) cpu->m->stats.flush_skipped++, cpu->m->stats.flush_skipped_late += (uint64_t)late;
+            hv_ijc_global_drop(cpu); /* HV_IJC_GLOBAL: the flush is for the old shared region's global entries, which those are */
             return;
         }
         if (crm == 7 && cpu->m->stats_interval) {

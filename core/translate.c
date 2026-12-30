@@ -329,7 +329,22 @@ static void put_ool(Emit *e, Ool o) {
    block's flags. Guest x0/x1 stay in their registers on the hit path, and
    nothing is stored: the target block just runs. A miss (or exit_req) saves
    x0/x1 and pc and leaves for the dispatcher, which fills the cache. */
+/* HV_IJC_GLOBAL: dst = the salt for the user VA (or tag: they agree in bits 29..35) in host register va, by its 512 MB
+   piece (HvCpu.ijc_rsalt); x6 and x7 are used. */
+static void put_rsalt(Emit *e, int va, int dst) {
+    put(e, UBFM_X(7, va, HV_IJC_RSALT_SHIFT, HV_IJC_RSALT_SHIFT + 6));     /* ubfx x7, va, #29, #7: the piece */
+    put(e, 0x91400000u | (HV_CPU_IJC_RSALT >> 12) << 10 | 28 << 5 | 6); /* add x6, x28, #rsalt, lsl #12 */
+    put(e, 0xf8607800u | 7 << 16 | 6 << 5 | dst);                         /* ldr dst, [x6, x7, lsl #3] */
+}
+_Static_assert(HV_IJC_RSALTS == 128, "put_rsalt takes 7 bits");
+
+static void put_ijc_jump_site(Emit *e, int check, uint32_t site);
 static void put_ijc_jump(Emit *e, int check) {
+    put_ijc_jump_site(e, check, HV_IJC_SITE_B);
+}
+
+/* site: what kind of branch it is, for --stats (HV_IJC_SITE_*). */
+static void put_ijc_jump_site(Emit *e, int check, uint32_t site) {
     if (e->no_ijc) {
         put(e, STP_X(0, 1, 28, 0));
         put(e, MOV_X(0, 15));
@@ -348,7 +363,11 @@ static void put_ijc_jump(Emit *e, int check) {
     /* The tag, VA ^ salt, also picks the slot (hv_ijc_index), so each address
        space's copy of shared library code gets its own slots. */
     uint32_t salt = HV_CPU_IJC_SALT + 8 * (e->flags & HV_BLOCK_EL1);
-    put(e, LDR_X(6, 28, salt));
+    /* HV_IJC_GLOBAL: a user block's lookups take the salt of the target's piece of VA (the shared one in the shared region).
+       Decided here: changing the knob flushes the translations (hv_knob_set). */
+    int rsalt = !(e->flags & HV_BLOCK_EL1) && hv_knob[HV_K_IJCGLOBAL] == 1;
+    if (rsalt) put_rsalt(e, 15, 6);
+    else put(e, LDR_X(6, 28, salt));
     put(e, 0xca000000u | 6 << 16 | 15 << 5 | 15);           /* eor x15, x15, x6: the tag */
     put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7); /* eor x7, x15, x15, lsr #16 */
     put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);  /* eor x7, x7, x15, lsr #46 */
@@ -377,12 +396,13 @@ static void put_ijc_jump(Emit *e, int check) {
     put(e, BR_X(6));
     if (way1_hot) cold_on(e);
     link_here(e, to_miss, miss_from);                       /* miss: x15 is the tag, so the VA is x15 ^ salt */
-    put(e, LDR_X(7, 28, salt));
+    if (rsalt) put_rsalt(e, 15, 7);
+    else put(e, LDR_X(7, 28, salt));
     put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15: the VA */
     put(e, STR_X(30, 28, HV_CPU_X(30)));
     put(e, LDR_X(15, 28, HV_CPU_IJC_THUNK));
     put(e, BLR_X(15));                                      /* the block exists? then the thunk goes there */
-    put(e, e->flags);
+    put(e, e->flags | site);
     put(e, STP_X(0, 1, 28, 0));
     put(e, MOV_X(0, 7));
     if (check) {
@@ -1001,7 +1021,7 @@ static void put_return(Emit *e) {
     if (!p0) cold_on(e);
     link_here(e, to_miss, p0);
     put(e, MOV_X(15, 30));
-    put_ijc_jump(e, 1);
+    put_ijc_jump_site(e, 1, HV_IJC_SITE_RET);
     if (!p0) cold_off(e);
 }
 
@@ -1107,7 +1127,7 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
         if (use_ras(e)) put_call(e, pc + 4);
         else put_pc(e, 30, pc + 4, 6);
     }
-    put_ijc_jump(e, 1);
+    put_ijc_jump_site(e, 1, HV_IJC_SITE_BR);
 }
 
 /* Loads and stores. A, T and U are borrowed host registers: A holds the guest

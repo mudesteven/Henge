@@ -31,6 +31,8 @@
 #define CPU_REFILL_RET 0x438
 #define CPU_IJC_SALT 0x3d8
 #define CPU_IJC_TAB 0x440
+#define CPU_IJC_RSALT 0x1f0000 // HV_CPU_IJC_RSALT
+#define HV_IJC_SITE_B 0x30000000
 #define CPU_MISS_SITE 0x3e8
 #define CPU_PAGE_VA 0x518
 #define IJC_BITS 18
@@ -46,9 +48,11 @@
     .globl _hv_chain_thunk
     .globl _hv_ijc_thunk
     .globl _hv_xjump_thunk
+    .globl _hv_xjump_thunk_g
     .globl _hv_group_thunk
     .globl _hv_short_chain
     .globl _hv_short_xjump
+    .globl _hv_short_xjump_g
     .globl _hv_fp_enter
     .globl _hv_fp_leave
 
@@ -455,7 +459,8 @@ _hv_ijc_thunk:
 // lookup for all of them). x7 = the site's data: .word flags (bit 31: check
 // exit_req first), .word 0, .quad the target VA. x30 is still the guest's. A
 // cache miss tries hv_ijc_resolve, then leaves for the dispatcher.
-_hv_xjump_thunk:
+// The _g one (HV_IJC_GLOBAL, through HvCpu.xjump_thunk) takes a user target's salt from its piece of VA.
+.macro XJUMP_THUNK g
     ldr w15, [x7]
     tbz w15, #31, 2f
     ldr w6, [x28, #CPU_EXIT_REQ]
@@ -464,6 +469,15 @@ _hv_xjump_thunk:
     and x6, x15, #1
     add x6, x28, x6, lsl #3
     ldr x6, [x6, #CPU_IJC_SALT]
+.if \g
+    tbnz w15, #0, 4f              // HV_IJC_GLOBAL, a user block: the salt of the target's 512 MB piece (HvCpu.ijc_rsalt)
+    ldr x6, [x7, #8]
+    ubfx x6, x6, #29, #7
+    add x6, x28, x6, lsl #3
+    add x6, x6, #(CPU_IJC_RSALT >> 12), lsl #12
+    ldr x6, [x6]
+4:
+.endif
     and x15, x15, #15
     add x15, x28, x15, lsl #3
     ldr x15, [x15, #CPU_IJC_TAB]  // this flags value's table
@@ -506,6 +520,7 @@ _hv_xjump_thunk:
     ldr x1, [x7, #8]
     ldr w2, [x7]
     and w2, w2, #0x7fffffff
+    orr w2, w2, #HV_IJC_SITE_B    // for --stats
     bl _hv_ijc_resolve
     mov x6, x0
     ldr x0, [x28, #CPU_SP]
@@ -531,6 +546,11 @@ _hv_xjump_thunk:
     str xzr, [x28, #CPU_MISS_SITE]
     ldr x1, [x28, #CPU_EXIT]
     br x1
+.endm
+_hv_xjump_thunk:
+    XJUMP_THUNK 0
+_hv_xjump_thunk_g:
+    XJUMP_THUNK 1
 
 // hv_short_chain: an exit that is not chained, or out of its B's reach with no jump of its own, or whose CPU was asked to
 // leave (HV_SHORT_EXITS; the stub is in machine.h). x7 = its data: the slot and flags, then the target's VA. Every guest
@@ -557,13 +577,22 @@ _hv_short_chain:
     br x1
 
 // hv_short_xjump: as hv_xjump_thunk, with x7 = that data: the target's page is not mapped as it was when the block was made.
-_hv_short_xjump:
+.macro SHORT_XJUMP g
     ldr w15, [x7]
     ubfx w15, w15, #24, #4        // the block's flags (HV_SHORT_TABLE)
     str x7, [x28, #CPU_REFILL_RET]
     and x6, x15, #1
     add x6, x28, x6, lsl #3
     ldr x6, [x6, #CPU_IJC_SALT]
+.if \g
+    tbnz w15, #0, 4f              // as in hv_xjump_thunk_g
+    ldur x6, [x7, #4]
+    ubfx x6, x6, #29, #7
+    add x6, x28, x6, lsl #3
+    add x6, x6, #(CPU_IJC_RSALT >> 12), lsl #12
+    ldr x6, [x6]
+4:
+.endif
     add x15, x28, x15, lsl #3
     ldr x15, [x15, #CPU_IJC_TAB]  // this flags value's table
     ldur x7, [x7, #4]
@@ -605,6 +634,7 @@ _hv_short_xjump:
     ldur x1, [x7, #4]
     ldr w2, [x7]
     ubfx w2, w2, #24, #4
+    orr w2, w2, #HV_IJC_SITE_B
     bl _hv_ijc_resolve
     mov x6, x0
     ldr x0, [x28, #CPU_SP]
@@ -630,6 +660,11 @@ _hv_short_xjump:
     str xzr, [x28, #CPU_MISS_SITE]
     ldr x1, [x28, #CPU_EXIT]
     br x1
+.endm
+_hv_short_xjump:
+    SHORT_XJUMP 0
+_hv_short_xjump_g:
+    SHORT_XJUMP 1
 
 // hv_fp_enter(cpu): the guest's FPCR and FPSR into the host registers.
 _hv_fp_enter:
