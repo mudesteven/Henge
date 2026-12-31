@@ -1297,6 +1297,21 @@ static uint32_t put_site_check(Emit *e, uint32_t site, int addr, int64_t bytes, 
     return to_miss;
 }
 
+/* HV_SITE_ROT: the same check for one access of 2, 4 or 8 bytes in one word fewer than... three: the address rotated by 14
+   bits puts its page number where the site's is and its offset in the page above it, so one TST asks both that the page is
+   the site's and that the address is a multiple of the size, which an access that leaves its page never is. A misaligned one
+   takes the lookup out of line, which is exact, every time. */
+static uint32_t put_site_check_rot(Emit *e, uint32_t site, int addr, int64_t bytes, int P, int A) {
+    uint32_t len = 50u + (uint32_t)__builtin_ctzll((uint64_t)bytes); /* the page number's 50 bits and the alignment's */
+    put_cpu_load(e, P, site);
+    put(e, 0xcac00000u | (uint32_t)addr << 16 | (uint32_t)HV_TLB_PAGE_BITS << 10 | (uint32_t)P << 5 | (uint32_t)P); /* eor P, P, addr, ror #14 */
+    put(e, 0xf240001fu | (len - 1) << 10 | (uint32_t)P << 5);                                                      /* tst P, #(1 << len) - 1 */
+    uint32_t to_miss = e->n;
+    put(e, 0x54000001u);                                                                                           /* b.ne */
+    put_cpu_load(e, A, site + 8);
+    return to_miss;
+}
+
 /* Remember addr's page at k (HvCpu.stack_page, and its addend after it), if it has a write entry. T: the entry in tlb_w, less tlb.
    T and U are spoiled. Written down first, then looked up: see hv_stack_drop. The look is the whole check, so an entry that is
    empty, another page's or dropped meanwhile is never what is remembered. */
@@ -1690,7 +1705,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         site_miss = put_klinear_check(e, addr, op.bytes, T, U);
         site_hit = e->n;
     } else if (site || ks) {
-        site_miss = put_site_check(e, site_no, addr, op.bytes, T, U);
+        site_miss = !ks && hv_knob[HV_K_SITEROT] && op.kind == HV_MEM_SINGLE && (op.bytes == 2 || op.bytes == 4 || op.bytes == 8)
+                        ? put_site_check_rot(e, site_no, addr, op.bytes, T, U)
+                        : put_site_check(e, site_no, addr, op.bytes, T, U);
         site_hit = e->n;
         if (!ks) put_site_count(e, site_no, T);
     } else if (!role) {
@@ -3040,6 +3057,21 @@ uint32_t hv_chain_insn(const uint32_t *site, const uint32_t *code) {
 }
 
 /* A B, B.cond, CBZ, CBNZ, TBZ or TBNZ now going off words away, if it reaches. 1 if it does. */
+uint64_t hv_site_fault_resume(uint64_t pc) {
+    const uint32_t *w = (const uint32_t *)(uintptr_t)pc;
+    /* eor P, P, addr, ror #14; tst P, #mask; b.ne miss; ldr A, [x28, #addend]; then (HV_SITE_STAT) three words; then the access */
+    for (int back = 1; back <= 5; back++) {
+        const uint32_t *l = w - back;
+        if ((l[0] & 0xffc003e0u) != (0xf9400000u | 28u << 5)) continue;   /* ldr xA, [x28, #imm] */
+        if ((l[-1] & 0xff00001fu) != 0x54000001u) continue;               /* b.ne */
+        if ((l[-2] & 0xffff001fu) != 0xf240001fu) continue;               /* tst xP, #(1 << n) - 1 */
+        if ((l[-3] & 0xffe0fc00u) != (0xcac00000u | (uint32_t)HV_TLB_PAGE_BITS << 10)) continue; /* eor ..., ror #14 */
+        int64_t off = (int64_t)(int32_t)(l[-1] << 8) >> 13;
+        return (uint64_t)(uintptr_t)(l - 1) + (uint64_t)(off * 4);
+    }
+    return 0;
+}
+
 int hv_branch_retarget(uint32_t *w, int64_t off) {
     uint32_t op = *w;
     if ((op & 0x7c000000) == B_OP) {

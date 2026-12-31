@@ -26,6 +26,7 @@
 #include "net_slirp.h"
 #include "platform.h"
 #include "sysreg.h"
+#include "translate.h"
 
 static HvMachine m;
 static HvCpu cpus[HV_MAX_CPUS]; /* the board takes them as an array */
@@ -158,6 +159,13 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
     uint64_t used = (uint64_t)hv_jit_extent(&m.jit) * 4;
     int in_rx = pc >= rx && pc < rx + size;
     int fetch = (uint64_t)(uintptr_t)info->si_addr == pc;
+    if (in_rx && !fetch && (sig == SIGSEGV || sig == SIGBUS) && pc >= rx + 16) {
+        uint64_t to = hv_site_fault_resume(pc);
+        if (to >= rx && to < rx + size) { /* an empty site matched (HV_SITE_ROT): the exact lookup instead */
+            uc->uc_mcontext->__ss.__pc = to;
+            return;
+        }
+    }
     if (sig == SIGILL || in_rx || fetch) {
         fprintf(stderr, "hengevm: signal %d in translated code: pc %llx (rx %llx size %llx used %llx, pc is rx%+lld), full flushes %llu, evictions %llu, lr %llx, addr %p\n",
                 sig, (unsigned long long)pc, (unsigned long long)rx, (unsigned long long)size, (unsigned long long)used, (long long)(pc - rx),

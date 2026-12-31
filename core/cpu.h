@@ -539,7 +539,9 @@ static inline uint64_t hv_site_bits(uint64_t va, uint64_t span) {
 static inline void hv_usite_drop(HvCpu *cpu) {
     hv_stack_drop(cpu); /* HV_REQ_SITES: another CPU's drop of an entry may be under way, its tag gone and the stack's page not yet */
     if (!cpu->sites_used) return;
-    for (int i = 0; i < HV_SITES; i++) cpu->sites[i].page = HV_TLB_INVALID;
+    /* The addend too: a rotated check (HV_SITE_ROT) lets one page of non-canonical addresses through an empty site, which
+       this addend sends nowhere a host access can reach (hv_site_fault_resume). The same stores as the page's alone. */
+    for (int i = 0; i < HV_SITES; i++) cpu->sites[i] = (HvSite){HV_TLB_INVALID, (int64_t)HV_TLB_INVALID};
     cpu->sites_used = 0;
     cpu->site_stat.drops++;
     __atomic_store_n(&cpu->sites_loose, 0, __ATOMIC_RELEASE);
@@ -549,7 +551,7 @@ static inline void hv_usite_drop(HvCpu *cpu) {
 static inline void hv_ksite_drop(HvCpu *cpu) {
     hv_stack_drop(cpu); /* as for the user's: HV_REQ_KSITES */
     if (!cpu->ksites_used) return;
-    for (int i = 0; i < HV_KSITES; i++) cpu->ksites[i].page = HV_TLB_INVALID;
+    for (int i = 0; i < HV_KSITES; i++) cpu->ksites[i] = (HvSite){HV_TLB_INVALID, (int64_t)HV_TLB_INVALID};
     cpu->ksites_used = 0;
     __atomic_store_n(&cpu->ksites_loose, 0, __ATOMIC_RELEASE);
 }

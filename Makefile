@@ -225,6 +225,8 @@ test: all
 	echo "== $(B)/test_nocopies, HV_K3"; HV_K3=1 $(B)/test_nocopies || exit 1 # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
 	for t in jit mem tlbi global empty codewrite misalign anyva exits ijc vmall; do echo "== $(B)/test_$$t, TLBIs waited for at the DSB, iOS's settings"; HV_TLBI_DEFER=1 HV_GROUPS=1 HV_NO_COPIES=1 HV_SITES=2 HV_GSITES=14 HV_HOT=4 $(B)/test_$$t || exit 1; done; \
 	for t in tlbi global empty; do echo "== $(B)/test_$$t, TLBIs waited for at the DSB"; HV_TLBI_DEFER=1 $(B)/test_$$t || exit 1; done; \
+	for t in empty misalign sites gsites jit mem tlbi global codewrite anyva hot nocopies stack; do echo "== $(B)/test_$$t, rotated site checks"; HV_SITE_ROT=1 HV_SITES=2 HV_GSITES=14 HV_NO_COPIES=1 HV_GROUPS=1 HV_HOT=4 $(B)/test_$$t || exit 1; done; \
+	for t in empty sites; do echo "== $(B)/test_$$t, rotated site checks, every block translated twice"; HV_SITE_ROT=1 HV_HOT=-1 HV_SITES=2 HV_GSITES=14 $(B)/test_$$t || exit 1; done; \
 	for k in "HV_HOT=-1 HV_SITES=2 HV_GSITES=14" "HV_REGIONS=64 HV_STACK=1" "HV_KSTACK=1"; do echo "== $(B)/test_empty, $$k"; env $$k $(B)/test_empty || exit 1; done
 
 $(B):
