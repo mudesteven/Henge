@@ -1,3 +1,4 @@
+#include <TargetConditionals.h>
 #include "dispatch.h"
 
 #include <mach/mach.h>
@@ -71,6 +72,11 @@ static int release_note(HvMachine *m, int r, size_t bytes) {
     return r;
 }
 static int release_code(HvMachine *m, uint32_t *start, size_t words) {
+#if TARGET_OS_IPHONE
+    /* Never on a device: madvise(MADV_ZERO) on the JIT region panicked an M2 iPad's kernel twice (2026-12-30, "Unexpected
+       fault in kernel physical aperture" while zeroing a 16 KB page; .work/crash-1230-1732). */
+    return 0;
+#endif
     if (!(hv_knob[HV_K_JITRELEASE] & 1) || !words) return 0;
     uint64_t t0 = mach_absolute_time();
     int r = release_note(m, hv_jit_release(&m->jit, start, words), words * sizeof(uint32_t));
