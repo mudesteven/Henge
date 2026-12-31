@@ -541,7 +541,7 @@ enum RemotePairingPortDiscovery {
 
     /// Calls back on the main thread. nil means the helper should use StikJIT's
     /// default.
-    static func resolve(timeout: TimeInterval = 3, completion: @escaping (UInt16?) -> Void) {
+    static func resolve(timeout: TimeInterval = 8, completion: @escaping (UInt16?) -> Void) {
         lock.lock()
         if let cachedPort {
             lock.unlock()
