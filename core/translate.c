@@ -1379,6 +1379,48 @@ static void put_kstack_miss(Emit *e, int table, int addr, int64_t bytes, int sto
     plink(e, e->n - 1, 1, hit, 0);
 }
 
+/* HV_KLINEAR: EL1 loads (and groups of loads alone) look in HvCpu.klinear before the TLB, if their base is not SP or x29: kernel
+   stacks are mapped page by page, never in a linear chunk, and would only miss. Not in a group's plain copy, which seldom runs. */
+static int klinear_here(const Emit *e, int base) {
+    return e->m->klinear && (e->flags & HV_BLOCK_EL1) && base != 31 && base != 29 && !e->m->big_lock_on && !e->region && !(e->nogroup && e->ngrp) &&
+           !e->in_cold && !e->flat && !e->slow_mem;
+}
+
+/* Its check for the `bytes` bytes at the address in register addr (a group's range: more than 16): xU is their addend, unless it
+   branches (the word returned) for the TLB. As the TLB's check, by the chunk instead of the page, in a table of 2 KB: no address
+   hits a slot with none in it (hv_klinear_empty), nor one in the slot of another chunk, nor one whose last byte is past the chunk.
+   xT is spoiled. */
+static uint32_t put_klinear_check(Emit *e, int addr, int64_t bytes, int T, int U) {
+    put(e, UBFM_X(T, addr, HV_KLINEAR_BITS, 31));                                             /* ubfx T, addr, #25, #7: the slot */
+    put(e, ADD_LSL(T, 28, T, 4));
+    put(e, 0x91400000u | (HV_CPU_KLINEAR >> 12) << 10 | (uint32_t)T << 5 | (uint32_t)T);       /* add T, T, #HV_CPU_KLINEAR & ~0xfff */
+    put(e, LDR_X(U, T, HV_CPU_KLINEAR & 0xfff));
+    put(e, SUB_X(U, addr, U));
+    if (bytes > HV_TLB_ADJ + 1) put_add_imm(e, U, U, bytes - 1 - HV_TLB_ADJ);
+    put(e, UBFM_X(U, U, HV_KLINEAR_BITS, 63));
+    uint32_t to_miss = e->n;
+    put(e, CBNZ_X(U));
+    put(e, LDR_X(U, T, (HV_CPU_KLINEAR & 0xfff) + 8));
+    return to_miss;
+}
+_Static_assert(GROUP_SPAN <= 4096 && (HV_CPU_KLINEAR & 0xfff) % 8 == 0, "no address may hit an empty slot of HvCpu.klinear (hv_klinear_empty)");
+
+/* Its miss, in the cold part: the TLB's check (exact, as put_site_miss's), on to `slow` if that misses too, else back to `hit` with xU
+   the addend. A refill there may fill the chunk (hv_tlb_refill). */
+static void put_klinear_miss(Emit *e, int table, int addr, int64_t bytes, int T, int U, uint32_t hit, Ool slow) {
+    uint32_t tlb = put_tlb_slot(e, T, addr, table, 0);
+    put(e, LDR_X(U, T, tlb));
+    put(e, SUB_X(U, addr, U));
+    put_add_imm(e, U, U, bytes - 1 - HV_TLB_ADJ);
+    put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
+    put(e, CBNZ_X(U));
+    slow.tag_off = tlb;
+    put_ool(e, slow);
+    put(e, LDR_X(U, T, tlb + 8));
+    put(e, B_OP);
+    plink(e, e->n - 1, 1, hit, 0);
+}
+
 static int sites_here(const Emit *e) {
     return e->sites > 0 && !e->m->big_lock_on && !(e->flags & HV_BLOCK_EL1) && !e->in_cold && !e->flat && !e->slow_mem;
 }
@@ -1562,6 +1604,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             link_here(e, to_miss, 0);
             put_site_miss(e, gsite, g_el, ch, len, grp->store, T, U, hit, gslow);
             cold_off(e);
+        } else if (g_el && !grp->store && klinear_here(e, op.rn)) {
+            uint32_t to_miss = put_klinear_check(e, ch, len, T, U), hit = e->n;
+            cold_on(e);
+            link_here(e, to_miss, 0);
+            put_klinear_miss(e, g_el, ch, len, T, U, hit, gslow);
+            cold_off(e);
         } else {
         uint32_t gtlb = put_tlb_slot(e, T, ch, g_el, grp->store);
         gslow.tag_off = gtlb;
@@ -1636,7 +1684,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     else if (!site && !role && el_idx && !op.align && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST &&
              ksites_here(e, op.kind == HV_MEM_PAIR ? HV_KSITES_PAIRS : op.kind == HV_MEM_SINGLE ? (op.load ? HV_KSITES_LOADS : HV_KSITES_STORES) : 0))
         site = 1, site_no = ksite_new(e, op.store); /* HV_KSITES: as HV_SITES, for the kernel */
-    if (site || ks) {
+    int kl = !site && !ks && !role && el_idx && op.load && !rmw && !op.align && (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR || op.kind == HV_MEM_LITERAL) &&
+             klinear_here(e, literal ? -1 : op.rn);
+    if (kl) {
+        site_miss = put_klinear_check(e, addr, op.bytes, T, U);
+        site_hit = e->n;
+    } else if (site || ks) {
         site_miss = put_site_check(e, site_no, addr, op.bytes, T, U);
         site_hit = e->n;
         if (!ks) put_site_count(e, site_no, T);
@@ -1781,7 +1834,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     }
     unspill(e, s, 3);
     if (slow != ~0u) e->ool[slow].join = e->n;
-    if (site || ks) {
+    if (site || ks || kl) {
         uint32_t after = e->n;
         cold_on(e);
         link_here(e, site_miss, 0);
@@ -1790,9 +1843,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (copy && need_spill(s, 3, none)) e->overflow = 1;
         uint32_t k = e->nool;
         int refill = op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST; /* those change their base: to the helper, as in line */
-        if (ks) put_kstack_miss(e, el_idx, addr, op.bytes, op.store, T, U, site_hit, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
-                                .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
-                                .rflags = refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0});
+        if (ks || kl) {
+            Ool slow_ool = {.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}, .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U,
+                            .bytes = (uint8_t)op.bytes, .rflags = refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0};
+            if (ks) put_kstack_miss(e, el_idx, addr, op.bytes, op.store, T, U, site_hit, slow_ool);
+            else put_klinear_miss(e, el_idx, addr, op.bytes, T, U, site_hit, slow_ool);
+        }
         else put_site_miss(e, site_no, el_idx, addr, op.bytes, op.store, T, U, site_hit, copy ? (Ool){.kind = OOL_COPY, .pc = e->cur_i} :
                                    (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}, .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U,
                                          .bytes = (uint8_t)op.bytes, .rflags = 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});

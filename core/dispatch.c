@@ -90,6 +90,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->regions = hv_knob[HV_K_REGIONS];
     m->stack = hv_knob[HV_K_STACK];
     m->kstack = hv_knob[HV_K_KSTACK];
+    m->klinear = hv_knob[HV_K_KLINEAR];
     m->short_exits = hv_knob[HV_K_SHORTEXITS] && m->max_slots <= HV_SHORT_SLOT;
     m->ksites = hv_knob[HV_K_KSITES];
     m->site_stack = hv_knob[HV_K_SITESTACK];
@@ -1246,6 +1247,8 @@ static void print_stats(HvCpu *cpu, int force) {
             fprintf(stderr, "  group checks failed so far (HV_NO_COPIES): %llu refilled, %llu failed again with no other refill since, %llu could not be, %llu passed on at once; blocks without groups made %llu\n",
                     (unsigned long long)g[1], (unsigned long long)g[2], (unsigned long long)g[3], (unsigned long long)g[0], (unsigned long long)s->plain_blocks);
         }
+        if (m->klinear) fprintf(stderr, "  kernel linear chunks/s (HV_KLINEAR): filled %.0f, found not linear %.0f, looked at page by page %.0f, dropped one by one %.0f\n",
+                                RATE(klinear[0]), RATE(klinear[1]), RATE(klinear[2]), RATE(klinear[3]));
         if (m->short_exits) fprintf(stderr, "  exits chained out of reach so far (HV_SHORT_EXITS): %llu by a jump of their own (%llu given back as CPUs ran), %llu by the shared one\n",
                                     (unsigned long long)s->far_own, (unsigned long long)s->far_dead, (unsigned long long)s->far_shared);
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),

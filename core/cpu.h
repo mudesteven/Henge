@@ -67,6 +67,11 @@ typedef struct HvSiteStat { uint64_t misses, taken, drops, empty, switches; uint
 #define HV_KSITES_READ 640
 #define HV_KSITES (2 * HV_KSITES_TABLE)
 #define HV_CPU_KSITES 0x406000
+/* HV_KLINEAR (HvCpu.klinear): chunks of 1 << HV_KLINEAR_BITS bytes, a 16 KB granule's level 2 block; as many as the
+   bits above that up to 31 name. Reached with one ADD of the 4 KB and a load, as ksites are. */
+#define HV_KLINEAR_BITS 25
+#define HV_KLINEAR_SLOTS 128
+#define HV_CPU_KLINEAR 0x405200
 
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
    the mapping is what it was with one comparison. Given the addend it gives the VA back. */
@@ -215,7 +220,17 @@ typedef struct HvCpu {
     uint64_t group_stat[3];  /* refilled; failed again with no other refill since (at once, or its page went later); the refill was no use */
     uint64_t fill_seq;       /* light refills so far */
     uint64_t plain_pc;       /* the next block, if it is there, is to be one without groups (HV_BLOCK_PLAIN); or ~0 */
-    char ksites_pad[HV_CPU_KSITES - 0x405130];
+    char ksites_pad[HV_CPU_KLINEAR - 0x405130];
+    /* HV_KLINEAR: 32 MB chunks of the kernel's half that the page tables map linearly onto RAM, readable at EL1 whatever PAN
+       says, for EL1 loads to find with no TLB lookup (see hv_klinear_* and translate.c put_klinear_check). By the chunk's
+       bits 31..25; tag: the chunk's VA - HV_TLB_ADJ, as the TLB's are. A cached block entry, in effect: dropped by whatever drops
+       TLB entries of any page in it (mmu.c), filled only by this CPU, in C (hv_tlb_refill). Here, in what was padding: sizeof
+       (HvCpu) stays what it was (snapshots look at it). */
+    HvTlbHalf klinear[HV_KLINEAR_SLOTS]; /* 0x405200 */
+    uint64_t klinear_no[HV_KLINEAR_SLOTS]; /* C only: chunk + 1 of what was found not to be linear, since the last drop of all */
+    uint8_t klinear_seen[HV_KLINEAR_SLOTS]; /* C only: refills in a chunk of small pages since then (one is checked after a few) */
+    uint64_t klinear_used;   /* C only: not 0 once something may be in klinear */
+    char ksites_pad2[HV_CPU_KSITES - HV_CPU_KLINEAR - HV_KLINEAR_SLOTS * 25 - 8];
     HvSite ksites[HV_KSITES]; /* 0x406000: HV_KSITES */
 
     /* The rest is only touched by C. */
@@ -384,6 +399,8 @@ _Static_assert(offsetof(HvCpu, stack_addend) == HV_CPU_STACK_ADDEND, "HvCpu layo
 _Static_assert(offsetof(HvCpu, sites_used) == HV_CPU_SITES_USED, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sites) == HV_CPU_SITES, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ksites) == HV_CPU_KSITES && offsetof(HvCpu, ksites_pad) == 0x405130 && offsetof(HvCpu, ksites_used) == HV_CPU_KSITES_USED && offsetof(HvCpu, ksites_loose) == 0x5f0 && offsetof(HvCpu, site_checks) == HV_CPU_SITE_CHECKS && offsetof(HvCpu, sites) == HV_CPU_SITES, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, klinear) == HV_CPU_KLINEAR && offsetof(HvCpu, ksites) == HV_CPU_KSITES && (HV_CPU_KLINEAR & 0xfff) + HV_KLINEAR_SLOTS * 16 <= 4096 &&
+               HV_KLINEAR_SLOTS == 1u << (32 - HV_KLINEAR_BITS), "HvCpu layout: an ADD of the 4 KB, then a load, for any slot");
 _Static_assert(HV_CPU_KSITES % 4096 == 0 && HV_KSITES * sizeof(HvSite) <= 0x8000 && HV_CPU_KSITES >> 12 < 4096, "an ADD of the 4 KB, then a load");
 _Static_assert(offsetof(HvCpu, memstat) == HV_CPU_MEMSTAT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_r) == HV_CPU_TLB, "HvCpu layout");
@@ -493,6 +510,16 @@ static inline void hv_stack_drop(HvCpu *cpu) {
     __atomic_store_n(&cpu->stack_page, HV_TLB_INVALID, __ATOMIC_RELAXED);
     for (int i = 0; i < 2; i++) __atomic_store_n(&cpu->kstack[i].page, HV_TLB_INVALID, __ATOMIC_RELAXED);
 }
+
+/* HV_KLINEAR: the tag of an empty slot s. Translated code takes an address for a hit if it is from 4 KB before the tag (a group's
+   span: GROUP_SPAN) to 32 MB after it, in the slot its own bits 31..25 name; any 64-bit value may be an address, so no address
+   that names s may hit s's empty tag. Its bits 31..25 name a slot 64 away, and the rest is no chunk's (its low 25 bits are 0:
+   a chunk's tag ends in -HV_TLB_ADJ). */
+static inline uint64_t hv_klinear_empty(uint32_t s) {
+    return 0x8080808000000000ull | (uint64_t)((s + HV_KLINEAR_SLOTS / 2) & (HV_KLINEAR_SLOTS - 1)) << HV_KLINEAR_BITS;
+}
+static inline uint32_t hv_klinear_slot(uint64_t va) { return (uint32_t)(va >> HV_KLINEAR_BITS) & (HV_KLINEAR_SLOTS - 1); }
+static inline int hv_klinear_live(uint64_t tag) { return ((tag + HV_TLB_ADJ) & ((1ull << HV_KLINEAR_BITS) - 1)) == 0; }
 
 /* The bits of sites_loose for the pages in the span from va (by the low 56 bits: tagged addresses). */
 static inline uint64_t hv_site_bits(uint64_t va, uint64_t span) {
