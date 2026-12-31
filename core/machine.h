@@ -111,6 +111,7 @@ typedef struct HvStats {
     /* HV_VMALL_KEEP: local TLBI VMALLE1s that kept the branch caches, their time; processes revalidated at the switch after one,
        dropped at their first switch after one, kept unchecked (HV_VMALL_KEEP=2) */
     uint64_t vmall_kept, vmall_ticks, vmall_reval, vmall_dropped, vmall_unchecked;
+    uint64_t tlbi_deferred, tlbi_drains, tlbi_drains_dsb; /* HV_TLBI_DEFER */
     uint64_t adopt_pages, adopt_tries, adopt_fills; /* HV_VMALL_KEEP=3, 4: pages whose targets of before were filled again, targets tried, filled */
     uint64_t stash_why[4];    /* switches that filled their stash, saved over a kept one, found none kept; user entries saved */
     uint64_t code_protects;   /* pages that became code (every CPU's TLB scanned for writable entries) */
@@ -341,6 +342,10 @@ typedef struct HvPerCpu {
     uint64_t recent[16];         /* the last blocks' pc | el, for crash reports */
     uint32_t nrecent;
     HvHotStats hot;
+    /* HV_TLBI_DEFER: what this CPU's broadcast TLBIs still wait for: each CPU's request sequence number to see acknowledged,
+       and how many times this CPU counts in that CPU's drops_open (hv_tlbi_drop_over after the wait). Only this CPU's thread. */
+    uint64_t pend_seq[HV_MAX_CPUS];
+    uint32_t pend_open[HV_MAX_CPUS];
     uint8_t own_pad1[128];
 } HvPerCpu;
 
@@ -422,6 +427,7 @@ typedef struct HvMachine {
     int kstack;              /* HV_KSTACK, likewise */
     int klinear;             /* HV_KLINEAR, likewise: EL1 loads look in HvCpu.klinear first (and refills fill it) */
     int short_exits;         /* HV_SHORT_EXITS, likewise */
+    int tlbi_defer;          /* HV_TLBI_DEFER, likewise: a broadcast TLBI is waited for at the next DSB (sysreg.c, hv_tlbi_drain) */
     int ksites;              /* HV_KSITES, likewise: a sum of HV_KSITES_* */
     int sites;               /* HV_SITES, likewise */
     int gsites;              /* HV_GSITES, likewise; only with sites */
@@ -644,7 +650,7 @@ int hv_ic_ivau_drops(void);
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
 enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_JITSEGS, HV_K_FASTEXC, HV_K_REGIONS, HV_K_STACK, HV_K_SITES,
-    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_KSTACK, HV_K_NOCOPIES, HV_K_SHORTEXITS, HV_K_IJCWAY1, HV_K_HOTSIGNAL, HV_K_HOTFULLSEG, HV_K_KSITES, HV_K_SITESTACK, HV_K_ACKQUIET, HV_K_JITRELEASE, HV_K_MEMMAP, HV_K_IJCGLOBAL, HV_K_KLINEAR, HV_K_VMALLKEEP, HV_K_COUNT };
+    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_KSTACK, HV_K_NOCOPIES, HV_K_SHORTEXITS, HV_K_IJCWAY1, HV_K_HOTSIGNAL, HV_K_HOTFULLSEG, HV_K_KSITES, HV_K_SITESTACK, HV_K_ACKQUIET, HV_K_JITRELEASE, HV_K_MEMMAP, HV_K_IJCGLOBAL, HV_K_KLINEAR, HV_K_VMALLKEEP, HV_K_TLBIDEFER, HV_K_COUNT };
 /* HV_GSITES, a sum of: what has a site (HvCpu.sites) as single loads do with HV_SITES. */
 /* PLAIN: groups (those of the two above) have one outside HV_REGIONS too, with HV_GROUPS alone. */
 enum { HV_GSITES_LOAD_GROUPS = 1, HV_GSITES_STORE_GROUPS = 2, HV_GSITES_STORES = 4, HV_GSITES_PAIRS = 8, HV_GSITES_PLAIN = 16 };

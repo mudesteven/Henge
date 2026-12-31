@@ -98,6 +98,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->kstack = hv_knob[HV_K_KSTACK];
     m->klinear = hv_knob[HV_K_KLINEAR];
     m->short_exits = hv_knob[HV_K_SHORTEXITS] && m->max_slots <= HV_SHORT_SLOT;
+    m->tlbi_defer = hv_knob[HV_K_TLBIDEFER];
     m->ksites = hv_knob[HV_K_KSITES];
     m->site_stack = hv_knob[HV_K_SITESTACK];
     m->sites = hv_knob[HV_K_SITES];
@@ -763,6 +764,18 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     case HV_OP_MSR:
         return hv_sysreg_msr(cpu, info->insn, info->pc);
     case HV_OP_SYS: {
+        if ((info->insn & 0xfffff0ffu) == 0xd503309fu) { /* DSB (HV_TLBI_DEFER: translated DSBs come here while a wait is due) */
+            if (cpu->m->stats_interval && cpu->tlbi_pend) cpu->m->stats.tlbi_drains_dsb++;
+            uint64_t acked0 = cpu->pc_state ? cpu->pc_state->ack_seq : 0;
+            hv_tlbi_drain(cpu);
+            /* Requests done while it waited (another CPU's TLBI, maybe of this page) were acknowledged on the understanding that
+               the block is left, as after a TLBI's own wait (below). */
+            if (cpu->pc_state && cpu->pc_state->ack_seq != acked0) {
+                cpu->pc = info->pc + 4;
+                return 1;
+            }
+            return 0;
+        }
         uint64_t acked = cpu->pc_state ? cpu->pc_state->ack_seq : 0;
         uint32_t r = hv_sysreg_sys(cpu, info->insn, info->pc);
         /* Or another CPU's TLBI, done here while this one waited, was of this page: it took that for leaving the block. */
@@ -1266,6 +1279,9 @@ static void print_stats(HvCpu *cpu, int force) {
         if (s->vmall_kept || s->vmall_dropped || s->vmall_unchecked)
             fprintf(stderr, "  TLBI VMALLE1s that kept the branch caches (HV_VMALL_KEEP): %.0f/s, %.1f us each; processes after one: walked for at the switch %.0f/s, dropped %.0f/s, kept unchecked %.0f/s\n",
                     RATE(vmall_kept), RATE(vmall_kept) > 0 ? RATE(vmall_ticks) / RATE(vmall_kept) / 24 : 0.0, RATE(vmall_reval), RATE(vmall_dropped), RATE(vmall_unchecked));
+        if (s->tlbi_deferred)
+            fprintf(stderr, "  broadcast TLBIs waited for later (HV_TLBI_DEFER): %.0f/s; waits %.0f/s, at a DSB %.0f/s\n",
+                    RATE(tlbi_deferred), RATE(tlbi_drains), RATE(tlbi_drains_dsb));
         if (s->adopt_pages)
             fprintf(stderr, "  targets brought back a page at a time (HV_VMALL_KEEP=3, 4): pages %.0f/s, targets tried %.0fK/s, filled %.0fK/s\n",
                     RATE(adopt_pages), RATE(adopt_tries) / 1e3, RATE(adopt_fills) / 1e3);
@@ -1515,6 +1531,7 @@ static int run_loop(HvCpu *cpu, int one) {
     hv_self = cpu;
     unpark(cpu);
     for (;;) {
+        if (cpu->tlbi_pend) hv_tlbi_drain(cpu); /* HV_TLBI_DEFER: no wait is put off past the block that issued the TLBI */
         if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) || __atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST)) {
             stop_the_world(cpu);
             pending_chain = NULL;

@@ -2566,6 +2566,19 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
             else put_branch_exit(e, pc + 4, 0);
             return 1;
         }
+        if (op2 == 4 && e->m && e->m->tlbi_defer) {
+            /* HV_TLBI_DEFER: a broadcast TLBI of this CPU's may not have been waited for yet: the helper waits (hv_tlbi_drain) */
+            uint32_t used = 0;
+            uint8_t s[1] = {pick(&used)};
+            int A = s[0];
+            spill(e, s, 1);
+            put(e, 0xb9400000u | (HV_CPU_TLBI_PEND / 4) << 10 | 28u << 5 | (uint32_t)A); /* ldr wA, [x28, #tlbi_pend] */
+            put(e, CBNZ_X(A) & ~(1u << 31));                                            /* cbnz wA */
+            put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 1, .restore = {A}});
+            uint32_t o = e->nool - 1;
+            unspill(e, s, 1);
+            e->ool[o].join = e->n;
+        }
         put(e, insn); /* DSB, DMB, SB */
         return 0;
     }

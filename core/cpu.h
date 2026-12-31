@@ -45,7 +45,7 @@ typedef struct HvTlbHalf {
 typedef struct HvSite { uint64_t page; int64_t addend; } HvSite;
 /* As many as a load reaches from the HvCpu, with the TLB's first entries: a larger table takes one more instruction before each access,
    which cost 2-5%. Given out in turn: two instructions that run at the same time and share one take it from each other every time. */
-#define HV_SITES 1888
+#define HV_SITES 1887 /* 1888 until HV_TLBI_DEFER took the last one's 16 bytes (HvCpu.tlbi_pend) */
 /* The first ones are for what reads, the rest for what writes. Never one for both: a page that a load found may be read-only, or have
    code in it, and a store that finds it remembered asks no more. */
 #define HV_SITES_READ 1248
@@ -197,6 +197,10 @@ typedef struct HvCpu {
     uint64_t ksites_loose;   /* 0x5f0 */
     uint64_t site_checks;    /* 0x5f8: HV_SITE_STAT: every check of a site (HvSiteStat) */
     HvSite sites[HV_SITES] __attribute__((aligned(128))); /* 0x600 */
+    /* HV_TLBI_DEFER: not 0 while a broadcast TLBI of this CPU's has not been waited for (HvPerCpu.pend_seq); translated DSBs
+       look here and call the helper if so. Written by this CPU's own thread only. */
+    uint32_t tlbi_pend;      /* 0x7bf0 */
+    uint32_t tlbi_pend_pad[3];
     /* 0x7c00: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing. Each entry (by its code,
        hv_tlb_code) is in three arrays, each table-major: loads read only tlb_r, stores only tlb_w, so the
@@ -352,6 +356,7 @@ typedef struct HvCpu {
 #define HV_CPU_KSITES_USED 0x5e8
 #define HV_CPU_SITE_CHECKS 0x5f8
 #define HV_CPU_SITES       0x600
+#define HV_CPU_TLBI_PEND   0x7bf0
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
@@ -404,6 +409,7 @@ _Static_assert(offsetof(HvCpu, klinear) == HV_CPU_KLINEAR && offsetof(HvCpu, ksi
 _Static_assert(HV_CPU_KSITES % 4096 == 0 && HV_KSITES * sizeof(HvSite) <= 0x8000 && HV_CPU_KSITES >> 12 < 4096, "an ADD of the 4 KB, then a load");
 _Static_assert(offsetof(HvCpu, memstat) == HV_CPU_MEMSTAT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_r) == HV_CPU_TLB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tlbi_pend) == HV_CPU_TLBI_PEND && HV_CPU_TLBI_PEND + 16 <= HV_CPU_TLB, "HvCpu layout: HV_TLBI_DEFER");
 _Static_assert(offsetof(HvCpu, tlb_w) == HV_CPU_TLB + HV_TLB_W_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_x) == HV_CPU_TLB + HV_TLB_X_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
