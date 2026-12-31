@@ -108,6 +108,10 @@ typedef struct HvStats {
     uint64_t stash_saves, stash_hits, stash_entries; /* user TLB entries kept across process switches */
     uint64_t cid_why[3];      /* fresh branch-cache ids given at a process switch: the ASID had none (new, dropped or reset), its table base changed, no ASIDs */
     uint64_t reval_flushes, reval_kept, reval_ticks, reval_ids, reval_pages, reval_lost, page_drops, page_ids; /* HV_REVAL: whole-TLB TLBIs, entries kept, time; ids whose targets were checked, their pages, pages dropped; pages dropped for every process by HV_PAGE_IDS, ids looked at for that */
+    /* HV_VMALL_KEEP: local TLBI VMALLE1s that kept the branch caches, their time; processes revalidated at the switch after one,
+       dropped at their first switch after one, kept unchecked (HV_VMALL_KEEP=2) */
+    uint64_t vmall_kept, vmall_ticks, vmall_reval, vmall_dropped, vmall_unchecked;
+    uint64_t adopt_pages, adopt_tries, adopt_fills; /* HV_VMALL_KEEP=3, 4: pages whose targets of before were filled again, targets tried, filled */
     uint64_t stash_why[4];    /* switches that filled their stash, saved over a kept one, found none kept; user entries saved */
     uint64_t code_protects;   /* pages that became code (every CPU's TLB scanned for writable entries) */
     uint64_t tlb_miss_kind[4]; /* TLB misses: EL0 empty, EL0 other page there, EL1 empty, EL1 other page there */
@@ -245,6 +249,21 @@ typedef struct HvPerCpu {
        tables after a TLBI of everything (ijc_reval): cid_epoch is ijc_epoch when the id was last found good. */
     uint64_t *ucode_host;
     uint32_t *ucode_next, *cid_head, *cid_epoch, ijc_epoch;
+    /* HV_VMALL_KEEP: a local TLBI VMALLE1 leaves the user ids alone but makes vmall_epoch new; an id whose cid_vmall is not that is
+       walked for (the first switch after the TLBI, vmall_next) or dropped at its next switch, before its targets are used again. */
+    uint32_t *cid_vmall, vmall_epoch;
+    int vmall_next;
+    /* HV_VMALL_KEEP=3, 4: beside each (id, page) of the set, up to HV_ADOPT_N of the targets cached there (instruction index
+       << 3 | table >> 1, + 1), and the id or kernel generation they were last brought into (ucode_adopt). A process's
+       new id after a reset or a TLBI of everything has the id its ASID had under the same table (cid_prev, by asid_last):
+       the first fill in a page under the new id, or under a new kernel generation, fills those again the ordinary way,
+       through the TLB and the block hash, so a page costs one miss and not one per target (ijc_adopt). */
+    uint16_t (*ucode_offs)[8];
+    uint32_t *ucode_adopt;
+    uint16_t *cid_prev, *asid_last;
+    int32_t last_slot[2];
+    uint64_t adopt_page;         /* the page just entered by a fill, + 1 (+ 2 for the kernel's), to fill again after it */
+    int adopting;
     /* The set's user pages again, by page: chains (slot + 1) of the ids that have targets in it, so that dropping a page for every
        process looks at those and not at every id (HV_PAGE_IDS). Only this CPU follows or changes them. */
     uint32_t *page_head, *page_next;
@@ -625,7 +644,7 @@ int hv_ic_ivau_drops(void);
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
 enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_FLUSHALL, HV_K_JITSEGS, HV_K_FASTEXC, HV_K_REGIONS, HV_K_STACK, HV_K_SITES,
-    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_KSTACK, HV_K_NOCOPIES, HV_K_SHORTEXITS, HV_K_IJCWAY1, HV_K_HOTSIGNAL, HV_K_HOTFULLSEG, HV_K_KSITES, HV_K_SITESTACK, HV_K_ACKQUIET, HV_K_JITRELEASE, HV_K_MEMMAP, HV_K_IJCGLOBAL, HV_K_KLINEAR, HV_K_COUNT };
+    HV_K_WFI_EXACT, HV_K_WFI_FUTEX, HV_K_WFI_ADAPT, HV_K_WFI_CAP, HV_K_GIC_NARROW, HV_K_KICK_REST, HV_K_VBLANK_DUE, HV_K_STASHN, HV_K_REVAL, HV_K_TLBIEXACT, HV_K_ALLASID, HV_K_ANYVA, HV_K_TLBIACK, HV_K_GSITES, HV_K_SITESTAT, HV_K_HOT, HV_K_HOTKEEP, HV_K_PAGEIDS, HV_K_MEMSTAT, HV_K_PHASES, HV_K_KSTACK, HV_K_NOCOPIES, HV_K_SHORTEXITS, HV_K_IJCWAY1, HV_K_HOTSIGNAL, HV_K_HOTFULLSEG, HV_K_KSITES, HV_K_SITESTACK, HV_K_ACKQUIET, HV_K_JITRELEASE, HV_K_MEMMAP, HV_K_IJCGLOBAL, HV_K_KLINEAR, HV_K_VMALLKEEP, HV_K_COUNT };
 /* HV_GSITES, a sum of: what has a site (HvCpu.sites) as single loads do with HV_SITES. */
 /* PLAIN: groups (those of the two above) have one outside HV_REGIONS too, with HV_GROUPS alone. */
 enum { HV_GSITES_LOAD_GROUPS = 1, HV_GSITES_STORE_GROUPS = 2, HV_GSITES_STORES = 4, HV_GSITES_PAIRS = 8, HV_GSITES_PLAIN = 16 };
