@@ -572,6 +572,9 @@ enum RemotePairingPortDiscovery {
     }
 
     private static func discover(timeout: TimeInterval) -> UInt16? {
+        // Callbacks on their own queue: discover() runs on `queue` and blocks it waiting for them, so with `queue`
+        // they could only run after the timeout (the service was always "found" just after it gave up).
+        let callbacks = DispatchQueue(label: "com.henge.app.remotepairing-callbacks", qos: .utility)
         let parameters = NWParameters.tcp
         parameters.includePeerToPeer = true
         let browser = NWBrowser(for: .bonjour(type: serviceType, domain: nil), using: parameters)
@@ -636,7 +639,7 @@ enum RemotePairingPortDiscovery {
                         break
                     }
                 }
-                connection.start(queue: queue)
+                connection.start(queue: callbacks)
             }
         }
 
@@ -649,7 +652,7 @@ enum RemotePairingPortDiscovery {
             }
         }
 
-        browser.start(queue: queue)
+        browser.start(queue: callbacks)
         _ = semaphore.wait(timeout: .now() + timeout)
         browser.cancel()
 
