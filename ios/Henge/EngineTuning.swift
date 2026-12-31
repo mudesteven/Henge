@@ -29,6 +29,13 @@ enum EngineTuning {
         // apps -17 to -19%; against no sites: JavaScript object creation -5%, object-heavy code +6%.
         "HV_HOT": "4",
         "HV_NO_COPIES": "1",
+        // A site's check for one 2-, 4- or 8-byte access in 5 words, not 7 (the address rotated: page and alignment in one
+        // AND). M2 iPad, 2026-12-31, JavaScriptCore in macOS 27: object creation -10% time (7.3 s to 6.6 s), mixed -4%;
+        // Speedometer 3.0 unchanged (5.34, 5.36: it waits more than it computes).
+        "HV_SITE_ROT": "1",
+        // A broadcast TLBI waits for the other CPUs at the next DSB, not at once: xnu's runs of TLBIs wait once.
+        // M2 iPad, 2026-12-31: ack waits per second down a third, Speedometer +1% (within noise).
+        "HV_TLBI_DEFER": "1",
         "HV_PVG_VBLANK": "1",
         // No HV_BALLOON default (#214 set "0"), so MemoryRelief (KeepAlive.swift) finds no balloon and does nothing:
         // the balloon is untried on a phone, it can punch a whole 16 KB page for a 4 KB one the guest lists
