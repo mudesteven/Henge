@@ -77,8 +77,11 @@ int hv_group_refill(HvCpu *cpu, uint64_t va, const uint32_t *info); /* a group's
 struct HvBlock;
 void hv_ijc_fill(HvCpu *cpu, struct HvBlock *b);
 int hv_ijc_fill_at(HvCpu *cpu, struct HvBlock *b, uint64_t va); /* hv_ijc_fill_checked for the VA b runs at (HV_BLOCK_ANYVA) */
+int hv_ijc_fill_entered(HvCpu *cpu, struct HvBlock *b, uint64_t va); /* the dispatcher's: hv_ijc_fill_at, unless b is in way 0 already */
 int hv_ijc_fill_checked(HvCpu *cpu, struct HvBlock *b); /* only if the TLB still maps it (0: not cached) */
 void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags);
+/* Hints only (prefetches): the dispatcher, before its lookup of the block at va under flags and the fill after it. */
+void hv_ijc_prefetch(HvCpu *cpu, uint64_t va, uint32_t flags);
 /* Another CPU's TLBI of one page: drop target's entries for it from here. 1 if
    that is enough (no page walk of target's raced it), 0 if target must do it
    itself and be waited for. Its branch cache is still target's own business. */

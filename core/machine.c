@@ -1073,6 +1073,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     memset(p->page_head, 0, (1u << HV_PAGE_IDS_BITS) * sizeof *p->page_head);
     p->ucode_count = 0;
     p->last_fill[0] = p->last_fill[1] = 0;
+    hv_fill_seen_clear(p, 0), hv_fill_seen_clear(p, 1);
     p->ijc_low = 0;
     p->vmall_next = 0;
     p->adopt_page = 0, p->adopting = 0, p->last_slot[0] = p->last_slot[1] = -1;
