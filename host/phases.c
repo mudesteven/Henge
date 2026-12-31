@@ -32,7 +32,7 @@ extern void hv_helper_entry(void), hv_helper_thunk(void), hv_chain_thunk(void), 
 enum {
     IDLE,
     USER_CODE, USER_MEM, USER_CHECK, USER_REGS, USER_GLUE, KERN_CODE, KERN_MEM, KERN_CHECK, KERN_REGS, KERN_GLUE, /* translated code, by what the word is */
-    REFILL, IJC, EXC, SWITCH, TLBI, REQUESTS, SLOW, SYSREG, WFE, FETCH, TRANSLATE, INVALIDATE, THUNK, DISPATCH, SLEEP, OTHER, /* C, running */
+    REFILL, IJC, EXC, SWITCH, TLBI, REQUESTS, SLOW, SYSREG, WFE, FETCH, TRANSLATE, INVALIDATE, THUNK, DISPATCH, TICK, MAKE, CHAIN, TRLOCK, SLEEP, OTHER, /* C, running */
     W_ACK, W_FLUSH, W_LOCK, /* not running: waiting for something of ours */
     KINDS
 };
@@ -41,12 +41,14 @@ static const char *const names[KINDS] = {
     "user code: the guest's own instructions", "user code: loads and stores themselves", "user code: address checks", "user code: guest registers kept in memory", "user code: branches out, other glue",
     "kernel code: the guest's own instructions", "kernel code: loads and stores themselves", "kernel code: address checks", "kernel code: guest registers kept in memory", "kernel code: branches out, other glue",
     "TLB refill (light)", "branch-cache fill", "exceptions, returns, timer registers (light)", "process switch", "TLBI: done here and for other CPUs", "TLBI: asked by other CPUs", "slow loads and stores, devices", "system registers, by the full helper", "WFE",
-    "dispatcher: finding the page of the next block", "translating", "code pages: dropping translations", "saving and loading registers around C", "dispatcher: the rest", "going to sleep and waking up", "other",
+    "dispatcher: finding the page of the next block", "translating", "code pages: dropping translations", "saving and loading registers around C", "dispatcher: the rest",
+    "dispatcher: timers and devices (ticks)", "dispatcher: making a block, besides translating", "dispatcher: chaining an exit", "dispatcher: waiting for the translation lock",
+    "going to sleep and waking up", "other",
     "waiting: another CPU's TLBI ack", "waiting: everyone to stop for a code-cache flush", "waiting: a lock"};
 
 /* A function of ours that says what its callees are for. The innermost one on the stack counts. */
 static const struct { const void *fn; int kind; } known[] = {
-    {(const void *)hv_tlb_refill, REFILL}, {(const void *)hv_group_refill, REFILL}, {(const void *)hv_ijc_resolve, IJC}, {(const void *)hv_ijc_fill_at, IJC}, {(const void *)hv_ijc_fill_checked, IJC}, {(const void *)hv_ijc_thunk, IJC},
+    {(const void *)hv_tlb_refill, REFILL}, {(const void *)hv_group_refill, REFILL}, {(const void *)hv_ijc_resolve, IJC}, {(const void *)hv_ijc_fill_at, IJC}, {(const void *)hv_ijc_fill_entered, IJC}, {(const void *)hv_ijc_fill_checked, IJC}, {(const void *)hv_ijc_thunk, IJC},
     {(const void *)hv_light, EXC}, {(const void *)hv_take_exception, EXC}, {(const void *)hv_eret, EXC}, {(const void *)hv_fast_resume, EXC}, {(const void *)hv_exception_insn, EXC}, {(const void *)hv_check_interrupts, EXC},
     {(const void *)hv_tlb_switch_user, SWITCH}, {(const void *)hv_ijc_switch, SWITCH},
     {(const void *)hv_sysreg_sys, TLBI}, {(const void *)hv_tlbi_apply, TLBI}, {(const void *)hv_tlbi_drop_remote_va, TLBI}, {(const void *)hv_tlbi_drop_remote_range, TLBI},
@@ -55,7 +57,8 @@ static const struct { const void *fn; int kind; } known[] = {
     {(const void *)hv_mmu_fetch, FETCH}, {(const void *)hv_translate_emit, TRANSLATE}, {(const void *)hv_translate_place, TRANSLATE}, {(const void *)hv_translate_commit_slots, TRANSLATE},
     {(const void *)hv_invalidate_code, INVALIDATE}, {(const void *)hv_tlb_protect_code_page, INVALIDATE}, {(const void *)hv_evict_blocks, INVALIDATE}, {(const void *)hv_flush_blocks, INVALIDATE},
     {(const void *)hv_enter, THUNK}, {(const void *)hv_exit, THUNK}, {(const void *)hv_helper_entry, THUNK}, {(const void *)hv_helper_thunk, THUNK}, {(const void *)hv_chain_thunk, THUNK}, {(const void *)hv_xjump_thunk, THUNK}, {(const void *)hv_group_thunk, THUNK}, {(const void *)hv_short_chain, THUNK}, {(const void *)hv_short_xjump, THUNK}, {(const void *)hv_xjump_thunk_g, THUNK}, {(const void *)hv_short_xjump_g, THUNK},
-    {(const void *)hv_run, DISPATCH}, {(const void *)hv_run_one, DISPATCH}, {(const void *)hv_helper, DISPATCH}};
+    {(const void *)hv_run, DISPATCH}, {(const void *)hv_run_one, DISPATCH}, {(const void *)hv_helper, DISPATCH},
+    {(const void *)hv_dispatch_tick, TICK}, {(const void *)hv_dispatch_make, MAKE}, {(const void *)hv_dispatch_chain, CHAIN}, {(const void *)hv_dispatch_lock_wait, TRLOCK}};
 #define NKNOWN (sizeof known / sizeof known[0])
 
 static uintptr_t image, *starts; /* our image, and where its functions start (offsets, rising) */
@@ -443,9 +446,11 @@ void hv_phases_report(HvMachine *m, const HvStats *now, const HvStats *last, dou
         each[SWITCH] = PER_S(stash_saves), each[TLBI] = PER_S(helper[HV_OP_SYS]), each[SLOW] = PER_S(helper[HV_OP_MEM]);
         each[SYSREG] = PER_S(helper[HV_OP_MRS]) + PER_S(helper[HV_OP_MSR]), each[FETCH] = each[DISPATCH] = PER_S(blocks);
         each[TRANSLATE] = PER_S(translated_insns), each[SLEEP] = PER_S(wfi), each[W_ACK] = PER_S(syncs), each[REQUESTS] = PER_S(kick_src[0]);
+        each[MAKE] = PER_S(translations), each[CHAIN] = PER_S(chained), each[TRLOCK] = PER_S(tr_waits);
 #undef PER_S
         static const char *const what[KINDS] = {[REFILL] = "refill", [IJC] = "fill", [EXC] = "exception or resume", [SWITCH] = "switch", [TLBI] = "TLBI", [SLOW] = "access", [SYSREG] = "register",
-                                                [FETCH] = "dispatch", [DISPATCH] = "dispatch", [TRANSLATE] = "instruction", [SLEEP] = "WFI", [W_ACK] = "wait", [REQUESTS] = "request"};
+                                                [FETCH] = "dispatch", [DISPATCH] = "dispatch", [TRANSLATE] = "instruction", [SLEEP] = "WFI", [W_ACK] = "wait", [REQUESTS] = "request",
+                                                [MAKE] = "block", [CHAIN] = "exit", [TRLOCK] = "wait"};
         double cpus = m->ncpus * 100.0, busy = (double)(n - c[IDLE]), per = cpus / n; /* one sample, in % of one CPU */
         if (busy < 1) busy = 1;
         fprintf(stderr, "phases: %llu samples of %d CPUs (%.0f us for all of them); busy %.0f%% of %.0f%%; iOS ran them %.0f%% (%.0f%% in its kernel), the app's other threads %.0f%%\n",
