@@ -227,6 +227,7 @@ test: all
 	for t in tlbi global empty; do echo "== $(B)/test_$$t, TLBIs waited for at the DSB"; HV_TLBI_DEFER=1 $(B)/test_$$t || exit 1; done; \
 	for t in empty misalign sites gsites jit mem tlbi global codewrite anyva hot nocopies stack; do echo "== $(B)/test_$$t, rotated site checks"; HV_SITE_ROT=1 HV_SITES=2 HV_GSITES=14 HV_NO_COPIES=1 HV_GROUPS=1 HV_HOT=4 $(B)/test_$$t || exit 1; done; \
 	for t in empty sites; do echo "== $(B)/test_$$t, rotated site checks, every block translated twice"; HV_SITE_ROT=1 HV_HOT=-1 HV_SITES=2 HV_GSITES=14 $(B)/test_$$t || exit 1; done; \
+	for b in 29 31; do for s in 3 7; do echo "== $(B)/test_sites, rotated site checks, off x$$b, the stack's own sites ($$s)"; env SITES_BASE=$$b HV_SITE_STACK=$$s HV_SITE_ROT=1 $(B)/test_sites || exit 1; done; done; \
 	for k in "HV_HOT=-1 HV_SITES=2 HV_GSITES=14" "HV_REGIONS=64 HV_STACK=1" "HV_KSTACK=1"; do echo "== $(B)/test_empty, $$k"; env $$k $(B)/test_empty || exit 1; done
 
 $(B):

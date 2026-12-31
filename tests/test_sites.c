@@ -82,6 +82,15 @@ int main(void) {
     c[17] = 0xd4000001;
     c[24] = rebase(0x38626823); /* ldrb w3, [x1, x2] */
     c[25] = 0xd4000001;
+    /* The guest's flags live across a load with a site: its check may not touch the host's (HV_SITE_ROT's once did). */
+    c[40] = 0xeb02005f; /* cmp x2, x2: Z set */
+    c[41] = rebase(0xf8626823); /* ldr x3, [x1, x2] */
+    c[42] = 0x9a9f17e5; /* cset x5, eq */
+    c[43] = 0xd4000001;
+    c[48] = 0xeb02003f; /* cmp x1, x2: Z clear */
+    c[49] = rebase(0xf8626823);
+    c[50] = 0x9a9f17e5;
+    c[51] = 0xd4000001;
     hv_cpu_reset(&cpu, &m);
     cpu.cpacr_el1 = 3u << 20, cpu.mair_el1 = 0xff, cpu.tcr_el1 = 16 | 2u << 14 | 1u << 23 | 5ull << 32, cpu.vbar_el1 = VEC;
     cpu.sctlr_el1 |= 1 | 1u << 2 | 1u << 12;
@@ -278,6 +287,16 @@ int main(void) {
         hv_knob[HV_K_SITESTACK] = was;
         hv_flush_blocks(&m);
     }
+    tables(pt, PT);
+    cpu.ttbr0_el1 = PT;
+    hv_flush_blocks(&m), hv_tlb_flush(&cpu), hv_ijc_switch(&cpu);
+    for (int i = 0; i < 3; i++)
+        for (uint64_t off = 56; off < 66; off++) { /* aligned and not, a miss then hits */
+            cpu.x[5] = 7;
+            check(go(160, P, off) == 0x15 && cpu.x[5] == 1, "the flags across a load with a site (Z set)", (int)off);
+            cpu.x[5] = 7;
+            check(go(192, P, off) == 0x15 && cpu.x[5] == 0, "the flags across a load with a site (Z clear)", (int)off);
+        }
     printf("load sites: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

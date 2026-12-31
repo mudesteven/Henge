@@ -1297,17 +1297,18 @@ static uint32_t put_site_check(Emit *e, uint32_t site, int addr, int64_t bytes, 
     return to_miss;
 }
 
-/* HV_SITE_ROT: the same check for one access of 2, 4 or 8 bytes in one word fewer than... three: the address rotated by 14
-   bits puts its page number where the site's is and its offset in the page above it, so one TST asks both that the page is
-   the site's and that the address is a multiple of the size, which an access that leaves its page never is. A misaligned one
-   takes the lookup out of line, which is exact, every time. */
+/* HV_SITE_ROT: the same check for one access of 2, 4 or 8 bytes in two words fewer: the address rotated by 14 bits puts its
+   page number where the site's is and its offset in the page above it, so one AND keeps both whether the page is the site's
+   and whether the address is a multiple of the size, which an access that leaves its page never is. A misaligned one takes
+   the lookup out of line, which is exact, every time. AND and CBNZ, not TST and B.NE: the guest's flags may be in the
+   host's across the access (a CMP, the load, a B.EQ). */
 static uint32_t put_site_check_rot(Emit *e, uint32_t site, int addr, int64_t bytes, int P, int A) {
     uint32_t len = 50u + (uint32_t)__builtin_ctzll((uint64_t)bytes); /* the page number's 50 bits and the alignment's */
     put_cpu_load(e, P, site);
     put(e, 0xcac00000u | (uint32_t)addr << 16 | (uint32_t)HV_TLB_PAGE_BITS << 10 | (uint32_t)P << 5 | (uint32_t)P); /* eor P, P, addr, ror #14 */
-    put(e, 0xf240001fu | (len - 1) << 10 | (uint32_t)P << 5);                                                      /* tst P, #(1 << len) - 1 */
+    put(e, 0x92400000u | (len - 1) << 10 | (uint32_t)P << 5 | (uint32_t)P);                                       /* and P, P, #(1 << len) - 1 */
     uint32_t to_miss = e->n;
-    put(e, 0x54000001u);                                                                                           /* b.ne */
+    put(e, CBNZ_X(P));
     put_cpu_load(e, A, site + 8);
     return to_miss;
 }
@@ -3059,13 +3060,14 @@ uint32_t hv_chain_insn(const uint32_t *site, const uint32_t *code) {
 /* A B, B.cond, CBZ, CBNZ, TBZ or TBNZ now going off words away, if it reaches. 1 if it does. */
 uint64_t hv_site_fault_resume(uint64_t pc) {
     const uint32_t *w = (const uint32_t *)(uintptr_t)pc;
-    /* eor P, P, addr, ror #14; tst P, #mask; b.ne miss; ldr A, [x28, #addend]; then (HV_SITE_STAT) three words; then the access */
+    /* eor P, P, addr, ror #14; and P, P, #mask; cbnz P, miss; ldr A, [x28, #addend]; then (HV_SITE_STAT) three words; then the access */
     for (int back = 1; back <= 5; back++) {
         const uint32_t *l = w - back;
         if ((l[0] & 0xffc003e0u) != (0xf9400000u | 28u << 5)) continue;   /* ldr xA, [x28, #imm] */
-        if ((l[-1] & 0xff00001fu) != 0x54000001u) continue;               /* b.ne */
-        if ((l[-2] & 0xffff001fu) != 0xf240001fu) continue;               /* tst xP, #(1 << n) - 1 */
-        if ((l[-3] & 0xffe0fc00u) != (0xcac00000u | (uint32_t)HV_TLB_PAGE_BITS << 10)) continue; /* eor ..., ror #14 */
+        uint32_t p = l[-1] & 31;
+        if ((l[-1] & 0xff000000u) != 0xb5000000u) continue;               /* cbnz xP */
+        if ((l[-2] & 0xffff0000u) != 0x92400000u || (l[-2] & 31) != p || (l[-2] >> 5 & 31) != p) continue; /* and xP, xP, #(1 << n) - 1 */
+        if ((l[-3] & 0xffe0fc00u) != (0xcac00000u | (uint32_t)HV_TLB_PAGE_BITS << 10) || (l[-3] & 31) != p) continue; /* eor xP, ..., ror #14 */
         int64_t off = (int64_t)(int32_t)(l[-1] << 8) >> 13;
         return (uint64_t)(uintptr_t)(l - 1) + (uint64_t)(off * 4);
     }
