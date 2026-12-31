@@ -7,7 +7,10 @@ import UIKit
 /// file once; this side decides when to save, and says which build and settings a file belongs to.
 enum InstantResume {
     static let key = "henge.instantResume"
-    static var enabled: Bool { UserDefaults.standard.bool(forKey: key) }
+    /// On unless turned off in Settings: picking up a saved Mac takes about a second, a boot minutes (macOS 27 on an
+    /// iPad Pro M2: restored in 0.75 s, saved in 5.7 s), and a boot is followed by minutes of macOS's own background work.
+    static let defaultOn = true
+    static var enabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? defaultOn }
 
     /// Saving and running on take turns on one queue, never on the main thread: a save takes a few seconds.
     private static let queue = DispatchQueue(label: "henge.instant-resume", qos: .userInitiated)

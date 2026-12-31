@@ -18,7 +18,7 @@ struct SettingsView: View {
     @AppStorage(EngineTuning.sitesKey) private var sites = true
     @AppStorage(JITBootstrap.codeCacheKey) private var codeCacheMB = JITBootstrap.defaultCodeCacheMB
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
-    @AppStorage(InstantResume.key) private var instantResume = false
+    @AppStorage(InstantResume.key) private var instantResume = InstantResume.defaultOn
     @AppStorage(KeepAlive.key) private var keepAlive = true
     @AppStorage(MacAppsFeature.key) private var macApps = false
 
@@ -138,7 +138,7 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section("Instant Resume") {
                     Toggle("Resume where you left off", isOn: $instantResume)
-                    Text("When you leave Henge, the running Mac is saved to storage, and opening it again picks up where it was in a few seconds, even after iOS closes Henge. The save is about the size of the Mac's memory in use, compressed. The Mac pauses while Henge is in the background, so its sound stops. Experimental.")
+                    Text("When you leave Henge, the running Mac is saved to storage, and opening it again picks up where it was in a few seconds, even after iOS closes Henge. The save is about the size of the Mac's memory in use, compressed. The Mac pauses while Henge is in the background, so its sound stops. After a Henge update the Mac starts afresh once.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
