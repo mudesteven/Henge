@@ -175,6 +175,7 @@ typedef struct HvStats {
     uint64_t timer_late_ticks; /* how long after its timer was due a waiting CPU went on (wfi_end[5] of them) */
     uint64_t wake_from[3];    /* hv_cpu_wake: by the CPU itself, of a running CPU, of a waiting one (counted by the caller's CPU, or the target's) */
     uint64_t vblanks;         /* refresh events sent to the guest */
+    uint64_t host_core[16];   /* a running CPU's host core at its millisecond kicks (pthread_cpu_number_np) */
     uint64_t irq_ack[5];      /* interrupts the guest took: IPIs, virtual timer, physical timer, other PPIs, devices */
     /* HV_JIT_RELEASE: host ticks spent handing an evicted segment's pages (and its block records') back; MB of them the
        kernel zeroed (MADV_ZERO), MB it took the second way (MADV_FREE_REUSABLE, then REUSE), MB it refused both ways */

@@ -3,7 +3,9 @@
 
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 #include <sched.h>
+#include <sys/sysctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <dlfcn.h>
@@ -1274,6 +1276,23 @@ static void print_stats(HvCpu *cpu, int force) {
             fprintf(stderr, "  interrupts taken/s: IPI %.0f, virtual timer %.0f, physical timer %.0f, other PPI %.0f, devices %.0f; refreshes %.0f\n", RATE(irq_ack[0]), RATE(irq_ack[1]),
                     RATE(irq_ack[2]), RATE(irq_ack[3]), RATE(irq_ack[4]), RATE(vblanks));
         }
+        {   /* host cores at the kicks: Apple numbers the efficiency cores first (hw.perflevel1 on a device with two kinds) */
+            int pcores = 0, ecores = 0;
+            size_t len = sizeof pcores;
+            sysctlbyname("hw.perflevel0.logicalcpu", &pcores, &len, NULL, 0);
+            len = sizeof ecores;
+            sysctlbyname("hw.perflevel1.logicalcpu", &ecores, &len, NULL, 0);
+            double all = 0, eff = 0;
+            char row[256];
+            int at = 0;
+            for (int c = 0; c < 16; c++) {
+                double n = RATE(host_core[c]);
+                all += n;
+                if (c < ecores) eff += n;
+            }
+            for (int c = 0; c < 16 && c < ecores + pcores; c++) at += snprintf(row + at, sizeof row - (size_t)at, " %d:%.0f", c, 100 * RATE(host_core[c]) / (all + 1e-9));
+            if (all > 0) fprintf(stderr, "  host cores running guest code (%%, at kicks): on efficiency cores %.0f%%, performance %.0f%%;%s\n", 100 * eff / all, 100 - 100 * eff / all, row);
+        }
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s; fills' page bookkeeping known done %.0fK/s, "
                         "done %.0fK/s; dispatcher fills already cached %.0fK/s\n", RATE(refills) / 1e3,
                 RATE(ijc_light) / 1e3, RATE(xchained), RATE(fill_page[0]) / 1e3, RATE(fill_page[1]) / 1e3, RATE(fill_page[2]) / 1e3);
@@ -1659,6 +1678,10 @@ static int run_loop(HvCpu *cpu, int one) {
             return HV_EXIT_UNSUPPORTED;
         }
         cpu->plain_pc = ~0ull;
+        if (kicked && m->stats_interval) { /* which host core runs guest code: an efficiency core does it at a third of the speed */
+            size_t core;
+            if (pthread_cpu_number_np(&core) == 0) m->stats.host_core[core & 15]++;
+        }
         if (m->hot && (m->hot < 0 || (kicked && __atomic_load_n(&cpu->pc_state->hot_due, __ATOMIC_RELAXED)))) {
             __atomic_store_n(&cpu->pc_state->hot_due, 0, __ATOMIC_RELAXED);
             const uint32_t *in = (const uint32_t *)(uintptr_t)__atomic_exchange_n(&cpu->pc_state->hot_pc, 0, __ATOMIC_RELAXED);
