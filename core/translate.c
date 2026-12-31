@@ -1574,12 +1574,6 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             link_here(e, to_miss, 0);
             put_kstack_miss(e, g_el, ch, len, grp->store, T, U, hit, gslow);
             cold_off(e);
-        } else if (g_el && !grp->store && klinear_here(e, op.rn)) {
-            uint32_t to_miss = put_klinear_check(e, ch, len, T, U), hit = e->n;
-            cold_on(e);
-            link_here(e, to_miss, 0);
-            put_klinear_miss(e, g_el, ch, len, T, U, hit, gslow);
-            cold_off(e);
         } else if (g_el ? ksites_here(e, HV_KSITES_GROUPS) && (gsite = ksite_new(e, grp->store)) :
                           sites_here(e) && (e->gsites & HV_GSITES_PLAIN) && (e->gsites & (grp->store ? HV_GSITES_STORE_GROUPS : HV_GSITES_LOAD_GROUPS)) &&
                               (gsite = site_new(e, grp->store, op.rn, 0))) {
@@ -1589,6 +1583,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             cold_on(e);
             link_here(e, to_miss, 0);
             put_site_miss(e, gsite, g_el, ch, len, grp->store, T, U, hit, gslow);
+            cold_off(e);
+        } else if (g_el && !grp->store && klinear_here(e, op.rn)) {
+            uint32_t to_miss = put_klinear_check(e, ch, len, T, U), hit = e->n;
+            cold_on(e);
+            link_here(e, to_miss, 0);
+            put_klinear_miss(e, g_el, ch, len, T, U, hit, gslow);
             cold_off(e);
         } else {
         uint32_t gtlb = put_tlb_slot(e, T, ch, g_el, grp->store);
