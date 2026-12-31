@@ -73,7 +73,9 @@ enum JITBootstrap {
         // 768 MB, not 1 GB, on 8 GB devices: M2 iPad 2026-12-30, opening apps and Safari with a 3 GB Mac, 1 GB left
         // iOS swapping (1.5-3.2K pages in/s, 4-7K decompressed/s) and cost 275% of a CPU; 768 MB 205% (-25%), swap-ins
         // near 0. 512 MB came to 231%: it re-translates too often.
-        if limit >= 5_500 << 20 { return physical > 9 << 30 ? 1536 : 768 }
+        // By physical memory, not the limit: an 8 GB iPad without the increased memory limit reports 5114 MB.
+        if physical > 9 << 30 { return limit >= 5_500 << 20 ? 1536 : 1024 }
+        if physical > 7 << 30 { return 768 }   // 8 GB devices report about 7.3 GB (7517 MiB on an M2 iPad Pro)
         return limit >= 3_500 << 20 ? 1024 : 512
     }()
     static let jitBytes: Int = {
