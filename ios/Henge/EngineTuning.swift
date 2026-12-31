@@ -36,6 +36,10 @@ enum EngineTuning {
         // A broadcast TLBI waits for the other CPUs at the next DSB, not at once: xnu's runs of TLBIs wait once.
         // M2 iPad, 2026-12-31: ack waits per second down a third, Speedometer +1% (within noise).
         "HV_TLBI_DEFER": "1",
+        // xnu's local TLBI VMALLE1 (a switch between shared regions, ~950/s in Safari) empties the TLB but keeps the
+        // branch caches, checked by a walk. M2 iPad, 2026-12-31: branch-cache fills -40% (1.1M/s to 0.4-0.8M/s, 163 ns each)
+        // for 27 us per kept VMALLE1, about 4% of a CPU saved; Speedometer 3.0 unchanged (5.37, 5.31).
+        "HV_VMALL_KEEP": "1",
         "HV_PVG_VBLANK": "1",
         // No HV_BALLOON default (#214 set "0"), so MemoryRelief (KeepAlive.swift) finds no balloon and does nothing:
         // the balloon is untried on a phone, it can punch a whole 16 KB page for a 4 KB one the guest lists
