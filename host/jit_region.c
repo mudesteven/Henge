@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 /* The split shape on a host that can make it itself: plain RW memory, an
    alias, and the original turned R-X. Works for macOS binaries without the
@@ -126,6 +127,50 @@ void hv_jit_discard(HvJitRegion *region, uint32_t *start, size_t words) {
 #if TARGET_OS_OSX
     if (!region->rw_diff) pthread_jit_write_protect_np(1);
 #endif
+}
+
+#ifndef MADV_ZERO
+#define MADV_ZERO 11 /* xnu: zero pages without faulting in additional pages */
+#endif
+
+/* MADV_ZERO, or where the kernel refuses it (macOS refuses it for MAP_JIT memory), MADV_FREE_REUSABLE and at once
+   MADV_FREE_REUSE: what the compressor or swap held of the pages is let go of, and what is in memory stays where it is. */
+static int give_back(void *a, size_t len) {
+    if (madvise(a, len, MADV_ZERO) == 0) return 1;
+    if (madvise(a, len, MADV_FREE_REUSABLE) == 0) {
+        madvise(a, len, MADV_FREE_REUSE); /* counted as ours again, and not to be taken while code is written there */
+        return 2;
+    }
+    return -1;
+}
+
+int hv_mem_release(void *start, size_t bytes) {
+    if (!start || !bytes) return 0;
+    uintptr_t page = (uintptr_t)getpagesize(), a = ((uintptr_t)start + page - 1) & ~(page - 1), b = ((uintptr_t)start + bytes) & ~(page - 1);
+    if (b <= a) return 0;
+    return give_back((void *)a, b - a);
+}
+
+int hv_mem_count(const void *start, size_t bytes, uint64_t *resident, uint64_t *compressed) {
+    *resident = *compressed = 0;
+    if (!start || !bytes) return 0;
+    uintptr_t page = (uintptr_t)getpagesize(), a = (uintptr_t)start & ~(page - 1), end = (uintptr_t)start + bytes;
+    static char vec[4096];
+    for (; a < end; a += sizeof vec * page) {
+        size_t len = end - a < sizeof vec * page ? end - a : sizeof vec * page, n = (len + page - 1) / page;
+        if (mincore((const void *)a, len, vec) != 0) return -1;
+        for (size_t i = 0; i < n; i++) {
+            if (vec[i] & MINCORE_INCORE) *resident += page;
+            else if (vec[i] & MINCORE_PAGED_OUT) *compressed += page;
+        }
+    }
+    return 0;
+}
+
+int hv_jit_release(HvJitRegion *region, uint32_t *start, size_t words) {
+    if (!start || !words) return 0;
+    /* Through the writable view: both views share the pages. */
+    return hv_mem_release((uint8_t *)start + region->rw_diff, words * sizeof(uint32_t));
 }
 
 void hv_jit_poison(HvJitRegion *region, uint32_t *start, size_t words) {

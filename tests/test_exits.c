@@ -29,6 +29,7 @@
 #define FAR 230000 /* words: most of a CPU's 1 MB */
 
 static HvMachine m;
+static void released_seg(uint32_t seg, uint64_t before);
 static HvCpu cpu[2];
 static uint8_t *pt, *ram;
 static int failures, checks;
@@ -140,7 +141,14 @@ static Exits consistent(const char *when) {
             memcpy(&lit, to + 2, 8);
             wrong += lit != m.slots[i];
             jumps[n++] = (uintptr_t)to;
-        } else bad++, why = "a B";
+        } else {
+            bad++, why = "a B";
+            if (bad <= 3) /* what it was: a site the eviction zeroed (HV_JIT_RELEASE) reads 0 */
+                printf("  site of slot %u: word %08x at seg %u (+%#llx), goes to +%#llx; code +%#llx stub +%#llx; the ring fills seg %u (+%#llx), tag %u\n", i, *site,
+                       hv_jit_seg_of(&m, site), (unsigned long long)(site - m.jit.base) * 4, (unsigned long long)(to - m.jit.base) * 4,
+                       (unsigned long long)(code - m.jit.base) * 4, (unsigned long long)(stub - m.jit.base) * 4, hv_jit_seg_of(&m, m.jit.base + m.jit.used),
+                       (unsigned long long)m.jit.used * 4, m.slot_tseg[i]);
+        }
         uint32_t *cond = hv_slot_dec(&m, m.slot_cond[i]); /* the branch before it goes there too, or to the exit's B */
         if (cond && (*cond & 0x7e000000) != 0x36000000) {
             const uint32_t *c = cond + ((*cond & 0x7c000000) == 0x14000000 ? (int32_t)(*cond << 6) >> 6 : (int32_t)(*cond << 8) >> 13);
@@ -223,8 +231,10 @@ static void one_cpu(int anyva, int pad) {
     /* Segments go one after another, and what they had with them. */
     uint64_t unchained = m.stats.evict_unchained;
     for (uint32_t i = 0; i < 2 * m.jit.nseg + 3; i++) {
+        uint64_t released = m.stats.released_mb + m.stats.release_reusable_mb + m.stats.release_refused_mb;
         hv_evict_blocks(&m);
         uint32_t seg = hv_jit_seg_of(&m, m.jit.base + m.jit.used);
+        if (hv_knob[HV_K_JITRELEASE]) released_seg(seg, released);
         for (size_t mb = 0; mb < m.jit.seg_words; mb += 1 << 18) { /* nothing may lead there: the ends of each 1 MB, where the code is */
             uint32_t *at = m.jit.base + (size_t)seg * m.jit.seg_words + mb;
             hv_jit_poison(&m.jit, at, 8192), hv_jit_poison(&m.jit, at + (1 << 18) - 16384, 16384);
@@ -351,6 +361,70 @@ static void race(int anyva, int pad, int hot, double secs) {
            (unsigned long long)moves, (unsigned long long)(m.stats.evictions - evictions), (unsigned long long)(m.stats.far_own - own), (unsigned long long)(m.stats.far_dead - dead), (unsigned long long)(m.hot_stats.made - made));
 }
 
+/* HV_JIT_RELEASE: the segment just evicted reads as zeros where its code was (the ends of each 1 MB, which one_cpu
+   fills), all of it was counted as given back, and (2) the block records it freed read as zeros too. */
+static void released_seg(uint32_t seg, uint64_t before) {
+    const uint32_t *lo = m.jit.base + (size_t)seg * m.jit.seg_words;
+    if (hv_knob[HV_K_JITRELEASE] & 1) {
+        uint64_t took = m.stats.released_mb + m.stats.release_reusable_mb + m.stats.release_refused_mb;
+        check(took >= before + (m.jit.seg_words * 4 >> 20) - 1, "all of the segment counted as given back", (long long)(took - before));
+        if (m.stats.release_reusable_mb || m.stats.release_refused_mb) return; /* MAP_JIT (macOS): not zeroed, nothing more to see */
+        uint32_t any = 0;
+        for (size_t mb = 0; mb < m.jit.seg_words; mb += 1 << 18)
+            for (size_t k = 0; k < 8192; k++) any |= lo[mb + k] | lo[mb + (1 << 18) - 8192 + k];
+        check(!any, "an evicted segment reads as zeros (HV_JIT_RELEASE)", seg);
+    }
+    if ((hv_knob[HV_K_JITRELEASE] & 2) && m.free_chunk_head != ~0u && m.block_chunk >= 4096) {
+        const uint8_t *b = (const uint8_t *)&m.blocks[(size_t)m.free_chunk_head * m.block_chunk], *e = b + (size_t)m.block_chunk * sizeof(HvBlock);
+        uintptr_t pg = (uintptr_t)getpagesize();
+        const uint8_t *a = (const uint8_t *)(((uintptr_t)b + pg - 1) & ~(pg - 1)), *z = (const uint8_t *)((uintptr_t)e & ~(pg - 1));
+        uint8_t any = 0;
+        for (const uint8_t *q = a; q < z; q++) any |= *q;
+        check(!any, "an evicted segment's block records read as zeros (HV_JIT_RELEASE=2)", seg);
+    }
+}
+
+/* hv_jit_release and hv_mem_release by themselves, on the iOS shape (an executable view and a writable alias): the pages
+   go back zeroed, both views read zeros, and code written there afterwards runs. */
+static void release_unit(void) {
+    setenv("HV_JIT_SPLIT", "1", 1);
+    HvJitRegion r;
+    int opened = hv_jit_region_open(&r, 8u << 20) == 0;
+    unsetenv("HV_JIT_SPLIT");
+    check(opened, "a split region for hv_jit_release", 0);
+    if (!opened) return;
+    size_t words = r.capacity;
+    uint32_t *rw = (uint32_t *)(void *)((uint8_t *)r.base + r.rw_diff);
+    for (size_t i = 0; i < words; i++) rw[i] = 0xd503201fu ^ (uint32_t)i;
+    uint64_t res0, comp0, res1, comp1;
+    check(hv_mem_count(r.base, words * 4, &res0, &comp0) == 0 && res0 == words * 4, "hv_mem_count (HV_MEM_MAP): every page written is in memory", (long long)(res0 >> 10));
+    /* Not page-aligned at either end: the partial pages are left as they are, the whole pages between go back. */
+    size_t pw = (size_t)getpagesize() / 4;
+    int got = hv_jit_release(&r, r.base + 3, words - 7);
+    check(got == 1, "hv_jit_release: the kernel zeroed the pages (MADV_ZERO)", got);
+    uint32_t any = 0;
+    for (size_t i = pw; i < words - pw; i++) any |= r.base[i] | rw[i];
+    check(!any, "released code reads as zeros through both views", 0);
+    check(r.base[3] == (0xd503201fu ^ 3u) && r.base[words - 5] == (0xd503201fu ^ (uint32_t)(words - 5)), "partial pages at the ends are kept", 0);
+    hv_mem_count(r.base, words * 4, &res1, &comp1);
+    printf("  hv_jit_release on a split region: %s; resident %llu -> %llu KB\n", got == 1 ? "zeroed (MADV_ZERO)" : got == 2 ? "marked reusable" : "refused",
+           (unsigned long long)(res0 >> 10), (unsigned long long)(res1 >> 10));
+    static const uint32_t ret42[2] = {0x52800540u, 0xd65f03c0u}; /* mov w0, #42; ret */
+    uint32_t *at = r.base + 8192;
+    hv_jit_write(&r, at, ret42, sizeof ret42);
+    hv_jit_finish(&r, at, 2);
+    check(((int (*)(void))(void *)at)() == 42, "code written over released pages runs", 0);
+    hv_jit_region_close(&r);
+    size_t n = 1u << 20;
+    uint8_t *p = aligned_alloc(1u << 14, n);
+    memset(p, 0xa5, n);
+    int mr = hv_mem_release(p + 100, n - 200);
+    uint8_t anyb = 0;
+    for (size_t i = 16384; i < n - 16384; i++) anyb |= p[i];
+    check(mr == 1 && !anyb && p[99] == 0xa5 && p[n - 100] == 0xa5, "hv_mem_release: whole pages zeroed, the rest kept", mr);
+    free(p);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     signal(SIGALRM, hung);
@@ -358,6 +432,7 @@ int main(void) {
     if (hv_machine_init(&m, 1024ull << 20)) return 1;
     hv_machine_add_ram(&m, PT, 4 * PAGE, pt, 0), hv_machine_add_ram(&m, RAM, PAGES * PAGE, ram, 0);
     alarm(60);
+    release_unit();
     for (int pad = 0; pad < 2; pad++) { /* what a pass costs, all of it chained */
         double each[2];
         for (int on = 0; on < 2; on++) {
@@ -378,6 +453,9 @@ int main(void) {
     for (int anyva = 0; anyva < 3; anyva += 2) for (int pad = 0; pad < 2; pad++) for (int hot = 0; hot < 2; hot++) race(anyva, pad * FAR, hot, secs);
     check(all_own > 500 && all_dead > 50, "far jumps given back while CPUs ran", (long long)all_dead);
     check(all_first > 10, "second translations at the end of the races", (long long)all_first);
+    if (hv_knob[HV_K_JITRELEASE])
+        printf("  HV_JIT_RELEASE=%d: %llu MB zeroed, %llu MB marked reusable, %llu MB refused, %.2f ms an eviction\n", hv_knob[HV_K_JITRELEASE], (unsigned long long)m.stats.released_mb,
+               (unsigned long long)m.stats.release_reusable_mb, (unsigned long long)m.stats.release_refused_mb, m.stats.evictions ? (double)m.stats.release_ticks / 24e3 / (double)m.stats.evictions : 0.0);
     printf("short exits: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

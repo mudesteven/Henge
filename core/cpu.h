@@ -45,7 +45,7 @@ typedef struct HvTlbHalf {
 typedef struct HvSite { uint64_t page; int64_t addend; } HvSite;
 /* As many as a load reaches from the HvCpu, with the TLB's first entries: a larger table takes one more instruction before each access,
    which cost 2-5%. Given out in turn: two instructions that run at the same time and share one take it from each other every time. */
-#define HV_SITES 1888
+#define HV_SITES 1887 /* 1888 until HV_TLBI_DEFER took the last one's 16 bytes (HvCpu.tlbi_pend) */
 /* The first ones are for what reads, the rest for what writes. Never one for both: a page that a load found may be read-only, or have
    code in it, and a store that finds it remembered asks no more. */
 #define HV_SITES_READ 1248
@@ -67,6 +67,11 @@ typedef struct HvSiteStat { uint64_t misses, taken, drops, empty, switches; uint
 #define HV_KSITES_READ 640
 #define HV_KSITES (2 * HV_KSITES_TABLE)
 #define HV_CPU_KSITES 0x406000
+/* HV_KLINEAR (HvCpu.klinear): chunks of 1 << HV_KLINEAR_BITS bytes, a 16 KB granule's level 2 block; as many as the
+   bits above that up to 31 name. Reached with one ADD of the 4 KB and a load, as ksites are. */
+#define HV_KLINEAR_BITS 25
+#define HV_KLINEAR_SLOTS 128
+#define HV_CPU_KLINEAR 0x405200
 
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
    the mapping is what it was with one comparison. Given the addend it gives the VA back. */
@@ -91,6 +96,14 @@ _Static_assert(HV_TLB_INVALID >> (64 - HV_TLB_PAGE_BITS) != 0, "no page has the 
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
 #define HV_CPU_TLB 0x7c00
 #define HV_CPU_RET_TAB 0x205000 /* just past the TLB */
+/* HV_IJC_GLOBAL: the salt for a user target, by its VA's 512 MB piece ((va >> 29) & 127: the first 64 GB, all of a
+   process's VA unless it asked for more). Every entry is ijc_salt[0], but those of the shared region's pieces
+   (0x180000000-0x27fffffff) when the knob is on: those hold the CPU's shared salt (ijc_gcid), one for every process. */
+#define HV_CPU_IJC_RSALT 0x1f0000
+#define HV_IJC_RSALT_SHIFT 29
+#define HV_IJC_RSALTS 128
+#define HV_IJC_GLO 12 /* the shared region's pieces: 12..19 */
+#define HV_IJC_GN 8
 
 /* Guest CPU state. While a translated block runs, host x28 points here and the
    guest's x0..x17, x19..x27, x29 and x30 live in the same host registers.
@@ -184,6 +197,10 @@ typedef struct HvCpu {
     uint64_t ksites_loose;   /* 0x5f0 */
     uint64_t site_checks;    /* 0x5f8: HV_SITE_STAT: every check of a site (HvSiteStat) */
     HvSite sites[HV_SITES] __attribute__((aligned(128))); /* 0x600 */
+    /* HV_TLBI_DEFER: not 0 while a broadcast TLBI of this CPU's has not been waited for (HvPerCpu.pend_seq); translated DSBs
+       look here and call the helper if so. Written by this CPU's own thread only. */
+    uint32_t tlbi_pend;      /* 0x7bf0 */
+    uint32_t tlbi_pend_pad[3];
     /* 0x7c00: the TLB. Three tables: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing. Each entry (by its code,
        hv_tlb_code) is in three arrays, each table-major: loads read only tlb_r, stores only tlb_w, so the
@@ -196,7 +213,9 @@ typedef struct HvCpu {
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - HV_CPU_TLB - HV_TLB_BYTES];
+    char rsalt_pad[HV_CPU_IJC_RSALT - HV_CPU_TLB - HV_TLB_BYTES];
+    uint64_t ijc_rsalt[HV_IJC_RSALTS]; /* HV_IJC_GLOBAL: see HV_CPU_IJC_RSALT. Only the CPU's own thread writes it (ijc_salts_sync). */
+    char ret_pad[HV_CPU_RET_TAB - HV_CPU_IJC_RSALT - 8 * HV_IJC_RSALTS];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
     /* HV_NO_COPIES: the groups whose check failed last (hv_group_refill), by where their HvHelperInfo is: which one, with the
        page (bit 63: and a refill was no use), and fill_seq after that refill. */
@@ -205,7 +224,17 @@ typedef struct HvCpu {
     uint64_t group_stat[3];  /* refilled; failed again with no other refill since (at once, or its page went later); the refill was no use */
     uint64_t fill_seq;       /* light refills so far */
     uint64_t plain_pc;       /* the next block, if it is there, is to be one without groups (HV_BLOCK_PLAIN); or ~0 */
-    char ksites_pad[HV_CPU_KSITES - 0x405130];
+    char ksites_pad[HV_CPU_KLINEAR - 0x405130];
+    /* HV_KLINEAR: 32 MB chunks of the kernel's half that the page tables map linearly onto RAM, readable at EL1 whatever PAN
+       says, for EL1 loads to find with no TLB lookup (see hv_klinear_* and translate.c put_klinear_check). By the chunk's
+       bits 31..25; tag: the chunk's VA - HV_TLB_ADJ, as the TLB's are. A cached block entry, in effect: dropped by whatever drops
+       TLB entries of any page in it (mmu.c), filled only by this CPU, in C (hv_tlb_refill). Here, in what was padding: sizeof
+       (HvCpu) stays what it was (snapshots look at it). */
+    HvTlbHalf klinear[HV_KLINEAR_SLOTS]; /* 0x405200 */
+    uint64_t klinear_no[HV_KLINEAR_SLOTS]; /* C only: chunk + 1 of what was found not to be linear, since the last drop of all */
+    uint8_t klinear_seen[HV_KLINEAR_SLOTS]; /* C only: refills in a chunk of small pages since then (one is checked after a few) */
+    uint64_t klinear_used;   /* C only: not 0 once something may be in klinear */
+    char ksites_pad2[HV_CPU_KSITES - HV_CPU_KLINEAR - HV_KLINEAR_SLOTS * 25 - 8];
     HvSite ksites[HV_KSITES]; /* 0x406000: HV_KSITES */
 
     /* The rest is only touched by C. */
@@ -248,6 +277,11 @@ typedef struct HvCpu {
        by ASID) gets a fresh id, as the TLB stashes are keyed by the whole TTBR0. */
     uint64_t asid_base[65536];
     uint32_t next_cid, kernel_gen;
+    /* HV_IJC_GLOBAL: the user id of targets in global pages of the shared region, which every process of this CPU looks
+       up under it (0: none); pieces of the region (bit per piece from HV_IJC_GLO) where a target was found in a page that
+       is not global, so they use the process's own salt until the shared one is next started over; times the ids ran out. */
+    uint32_t ijc_gcid, ijc_gbad, cid_wraps;
+    uint32_t rsalt_on; /* ijc_rsalt is kept (the knob has been on): lookups in C take the salt from it too. Never goes back to 0. */
     uint64_t ttbr0_changed_at; /* --stats: host time of the last TTBR0 change */
 
     /* Generic timer: physical and virtual. The counter is host time scaled to 24 MHz. */
@@ -322,6 +356,7 @@ typedef struct HvCpu {
 #define HV_CPU_KSITES_USED 0x5e8
 #define HV_CPU_SITE_CHECKS 0x5f8
 #define HV_CPU_SITES       0x600
+#define HV_CPU_TLBI_PEND   0x7bf0
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
@@ -369,9 +404,12 @@ _Static_assert(offsetof(HvCpu, stack_addend) == HV_CPU_STACK_ADDEND, "HvCpu layo
 _Static_assert(offsetof(HvCpu, sites_used) == HV_CPU_SITES_USED, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sites) == HV_CPU_SITES, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ksites) == HV_CPU_KSITES && offsetof(HvCpu, ksites_pad) == 0x405130 && offsetof(HvCpu, ksites_used) == HV_CPU_KSITES_USED && offsetof(HvCpu, ksites_loose) == 0x5f0 && offsetof(HvCpu, site_checks) == HV_CPU_SITE_CHECKS && offsetof(HvCpu, sites) == HV_CPU_SITES, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, klinear) == HV_CPU_KLINEAR && offsetof(HvCpu, ksites) == HV_CPU_KSITES && (HV_CPU_KLINEAR & 0xfff) + HV_KLINEAR_SLOTS * 16 <= 4096 &&
+               HV_KLINEAR_SLOTS == 1u << (32 - HV_KLINEAR_BITS), "HvCpu layout: an ADD of the 4 KB, then a load, for any slot");
 _Static_assert(HV_CPU_KSITES % 4096 == 0 && HV_KSITES * sizeof(HvSite) <= 0x8000 && HV_CPU_KSITES >> 12 < 4096, "an ADD of the 4 KB, then a load");
 _Static_assert(offsetof(HvCpu, memstat) == HV_CPU_MEMSTAT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_r) == HV_CPU_TLB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tlbi_pend) == HV_CPU_TLBI_PEND && HV_CPU_TLBI_PEND + 16 <= HV_CPU_TLB, "HvCpu layout: HV_TLBI_DEFER");
 _Static_assert(offsetof(HvCpu, tlb_w) == HV_CPU_TLB + HV_TLB_W_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb_x) == HV_CPU_TLB + HV_TLB_X_OFF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
@@ -412,6 +450,7 @@ _Static_assert(offsetof(HvCpu, ijc_thunk) == HV_CPU_IJC_THUNK, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, spsel) == HV_CPU_SPSEL, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, sp_el1) == HV_CPU_SP_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ijc_tab) == HV_CPU_IJC_TAB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ijc_rsalt) == HV_CPU_IJC_RSALT && (HV_CPU_IJC_RSALT & 0xfff) == 0, "HvCpu layout: one ADD (lsl 12) reaches it");
 _Static_assert(HV_IJC_TABLES == 16, "ijc_tab has one pointer per table");
 _Static_assert(sizeof(HvTlbHalf) == 16, "TLB loads and stores index tlb_r and tlb_w with lsl #4");
 
@@ -478,6 +517,16 @@ static inline void hv_stack_drop(HvCpu *cpu) {
     for (int i = 0; i < 2; i++) __atomic_store_n(&cpu->kstack[i].page, HV_TLB_INVALID, __ATOMIC_RELAXED);
 }
 
+/* HV_KLINEAR: the tag of an empty slot s. Translated code takes an address for a hit if it is from 4 KB before the tag (a group's
+   span: GROUP_SPAN) to 32 MB after it, in the slot its own bits 31..25 name; any 64-bit value may be an address, so no address
+   that names s may hit s's empty tag. Its bits 31..25 name a slot 64 away, and the rest is no chunk's (its low 25 bits are 0:
+   a chunk's tag ends in -HV_TLB_ADJ). */
+static inline uint64_t hv_klinear_empty(uint32_t s) {
+    return 0x8080808000000000ull | (uint64_t)((s + HV_KLINEAR_SLOTS / 2) & (HV_KLINEAR_SLOTS - 1)) << HV_KLINEAR_BITS;
+}
+static inline uint32_t hv_klinear_slot(uint64_t va) { return (uint32_t)(va >> HV_KLINEAR_BITS) & (HV_KLINEAR_SLOTS - 1); }
+static inline int hv_klinear_live(uint64_t tag) { return ((tag + HV_TLB_ADJ) & ((1ull << HV_KLINEAR_BITS) - 1)) == 0; }
+
 /* The bits of sites_loose for the pages in the span from va (by the low 56 bits: tagged addresses). */
 static inline uint64_t hv_site_bits(uint64_t va, uint64_t span) {
     uint64_t first = (va & 0x00ffffffffffffffull) >> HV_TLB_PAGE_BITS, last = ((va & 0x00ffffffffffffffull) + span - 1) >> HV_TLB_PAGE_BITS, bits = 0;
@@ -490,7 +539,9 @@ static inline uint64_t hv_site_bits(uint64_t va, uint64_t span) {
 static inline void hv_usite_drop(HvCpu *cpu) {
     hv_stack_drop(cpu); /* HV_REQ_SITES: another CPU's drop of an entry may be under way, its tag gone and the stack's page not yet */
     if (!cpu->sites_used) return;
-    for (int i = 0; i < HV_SITES; i++) cpu->sites[i].page = HV_TLB_INVALID;
+    /* The addend too: a rotated check (HV_SITE_ROT) lets one page of non-canonical addresses through an empty site, which
+       this addend sends nowhere a host access can reach (hv_site_fault_resume). The same stores as the page's alone. */
+    for (int i = 0; i < HV_SITES; i++) cpu->sites[i] = (HvSite){HV_TLB_INVALID, (int64_t)HV_TLB_INVALID};
     cpu->sites_used = 0;
     cpu->site_stat.drops++;
     __atomic_store_n(&cpu->sites_loose, 0, __ATOMIC_RELEASE);
@@ -500,7 +551,7 @@ static inline void hv_usite_drop(HvCpu *cpu) {
 static inline void hv_ksite_drop(HvCpu *cpu) {
     hv_stack_drop(cpu); /* as for the user's: HV_REQ_KSITES */
     if (!cpu->ksites_used) return;
-    for (int i = 0; i < HV_KSITES; i++) cpu->ksites[i].page = HV_TLB_INVALID;
+    for (int i = 0; i < HV_KSITES; i++) cpu->ksites[i] = (HvSite){HV_TLB_INVALID, (int64_t)HV_TLB_INVALID};
     cpu->ksites_used = 0;
     __atomic_store_n(&cpu->ksites_loose, 0, __ATOMIC_RELEASE);
 }

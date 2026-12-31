@@ -59,6 +59,10 @@ uint32_t hv_hot_site(HvMachine *m, uint32_t hot, int store); /* an entry of HvCp
 void hv_hot_sites_drop(HvMachine *m, uint32_t hot);
 
 int hv_branch_retarget(uint32_t *w, int64_t off);
+/* HV_SITE_ROT: a host fault at pc in translated code, just after a rotated site check (put_site_check_rot) that an address
+   matched an empty site with (such a site's addend, HV_TLB_INVALID, leaves no host address there). Returns where to go on
+   instead: the check's lookup out of line, which is exact; 0 if pc is not there. For a signal handler: reads code only. */
+uint64_t hv_site_fault_resume(uint64_t pc);
 uint32_t hv_chain_insn(const uint32_t *site, const uint32_t *code);
 
 #endif

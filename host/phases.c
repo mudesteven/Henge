@@ -27,12 +27,12 @@
 
 uint64_t hv_light(HvCpu *cpu, const HvHelperInfo *info);
 uint32_t hv_helper(HvCpu *cpu, const HvHelperInfo *info);
-extern void hv_helper_entry(void), hv_helper_thunk(void), hv_chain_thunk(void), hv_ijc_thunk(void), hv_xjump_thunk(void), hv_group_thunk(void), hv_short_chain(void), hv_short_xjump(void), hv_exit(void);
+extern void hv_helper_entry(void), hv_helper_thunk(void), hv_chain_thunk(void), hv_ijc_thunk(void), hv_xjump_thunk(void), hv_group_thunk(void), hv_short_chain(void), hv_short_xjump(void), hv_exit(void), hv_xjump_thunk_g(void), hv_short_xjump_g(void);
 
 enum {
     IDLE,
     USER_CODE, USER_MEM, USER_CHECK, USER_REGS, USER_GLUE, KERN_CODE, KERN_MEM, KERN_CHECK, KERN_REGS, KERN_GLUE, /* translated code, by what the word is */
-    REFILL, IJC, EXC, SWITCH, TLBI, REQUESTS, SLOW, SYSREG, WFE, FETCH, TRANSLATE, INVALIDATE, THUNK, DISPATCH, SLEEP, OTHER, /* C, running */
+    REFILL, IJC, EXC, SWITCH, TLBI, REQUESTS, SLOW, SYSREG, WFE, FETCH, TRANSLATE, INVALIDATE, THUNK, DISPATCH, TICK, MAKE, CHAIN, TRLOCK, SLEEP, OTHER, /* C, running */
     W_ACK, W_FLUSH, W_LOCK, /* not running: waiting for something of ours */
     KINDS
 };
@@ -41,12 +41,14 @@ static const char *const names[KINDS] = {
     "user code: the guest's own instructions", "user code: loads and stores themselves", "user code: address checks", "user code: guest registers kept in memory", "user code: branches out, other glue",
     "kernel code: the guest's own instructions", "kernel code: loads and stores themselves", "kernel code: address checks", "kernel code: guest registers kept in memory", "kernel code: branches out, other glue",
     "TLB refill (light)", "branch-cache fill", "exceptions, returns, timer registers (light)", "process switch", "TLBI: done here and for other CPUs", "TLBI: asked by other CPUs", "slow loads and stores, devices", "system registers, by the full helper", "WFE",
-    "dispatcher: finding the page of the next block", "translating", "code pages: dropping translations", "saving and loading registers around C", "dispatcher: the rest", "going to sleep and waking up", "other",
+    "dispatcher: finding the page of the next block", "translating", "code pages: dropping translations", "saving and loading registers around C", "dispatcher: the rest",
+    "dispatcher: timers and devices (ticks)", "dispatcher: making a block, besides translating", "dispatcher: chaining an exit", "dispatcher: waiting for the translation lock",
+    "going to sleep and waking up", "other",
     "waiting: another CPU's TLBI ack", "waiting: everyone to stop for a code-cache flush", "waiting: a lock"};
 
 /* A function of ours that says what its callees are for. The innermost one on the stack counts. */
 static const struct { const void *fn; int kind; } known[] = {
-    {(const void *)hv_tlb_refill, REFILL}, {(const void *)hv_group_refill, REFILL}, {(const void *)hv_ijc_resolve, IJC}, {(const void *)hv_ijc_fill_at, IJC}, {(const void *)hv_ijc_fill_checked, IJC}, {(const void *)hv_ijc_thunk, IJC},
+    {(const void *)hv_tlb_refill, REFILL}, {(const void *)hv_group_refill, REFILL}, {(const void *)hv_ijc_resolve, IJC}, {(const void *)hv_ijc_fill_at, IJC}, {(const void *)hv_ijc_fill_entered, IJC}, {(const void *)hv_ijc_fill_checked, IJC}, {(const void *)hv_ijc_thunk, IJC},
     {(const void *)hv_light, EXC}, {(const void *)hv_take_exception, EXC}, {(const void *)hv_eret, EXC}, {(const void *)hv_fast_resume, EXC}, {(const void *)hv_exception_insn, EXC}, {(const void *)hv_check_interrupts, EXC},
     {(const void *)hv_tlb_switch_user, SWITCH}, {(const void *)hv_ijc_switch, SWITCH},
     {(const void *)hv_sysreg_sys, TLBI}, {(const void *)hv_tlbi_apply, TLBI}, {(const void *)hv_tlbi_drop_remote_va, TLBI}, {(const void *)hv_tlbi_drop_remote_range, TLBI},
@@ -54,8 +56,9 @@ static const struct { const void *fn; int kind; } known[] = {
     {(const void *)hv_mem_emulate, SLOW}, {(const void *)hv_sysreg_mrs, SYSREG}, {(const void *)hv_sysreg_msr, SYSREG},
     {(const void *)hv_mmu_fetch, FETCH}, {(const void *)hv_translate_emit, TRANSLATE}, {(const void *)hv_translate_place, TRANSLATE}, {(const void *)hv_translate_commit_slots, TRANSLATE},
     {(const void *)hv_invalidate_code, INVALIDATE}, {(const void *)hv_tlb_protect_code_page, INVALIDATE}, {(const void *)hv_evict_blocks, INVALIDATE}, {(const void *)hv_flush_blocks, INVALIDATE},
-    {(const void *)hv_enter, THUNK}, {(const void *)hv_exit, THUNK}, {(const void *)hv_helper_entry, THUNK}, {(const void *)hv_helper_thunk, THUNK}, {(const void *)hv_chain_thunk, THUNK}, {(const void *)hv_xjump_thunk, THUNK}, {(const void *)hv_group_thunk, THUNK}, {(const void *)hv_short_chain, THUNK}, {(const void *)hv_short_xjump, THUNK},
-    {(const void *)hv_run, DISPATCH}, {(const void *)hv_run_one, DISPATCH}, {(const void *)hv_helper, DISPATCH}};
+    {(const void *)hv_enter, THUNK}, {(const void *)hv_exit, THUNK}, {(const void *)hv_helper_entry, THUNK}, {(const void *)hv_helper_thunk, THUNK}, {(const void *)hv_chain_thunk, THUNK}, {(const void *)hv_xjump_thunk, THUNK}, {(const void *)hv_group_thunk, THUNK}, {(const void *)hv_short_chain, THUNK}, {(const void *)hv_short_xjump, THUNK}, {(const void *)hv_xjump_thunk_g, THUNK}, {(const void *)hv_short_xjump_g, THUNK},
+    {(const void *)hv_run, DISPATCH}, {(const void *)hv_run_one, DISPATCH}, {(const void *)hv_helper, DISPATCH},
+    {(const void *)hv_dispatch_tick, TICK}, {(const void *)hv_dispatch_make, MAKE}, {(const void *)hv_dispatch_chain, CHAIN}, {(const void *)hv_dispatch_lock_wait, TRLOCK}};
 #define NKNOWN (sizeof known / sizeof known[0])
 
 static uintptr_t image, *starts; /* our image, and where its functions start (offsets, rising) */
@@ -151,6 +154,7 @@ static int word_kind(uint32_t w) {
         int x_imm = (w & 0xff800000) == 0xf9000000;
         if (rn == 28) return x_imm && off < HV_CPU_X(31) ? USER_REGS : x_imm && off >= HV_CPU_SITES && off < HV_CPU_TLB ? USER_CHECK : USER_GLUE;
         if (x_imm && SCRATCH(rn) && (off == HV_CPU_TLB || off == HV_CPU_TLB + 8)) return USER_CHECK;
+        if (x_imm && SCRATCH(rn) && (off == (HV_CPU_KLINEAR & 0xfff) || off == (HV_CPU_KLINEAR & 0xfff) + 8)) return USER_CHECK; /* HV_KLINEAR (and a few grouped accesses there) */
         return USER_MEM;
     }
     if ((w & 0x7c000000) == 0x14000000 || (w & 0xfe000000) == 0xd6000000) return USER_GLUE; /* B, BR, RET: between blocks */
@@ -376,6 +380,41 @@ static void memory_line(void) {
             mem.free_mb, mem.compressor_mb, mem.compressor_holds_mb, mem.decompressions, mem.compressions, mem.swapins, mem.swapouts, mem.pressure);
 }
 
+/* HV_MEM_MAP=1: where our memory is, by what holds it: in memory, and in the compressor or swap (MB). From the stats thread
+   every report; mincore walks every page of each (some 6 GB on a phone: a few ms). */
+static void map_add(uint64_t part[2], const void *p, size_t n) {
+    uint64_t r, c;
+    if (p && !hv_mem_count(p, n, &r, &c)) part[0] += r, part[1] += c;
+}
+static void memory_map_line(HvMachine *m) {
+    static const char *const name[8] = {"code cache", "block records", "exit records", "machine (block hash, CPU caches)",
+                                        "indirect-branch caches", "CPUs (TLBs)", "guest RAM", "guest RAM, other"};
+    uint64_t part[8][2] = {{0}};
+#define ADD(k, p, n) map_add(part[k], (p), (n))
+    ADD(0, m->jit.base, m->jit.capacity * sizeof(uint32_t));
+    ADD(1, m->blocks, (size_t)m->max_blocks * sizeof *m->blocks);
+    size_t ns = m->max_slots;
+    ADD(2, m->slots, ns * sizeof *m->slots), ADD(2, m->slot_site, ns * sizeof *m->slot_site), ADD(2, m->slot_stub, ns * sizeof *m->slot_stub);
+    ADD(2, m->slot_cond, ns * sizeof *m->slot_cond), ADD(2, m->slot_xa, ns * sizeof *m->slot_xa), ADD(2, m->slot_xpa, ns * sizeof *m->slot_xpa);
+    ADD(2, m->slot_xnext, ns * sizeof *m->slot_xnext), ADD(2, m->slot_xprev, ns * sizeof *m->slot_xprev), ADD(2, m->slot_tseg, ns * sizeof *m->slot_tseg);
+    ADD(2, m->slot_tprev, ns * sizeof *m->slot_tprev), ADD(2, m->slot_tnext, ns * sizeof *m->slot_tnext), ADD(2, m->slot_free, ns * sizeof *m->slot_free);
+    ADD(3, m, sizeof *m);
+    for (int i = 0; i < HV_MAX_CPUS; i++) ADD(4, m->percpu[i].ijc, (size_t)HV_IJC_TABLES * HV_IJC_TABLE_BYTES);
+    for (int i = 0; i < m->ncpus; i++) ADD(5, m->cpus[i], sizeof *m->cpus[i]);
+    for (int i = 0; i < m->nram; i++) ADD(m->main_ram == &m->ram[i] ? 6 : 7, m->ram[i].host, m->ram[i].size);
+#undef ADD
+    fprintf(stderr, "phases: memory by part (MB in memory / compressed or swapped):");
+    for (int k = 0; k < 8; k++) fprintf(stderr, "%s %s %.0f / %.0f", k ? ";" : "", name[k], part[k][0] / 1048576.0, part[k][1] / 1048576.0);
+    task_vm_info_data_t vi;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS && n >= TASK_VM_INFO_REV5_COUNT)
+        fprintf(stderr, "; the task's ledgers: internal %.0f, compressed %.0f, reusable %.0f, graphics %.0f / %.0f, media %.0f / %.0f, purgeable %.0f / %.0f",
+                vi.internal / 1048576.0, vi.compressed / 1048576.0, vi.reusable / 1048576.0, vi.ledger_tag_graphics_footprint / 1048576.0,
+                vi.ledger_tag_graphics_footprint_compressed / 1048576.0, vi.ledger_tag_media_footprint / 1048576.0, vi.ledger_tag_media_footprint_compressed / 1048576.0,
+                vi.ledger_purgeable_nonvolatile / 1048576.0, vi.ledger_purgeable_novolatile_compressed / 1048576.0);
+    fprintf(stderr, "\n");
+}
+
 void hv_phases_last_memory(double *footprint_mb, double *task_decompressions_per_s, double *device_decompressions_per_s, int *pressure) {
     *footprint_mb = mem.ok ? mem.footprint_mb : -1, *task_decompressions_per_s = mem.task_decompressions;
     *device_decompressions_per_s = mem.decompressions, *pressure = mem.pressure;
@@ -407,9 +446,11 @@ void hv_phases_report(HvMachine *m, const HvStats *now, const HvStats *last, dou
         each[SWITCH] = PER_S(stash_saves), each[TLBI] = PER_S(helper[HV_OP_SYS]), each[SLOW] = PER_S(helper[HV_OP_MEM]);
         each[SYSREG] = PER_S(helper[HV_OP_MRS]) + PER_S(helper[HV_OP_MSR]), each[FETCH] = each[DISPATCH] = PER_S(blocks);
         each[TRANSLATE] = PER_S(translated_insns), each[SLEEP] = PER_S(wfi), each[W_ACK] = PER_S(syncs), each[REQUESTS] = PER_S(kick_src[0]);
+        each[MAKE] = PER_S(translations), each[CHAIN] = PER_S(chained), each[TRLOCK] = PER_S(tr_waits);
 #undef PER_S
         static const char *const what[KINDS] = {[REFILL] = "refill", [IJC] = "fill", [EXC] = "exception or resume", [SWITCH] = "switch", [TLBI] = "TLBI", [SLOW] = "access", [SYSREG] = "register",
-                                                [FETCH] = "dispatch", [DISPATCH] = "dispatch", [TRANSLATE] = "instruction", [SLEEP] = "WFI", [W_ACK] = "wait", [REQUESTS] = "request"};
+                                                [FETCH] = "dispatch", [DISPATCH] = "dispatch", [TRANSLATE] = "instruction", [SLEEP] = "WFI", [W_ACK] = "wait", [REQUESTS] = "request",
+                                                [MAKE] = "block", [CHAIN] = "exit", [TRLOCK] = "wait"};
         double cpus = m->ncpus * 100.0, busy = (double)(n - c[IDLE]), per = cpus / n; /* one sample, in % of one CPU */
         if (busy < 1) busy = 1;
         fprintf(stderr, "phases: %llu samples of %d CPUs (%.0f us for all of them); busy %.0f%% of %.0f%%; iOS ran them %.0f%% (%.0f%% in its kernel), the app's other threads %.0f%%\n",
@@ -441,6 +482,7 @@ void hv_phases_report(HvMachine *m, const HvStats *now, const HvStats *last, dou
         }
         fprintf(stderr, "\n");
         memory_line();
+        if (hv_knob[HV_K_MEMMAP]) memory_map_line(m);
         qsort(top, TOPS, sizeof top[0], by_count);
         fprintf(stderr, "phases: most in these functions (offset in the app%s):", "");
         for (int i = 0; i < 16 && top[i].n; i++) {

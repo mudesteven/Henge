@@ -19,13 +19,13 @@ extern void hv_chain_thunk(void);
 extern void hv_ijc_thunk(void);
 extern void hv_xjump_thunk(void);
 extern void hv_group_thunk(void);
-extern void hv_short_chain(void), hv_short_xjump(void);
+extern void hv_short_chain(void), hv_short_xjump(void), hv_xjump_thunk_g(void), hv_short_xjump_g(void);
 
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT], hv_no_fast_resume;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_TLB_FLUSH_ALL", "HV_JIT_SEGMENTS", "HV_FAST_EXC", "HV_REGIONS", "HV_STACK", "HV_SITES",
-    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES", "HV_SHORT_EXITS", "HV_IJC_WAY1", "HV_HOT_SIGNAL", "HV_HOT_FULLSEG", "HV_KSITES", "HV_SITE_STACK", "HV_ACK_QUIET"};
+    "HV_WFI_EXACT", "HV_WFI_FUTEX", "HV_WFI_ADAPT", "HV_WFI_CAP", "HV_GIC_NARROW", "HV_KICK_REST", "HV_VBLANK_DUE", "HV_STASH_N", "HV_REVAL", "HV_TLBI_EXACT", "HV_ALLASID", "HV_ANYVA", "HV_TLBI_ACK", "HV_GSITES", "HV_SITE_STAT", "HV_HOT", "HV_HOT_KEEP", "HV_PAGE_IDS", "HV_MEMSTAT", "HV_PHASES", "HV_KSTACK", "HV_NO_COPIES", "HV_SHORT_EXITS", "HV_IJC_WAY1", "HV_HOT_SIGNAL", "HV_HOT_FULLSEG", "HV_KSITES", "HV_SITE_STACK", "HV_ACK_QUIET", "HV_JIT_RELEASE", "HV_MEM_MAP", "HV_IJC_GLOBAL", "HV_KLINEAR", "HV_VMALL_KEEP", "HV_TLBI_DEFER", "HV_SITE_ROT"};
 
 /* Waiting and waking (dispatch.c, wait_for_interrupt): what the environment does not set. */
 static void wait_knobs_init(void) {
@@ -58,7 +58,7 @@ int hv_knob_set(HvMachine *m, const char *name, int value) {
     for (int i = 0; i < HV_K_COUNT; i++)
         if (!strcmp(name, hv_knob_names[i])) {
             hv_knob[i] = value;
-            if ((i >= HV_K_WFI_EXACT && i <= HV_K_VBLANK_DUE) || i == HV_K_PHASES || i == HV_K_HOTSIGNAL || i == HV_K_ACKQUIET) return 1; /* waiting and waking, and sampling: nothing translated depends on these */
+            if ((i >= HV_K_WFI_EXACT && i <= HV_K_VBLANK_DUE) || i == HV_K_PHASES || i == HV_K_HOTSIGNAL || i == HV_K_ACKQUIET || i == HV_K_JITRELEASE || i == HV_K_MEMMAP) return 1; /* waiting and waking, and sampling: nothing translated depends on these */
             __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
             hv_machine_kick_all(m);
             return 1;
@@ -124,6 +124,10 @@ static int init_rest(HvMachine *m) {
        (+2.6% time, sd 6.7% of 6 comparisons, 2026-12-26), though they halve the branch-cache ids lost. HV_REVAL=2: only the
        cached branch targets are walked for, what is in the TLB goes. HV_PAGE_IDS: a page's targets are dropped for every process by
        a list of those that have any (HV_ALLASID and code changes go through every id, and HV_REVAL lets those live on). */
+    /* HV_VMALL_KEEP=1: a local TLBI VMALLE1 (xnu's, at a switch between shared regions) empties the TLB but not the branch
+       caches: the kernel's and the running process's targets are walked for and kept, the next process's at its switch, the
+       others' dropped at theirs (hv_tlb_flush_local). 2: those others kept unchecked, trusting xnu to flush for a process at
+       its own switch. Off: not measured yet. HV_REVAL, if set, comes first. */
     hv_knob[HV_K_PAGEIDS] = getenv("HV_PAGE_IDS") ? atoi(getenv("HV_PAGE_IDS")) : 0;
     hv_knob[HV_K_STASHN] = getenv("HV_STASH_N") ? atoi(getenv("HV_STASH_N")) : 8;
     hv_knob[HV_K_REVAL] = getenv("HV_REVAL") ? atoi(getenv("HV_REVAL")) : 0;
@@ -151,6 +155,12 @@ static int init_rest(HvMachine *m) {
     /* HV_ACK_QUIET=1: a CPU translating a block (with the waits for the host to bring code or the JIT region back, and for
        the lock to publish it) or ticking devices is quiet: a TLBI or a page becoming code need not wait for its ack. If one
        did not, it looks the block up again (hv_cpu_quiet, hv_cpu_loud; test_ackquiet). Off: unmeasured. */
+    /* HV_JIT_RELEASE, a sum: 1, the pages of an evicted code-cache segment (and of the whole cache at a flush) go back to the
+       OS zeroed (MADV_ZERO through the writable view; MADV_FREE_REUSABLE+REUSE where that is refused, as macOS does for
+       MAP_JIT); 2, so do the block records of that segment (and every block and exit record at a flush). The segment is
+       written again right away, and iOS would otherwise bring each dead page back from its compressor or swap first.
+       HV_MEM_MAP=1: with HV_PHASES, a line of where our memory is (code cache, records, caches, guest RAM: in memory and
+       compressed). Both read where they are used; set live, neither needs a flush. Off: unmeasured. */
     /* HV_SITE_STACK: sites off SP (1) and x29 (2) are a part of their own (HV_SITES_STACK_READ). Off: unmeasured. */
     if (getenv("HV_SITE_STACK")) hv_knob[HV_K_SITESTACK] = atoi(getenv("HV_SITE_STACK"));
     if (getenv("HV_STACK")) hv_knob[HV_K_STACK] = atoi(getenv("HV_STACK"));
@@ -189,6 +199,7 @@ static int init_rest(HvMachine *m) {
     m->regions = hv_knob[HV_K_REGIONS];
     m->stack = hv_knob[HV_K_STACK];
     m->kstack = hv_knob[HV_K_KSTACK];
+    m->klinear = hv_knob[HV_K_KLINEAR];
     m->short_exits = hv_knob[HV_K_SHORTEXITS] && m->max_slots <= HV_SHORT_SLOT;
     m->ksites = hv_knob[HV_K_KSITES];
     m->site_stack = hv_knob[HV_K_SITESTACK];
@@ -230,7 +241,12 @@ static int init_rest(HvMachine *m) {
         p->page_head = calloc(1u << HV_PAGE_IDS_BITS, sizeof *p->page_head);
         p->page_next = calloc(1u << HV_UCODE_BITS, sizeof *p->page_next);
         p->cid_epoch = calloc(65536, sizeof *p->cid_epoch);
-        if (!p->ijc || !p->ucode || !p->cid_chunks || !p->ucode_host || !p->ucode_next || !p->cid_head || !p->cid_epoch || !p->page_head || !p->page_next) return -1;
+        p->cid_vmall = calloc(65536, sizeof *p->cid_vmall);
+        p->ucode_offs = calloc(1u << HV_UCODE_BITS, sizeof *p->ucode_offs);
+        p->ucode_adopt = calloc(1u << HV_UCODE_BITS, sizeof *p->ucode_adopt);
+        p->cid_prev = calloc(65536, sizeof *p->cid_prev);
+        p->asid_last = calloc(65536, sizeof *p->asid_last);
+        if (!p->ijc || !p->ucode || !p->cid_chunks || !p->ucode_host || !p->ucode_next || !p->cid_head || !p->cid_epoch || !p->cid_vmall || !p->ucode_offs || !p->ucode_adopt || !p->cid_prev || !p->asid_last || !p->page_head || !p->page_next) return -1;
         for (int k = 0; k < HV_STASHES; k++) {
             p->stash[k].slot = calloc(HV_STASH_CAP, sizeof *p->stash[k].slot);
             p->stash[k].ent = calloc(HV_STASH_CAP, sizeof *p->stash[k].ent);
@@ -581,6 +597,11 @@ void hv_machine_free(HvMachine *m) {
         free(m->percpu[i].cid_head);
         free(m->percpu[i].page_head);
         free(m->percpu[i].page_next);
+        free(m->percpu[i].cid_vmall);
+        free(m->percpu[i].ucode_offs);
+        free(m->percpu[i].ucode_adopt);
+        free(m->percpu[i].cid_prev);
+        free(m->percpu[i].asid_last);
         free(m->percpu[i].cid_epoch);
         free(m->percpu[i].cid_chunks);
         for (int k = 0; k < HV_STASHES; k++) {
@@ -1052,7 +1073,12 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     memset(p->page_head, 0, (1u << HV_PAGE_IDS_BITS) * sizeof *p->page_head);
     p->ucode_count = 0;
     p->last_fill[0] = p->last_fill[1] = 0;
+    hv_fill_seen_clear(p, 0), hv_fill_seen_clear(p, 1);
     p->ijc_low = 0;
+    p->vmall_next = 0;
+    p->adopt_page = 0, p->adopting = 0, p->last_slot[0] = p->last_slot[1] = -1;
+    memset(p->cid_prev, 0, 65536 * sizeof *p->cid_prev);
+    memset(p->asid_last, 0, 65536 * sizeof *p->asid_last);
     memset(p->jc, 0, sizeof p->jc);
     cpu->ijc = (uint64_t)(uintptr_t)p->ijc;
     cpu->lines_ptr = (uint64_t)(uintptr_t)&p->irq_line;
@@ -1068,10 +1094,10 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->helper_thunk = (uint64_t)hv_helper_thunk;
     cpu->chain_thunk = (uint64_t)hv_chain_thunk;
     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
-    cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
+    cpu->xjump_thunk = (uint64_t)(hv_knob[HV_K_IJCGLOBAL] == 1 ? hv_xjump_thunk_g : hv_xjump_thunk); /* as ijc_salts_sync */
     cpu->group_thunk = (uint64_t)hv_group_thunk;
     cpu->short_chain = (uint64_t)hv_short_chain;
-    cpu->short_xjump = (uint64_t)hv_short_xjump;
+    cpu->short_xjump = (uint64_t)(hv_knob[HV_K_IJCGLOBAL] == 1 ? hv_short_xjump_g : hv_short_xjump);
     cpu->slots = (uint64_t)(uintptr_t)m->slots;
     cpu->plain_pc = ~0ull;
     cpu->el = 1;
@@ -1081,6 +1107,6 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     /* Architectural reset value has the MMU and caches off; RES1 bits set. */
     cpu->sctlr_el1 = 0x30d00980; /* RES1 bits, and ITD and SED, which read as 1 without AArch32 at EL0 */
     cpu->nkernel_fills = HV_KERNEL_FILLS + 1; /* nothing is logged yet: make every entry invalid */
-    cpu->sites_used = cpu->ksites_used = 1; /* and these */
+    cpu->sites_used = cpu->ksites_used = cpu->klinear_used = 1; /* and these */
     hv_tlb_flush(cpu);
 }

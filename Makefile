@@ -12,7 +12,7 @@ ENGINE = $(CORE) $(HOST)
 METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
-        $(B)/test_mmu $(B)/test_exc $(B)/test_fastexc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash $(B)/test_pvg_pages $(B)/test_wake $(B)/test_anyva $(B)/test_regions $(B)/test_codewrite $(B)/test_tlbi $(B)/test_ack $(B)/test_tlbi_irq $(B)/test_global $(B)/test_empty $(B)/test_stack $(B)/test_sites $(B)/test_gsites $(B)/test_hot $(B)/test_movimm $(B)/test_kstack $(B)/test_ksites $(B)/test_ackquiet $(B)/test_nocopies $(B)/test_exits $(B)/test_ijc $(B)/test_misalign $(B)/test_mmu_bench $(B)/test_memstat \
+        $(B)/test_mmu $(B)/test_exc $(B)/test_fastexc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash $(B)/test_pvg_pages $(B)/test_wake $(B)/test_anyva $(B)/test_regions $(B)/test_codewrite $(B)/test_tlbi $(B)/test_ack $(B)/test_tlbi_irq $(B)/test_global $(B)/test_empty $(B)/test_stack $(B)/test_sites $(B)/test_gsites $(B)/test_hot $(B)/test_movimm $(B)/test_kstack $(B)/test_ksites $(B)/test_ackquiet $(B)/test_nocopies $(B)/test_exits $(B)/test_ijc $(B)/test_ijcglobal $(B)/test_misalign $(B)/test_mmu_bench $(B)/test_memstat $(B)/test_klinear $(B)/test_vmall \
         $(B)/test_net $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
@@ -109,10 +109,14 @@ $(B)/test_exits: tests/test_exits.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_exits.c $(ENGINE) -o $@
 $(B)/test_ijc: tests/test_ijc.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_ijc.c $(ENGINE) -o $@
+$(B)/test_ijcglobal: tests/test_ijcglobal.c $(ENGINE)
+	$(CC) $(CFLAGS) tests/test_ijcglobal.c $(ENGINE) -o $@
 $(B)/test_nocopies: tests/test_nocopies.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_nocopies.c $(ENGINE) -o $@
 $(B)/test_kstack: tests/test_kstack.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_kstack.c $(ENGINE) -o $@
+$(B)/test_klinear: tests/test_klinear.c $(ENGINE)
+	$(CC) $(CFLAGS) tests/test_klinear.c $(ENGINE) -o $@
 $(B)/test_ackquiet: tests/test_ackquiet.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_ackquiet.c $(ENGINE) -o $@
 $(B)/test_ksites: tests/test_ksites.c $(ENGINE)
@@ -136,6 +140,8 @@ $(B)/test_tlbi_irq: tests/test_tlbi_irq.c $(ENGINE)
 
 $(B)/test_global: tests/test_global.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_global.c $(ENGINE) -o $@
+$(B)/test_vmall: tests/test_vmall.c $(ENGINE)
+	$(CC) $(CFLAGS) tests/test_vmall.c $(ENGINE) -o $@
 
 $(B)/test_codewrite: tests/test_codewrite.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/test_codewrite.c $(ENGINE) -o $@
@@ -207,13 +213,21 @@ test: all
 	for t in jit mem tlbi global empty codewrite misalign anyva regions kstack sites hot nocopies; do echo "== $(B)/test_$$t, short exits"; HV_GROUPS=1 HV_SHORT_EXITS=1 $(B)/test_$$t || exit 1; done; \
 	for t in jit anyva tlbi global empty codewrite misalign exits hot nocopies; do echo "== $(B)/test_$$t, branch-cache way 1 inline"; HV_IJC_WAY1=1 HV_GROUPS=1 HV_SHORT_EXITS=1 $(B)/test_$$t || exit 1; done; \
 	for k in "" "HV_NO_COPIES=1" "HV_HOT=-1"; do echo "== $(B)/test_gsites, groups' sites outside regions $$k"; env GSITES_PLAIN=1 $$k $(B)/test_gsites || exit 1; done; \
+	for t in jit anyva tlbi global empty codewrite misalign exits hot nocopies ijc ijcglobal; do echo "== $(B)/test_$$t, one branch-cache salt for the shared region, iOS's settings"; HV_IJC_GLOBAL=1 HV_HOT=4 HV_SITES=2 HV_GSITES=14 HV_NO_COPIES=1 HV_GROUPS=1 $(B)/test_$$t || exit 1; done; \
+	for t in ijcglobal; do echo "== $(B)/test_$$t, short exits, way 1 inline"; HV_IJC_WAY1=1 HV_GROUPS=1 HV_SHORT_EXITS=1 $(B)/test_$$t || exit 1; done; \
 	for t in jit mem tlbi global empty codewrite misalign anyva kstack; do echo "== $(B)/test_$$t, the kernel's sites and groups' sites"; HV_GROUPS=1 HV_KSITES=15 HV_SITES=2 HV_GSITES=31 $(B)/test_$$t || exit 1; done; \
 	for b in 29 31; do for s in 3 7; do for k in "" "HV_HOT=-1" "GSITES_PLAIN=1"; do for t in sites gsites; do echo "== $(B)/test_$$t, off x$$b, the stack's own sites ($$s) $$k"; env SITES_BASE=$$b HV_SITE_STACK=$$s $$k $(B)/test_$$t || exit 1; done; done; done; done; \
 	for s in 3 7; do echo "== $(B)/test_hot, the stack's own sites ($$s)"; HV_SITES=2 HV_GSITES=14 HV_SITE_STACK=$$s $(B)/test_hot || exit 1; done; \
 	for t in jit mem tlbi global empty codewrite misalign anyva stack; do echo "== $(B)/test_$$t, the stack's own sites, counted"; HV_GROUPS=1 HV_SITES=2 HV_GSITES=14 HV_SITE_STACK=3 HV_SITE_STAT=1 $(B)/test_$$t || exit 1; done; \
 	for t in jit mem tlbi codewrite misalign stack; do echo "== $(B)/test_$$t, only the stack's sites in code translated once"; HV_HOT=-1 HV_GROUPS=1 HV_NO_COPIES=1 HV_SITES=2 HV_GSITES=14 HV_SITE_STACK=7 $(B)/test_$$t || exit 1; done; \
 	for t in jit mem tlbi global empty codewrite misalign anyva stack sites gsites; do echo "== $(B)/test_$$t, only the stack's sites and register offsets'"; HV_GROUPS=1 HV_NO_COPIES=1 HV_SITES=2 HV_GSITES=14 HV_SITE_STACK=15 $(B)/test_$$t || exit 1; done; \
+	for k in "" "HV_JIT_SPLIT=1"; do for t in exits hot; do echo "== $(B)/test_$$t, evicted code and records given back $$k"; env HV_JIT_RELEASE=3 $$k $(B)/test_$$t || exit 1; done; done; \
 	echo "== $(B)/test_nocopies, HV_K3"; HV_K3=1 $(B)/test_nocopies || exit 1 # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
+	for t in jit mem tlbi global empty codewrite misalign anyva exits ijc vmall; do echo "== $(B)/test_$$t, TLBIs waited for at the DSB, iOS's settings"; HV_TLBI_DEFER=1 HV_GROUPS=1 HV_NO_COPIES=1 HV_SITES=2 HV_GSITES=14 HV_HOT=4 $(B)/test_$$t || exit 1; done; \
+	for t in tlbi global empty; do echo "== $(B)/test_$$t, TLBIs waited for at the DSB"; HV_TLBI_DEFER=1 $(B)/test_$$t || exit 1; done; \
+	for t in empty misalign sites gsites jit mem tlbi global codewrite anyva hot nocopies stack; do echo "== $(B)/test_$$t, rotated site checks"; HV_SITE_ROT=1 HV_SITES=2 HV_GSITES=14 HV_NO_COPIES=1 HV_GROUPS=1 HV_HOT=4 $(B)/test_$$t || exit 1; done; \
+	for t in empty sites; do echo "== $(B)/test_$$t, rotated site checks, every block translated twice"; HV_SITE_ROT=1 HV_HOT=-1 HV_SITES=2 HV_GSITES=14 $(B)/test_$$t || exit 1; done; \
+	for b in 29 31; do for s in 3 7; do echo "== $(B)/test_sites, rotated site checks, off x$$b, the stack's own sites ($$s)"; env SITES_BASE=$$b HV_SITE_STACK=$$s HV_SITE_ROT=1 $(B)/test_sites || exit 1; done; done; \
 	for k in "HV_HOT=-1 HV_SITES=2 HV_GSITES=14" "HV_REGIONS=64 HV_STACK=1" "HV_KSTACK=1"; do echo "== $(B)/test_empty, $$k"; env $$k $(B)/test_empty || exit 1; done
 
 $(B):

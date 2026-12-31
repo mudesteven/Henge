@@ -329,7 +329,22 @@ static void put_ool(Emit *e, Ool o) {
    block's flags. Guest x0/x1 stay in their registers on the hit path, and
    nothing is stored: the target block just runs. A miss (or exit_req) saves
    x0/x1 and pc and leaves for the dispatcher, which fills the cache. */
+/* HV_IJC_GLOBAL: dst = the salt for the user VA (or tag: they agree in bits 29..35) in host register va, by its 512 MB
+   piece (HvCpu.ijc_rsalt); x6 and x7 are used. */
+static void put_rsalt(Emit *e, int va, int dst) {
+    put(e, UBFM_X(7, va, HV_IJC_RSALT_SHIFT, HV_IJC_RSALT_SHIFT + 6));     /* ubfx x7, va, #29, #7: the piece */
+    put(e, 0x91400000u | (HV_CPU_IJC_RSALT >> 12) << 10 | 28 << 5 | 6); /* add x6, x28, #rsalt, lsl #12 */
+    put(e, 0xf8607800u | 7 << 16 | 6 << 5 | dst);                         /* ldr dst, [x6, x7, lsl #3] */
+}
+_Static_assert(HV_IJC_RSALTS == 128, "put_rsalt takes 7 bits");
+
+static void put_ijc_jump_site(Emit *e, int check, uint32_t site);
 static void put_ijc_jump(Emit *e, int check) {
+    put_ijc_jump_site(e, check, HV_IJC_SITE_B);
+}
+
+/* site: what kind of branch it is, for --stats (HV_IJC_SITE_*). */
+static void put_ijc_jump_site(Emit *e, int check, uint32_t site) {
     if (e->no_ijc) {
         put(e, STP_X(0, 1, 28, 0));
         put(e, MOV_X(0, 15));
@@ -348,7 +363,11 @@ static void put_ijc_jump(Emit *e, int check) {
     /* The tag, VA ^ salt, also picks the slot (hv_ijc_index), so each address
        space's copy of shared library code gets its own slots. */
     uint32_t salt = HV_CPU_IJC_SALT + 8 * (e->flags & HV_BLOCK_EL1);
-    put(e, LDR_X(6, 28, salt));
+    /* HV_IJC_GLOBAL: a user block's lookups take the salt of the target's piece of VA (the shared one in the shared region).
+       Decided here: changing the knob flushes the translations (hv_knob_set). */
+    int rsalt = !(e->flags & HV_BLOCK_EL1) && hv_knob[HV_K_IJCGLOBAL] == 1;
+    if (rsalt) put_rsalt(e, 15, 6);
+    else put(e, LDR_X(6, 28, salt));
     put(e, 0xca000000u | 6 << 16 | 15 << 5 | 15);           /* eor x15, x15, x6: the tag */
     put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7); /* eor x7, x15, x15, lsr #16 */
     put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);  /* eor x7, x7, x15, lsr #46 */
@@ -377,12 +396,13 @@ static void put_ijc_jump(Emit *e, int check) {
     put(e, BR_X(6));
     if (way1_hot) cold_on(e);
     link_here(e, to_miss, miss_from);                       /* miss: x15 is the tag, so the VA is x15 ^ salt */
-    put(e, LDR_X(7, 28, salt));
+    if (rsalt) put_rsalt(e, 15, 7);
+    else put(e, LDR_X(7, 28, salt));
     put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15: the VA */
     put(e, STR_X(30, 28, HV_CPU_X(30)));
     put(e, LDR_X(15, 28, HV_CPU_IJC_THUNK));
     put(e, BLR_X(15));                                      /* the block exists? then the thunk goes there */
-    put(e, e->flags);
+    put(e, e->flags | site);
     put(e, STP_X(0, 1, 28, 0));
     put(e, MOV_X(0, 7));
     if (check) {
@@ -1001,7 +1021,7 @@ static void put_return(Emit *e) {
     if (!p0) cold_on(e);
     link_here(e, to_miss, p0);
     put(e, MOV_X(15, 30));
-    put_ijc_jump(e, 1);
+    put_ijc_jump_site(e, 1, HV_IJC_SITE_RET);
     if (!p0) cold_off(e);
 }
 
@@ -1107,7 +1127,7 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
         if (use_ras(e)) put_call(e, pc + 4);
         else put_pc(e, 30, pc + 4, 6);
     }
-    put_ijc_jump(e, 1);
+    put_ijc_jump_site(e, 1, HV_IJC_SITE_BR);
 }
 
 /* Loads and stores. A, T and U are borrowed host registers: A holds the guest
@@ -1277,6 +1297,22 @@ static uint32_t put_site_check(Emit *e, uint32_t site, int addr, int64_t bytes, 
     return to_miss;
 }
 
+/* HV_SITE_ROT: the same check for one access of 2, 4 or 8 bytes in two words fewer: the address rotated by 14 bits puts its
+   page number where the site's is and its offset in the page above it, so one AND keeps both whether the page is the site's
+   and whether the address is a multiple of the size, which an access that leaves its page never is. A misaligned one takes
+   the lookup out of line, which is exact, every time. AND and CBNZ, not TST and B.NE: the guest's flags may be in the
+   host's across the access (a CMP, the load, a B.EQ). */
+static uint32_t put_site_check_rot(Emit *e, uint32_t site, int addr, int64_t bytes, int P, int A) {
+    uint32_t len = 50u + (uint32_t)__builtin_ctzll((uint64_t)bytes); /* the page number's 50 bits and the alignment's */
+    put_cpu_load(e, P, site);
+    put(e, 0xcac00000u | (uint32_t)addr << 16 | (uint32_t)HV_TLB_PAGE_BITS << 10 | (uint32_t)P << 5 | (uint32_t)P); /* eor P, P, addr, ror #14 */
+    put(e, 0x92400000u | (len - 1) << 10 | (uint32_t)P << 5 | (uint32_t)P);                                       /* and P, P, #(1 << len) - 1 */
+    uint32_t to_miss = e->n;
+    put(e, CBNZ_X(P));
+    put_cpu_load(e, A, site + 8);
+    return to_miss;
+}
+
 /* Remember addr's page at k (HvCpu.stack_page, and its addend after it), if it has a write entry. T: the entry in tlb_w, less tlb.
    T and U are spoiled. Written down first, then looked up: see hv_stack_drop. The look is the whole check, so an entry that is
    empty, another page's or dropped meanwhile is never what is remembered. */
@@ -1354,6 +1390,48 @@ static void put_kstack_miss(Emit *e, int table, int addr, int64_t bytes, int sto
     if (!store) put(e, 0x91400000u | (HV_TLB_W_OFF >> 12) << 10 | (uint32_t)T << 5 | (uint32_t)T); /* the page's write entry, or one of no use */
     put_stack_fill(e, k, addr, T, U, tlb);
     put_tlb_slot(e, T, addr, table, store); /* this access's own again: a page one may only read has no addend in tlb_w */
+    put(e, LDR_X(U, T, tlb + 8));
+    put(e, B_OP);
+    plink(e, e->n - 1, 1, hit, 0);
+}
+
+/* HV_KLINEAR: EL1 loads (and groups of loads alone) look in HvCpu.klinear before the TLB, if their base is not SP or x29: kernel
+   stacks are mapped page by page, never in a linear chunk, and would only miss. Not in a group's plain copy, which seldom runs. */
+static int klinear_here(const Emit *e, int base) {
+    return e->m->klinear && (e->flags & HV_BLOCK_EL1) && base != 31 && base != 29 && !e->m->big_lock_on && !e->region && !(e->nogroup && e->ngrp) &&
+           !e->in_cold && !e->flat && !e->slow_mem;
+}
+
+/* Its check for the `bytes` bytes at the address in register addr (a group's range: more than 16): xU is their addend, unless it
+   branches (the word returned) for the TLB. As the TLB's check, by the chunk instead of the page, in a table of 2 KB: no address
+   hits a slot with none in it (hv_klinear_empty), nor one in the slot of another chunk, nor one whose last byte is past the chunk.
+   xT is spoiled. */
+static uint32_t put_klinear_check(Emit *e, int addr, int64_t bytes, int T, int U) {
+    put(e, UBFM_X(T, addr, HV_KLINEAR_BITS, 31));                                             /* ubfx T, addr, #25, #7: the slot */
+    put(e, ADD_LSL(T, 28, T, 4));
+    put(e, 0x91400000u | (HV_CPU_KLINEAR >> 12) << 10 | (uint32_t)T << 5 | (uint32_t)T);       /* add T, T, #HV_CPU_KLINEAR & ~0xfff */
+    put(e, LDR_X(U, T, HV_CPU_KLINEAR & 0xfff));
+    put(e, SUB_X(U, addr, U));
+    if (bytes > HV_TLB_ADJ + 1) put_add_imm(e, U, U, bytes - 1 - HV_TLB_ADJ);
+    put(e, UBFM_X(U, U, HV_KLINEAR_BITS, 63));
+    uint32_t to_miss = e->n;
+    put(e, CBNZ_X(U));
+    put(e, LDR_X(U, T, (HV_CPU_KLINEAR & 0xfff) + 8));
+    return to_miss;
+}
+_Static_assert(GROUP_SPAN <= 4096 && (HV_CPU_KLINEAR & 0xfff) % 8 == 0, "no address may hit an empty slot of HvCpu.klinear (hv_klinear_empty)");
+
+/* Its miss, in the cold part: the TLB's check (exact, as put_site_miss's), on to `slow` if that misses too, else back to `hit` with xU
+   the addend. A refill there may fill the chunk (hv_tlb_refill). */
+static void put_klinear_miss(Emit *e, int table, int addr, int64_t bytes, int T, int U, uint32_t hit, Ool slow) {
+    uint32_t tlb = put_tlb_slot(e, T, addr, table, 0);
+    put(e, LDR_X(U, T, tlb));
+    put(e, SUB_X(U, addr, U));
+    put_add_imm(e, U, U, bytes - 1 - HV_TLB_ADJ);
+    put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
+    put(e, CBNZ_X(U));
+    slow.tag_off = tlb;
+    put_ool(e, slow);
     put(e, LDR_X(U, T, tlb + 8));
     put(e, B_OP);
     plink(e, e->n - 1, 1, hit, 0);
@@ -1542,6 +1620,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             link_here(e, to_miss, 0);
             put_site_miss(e, gsite, g_el, ch, len, grp->store, T, U, hit, gslow);
             cold_off(e);
+        } else if (g_el && !grp->store && klinear_here(e, op.rn)) {
+            uint32_t to_miss = put_klinear_check(e, ch, len, T, U), hit = e->n;
+            cold_on(e);
+            link_here(e, to_miss, 0);
+            put_klinear_miss(e, g_el, ch, len, T, U, hit, gslow);
+            cold_off(e);
         } else {
         uint32_t gtlb = put_tlb_slot(e, T, ch, g_el, grp->store);
         gslow.tag_off = gtlb;
@@ -1616,8 +1700,15 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     else if (!site && !role && el_idx && !op.align && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST &&
              ksites_here(e, op.kind == HV_MEM_PAIR ? HV_KSITES_PAIRS : op.kind == HV_MEM_SINGLE ? (op.load ? HV_KSITES_LOADS : HV_KSITES_STORES) : 0))
         site = 1, site_no = ksite_new(e, op.store); /* HV_KSITES: as HV_SITES, for the kernel */
-    if (site || ks) {
-        site_miss = put_site_check(e, site_no, addr, op.bytes, T, U);
+    int kl = !site && !ks && !role && el_idx && op.load && !rmw && !op.align && (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR || op.kind == HV_MEM_LITERAL) &&
+             klinear_here(e, literal ? -1 : op.rn);
+    if (kl) {
+        site_miss = put_klinear_check(e, addr, op.bytes, T, U);
+        site_hit = e->n;
+    } else if (site || ks) {
+        site_miss = !ks && hv_knob[HV_K_SITEROT] && op.kind == HV_MEM_SINGLE && (op.bytes == 2 || op.bytes == 4 || op.bytes == 8)
+                        ? put_site_check_rot(e, site_no, addr, op.bytes, T, U)
+                        : put_site_check(e, site_no, addr, op.bytes, T, U);
         site_hit = e->n;
         if (!ks) put_site_count(e, site_no, T);
     } else if (!role) {
@@ -1761,7 +1852,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     }
     unspill(e, s, 3);
     if (slow != ~0u) e->ool[slow].join = e->n;
-    if (site || ks) {
+    if (site || ks || kl) {
         uint32_t after = e->n;
         cold_on(e);
         link_here(e, site_miss, 0);
@@ -1770,9 +1861,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         if (copy && need_spill(s, 3, none)) e->overflow = 1;
         uint32_t k = e->nool;
         int refill = op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST; /* those change their base: to the helper, as in line */
-        if (ks) put_kstack_miss(e, el_idx, addr, op.bytes, op.store, T, U, site_hit, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
-                                .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
-                                .rflags = refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0});
+        if (ks || kl) {
+            Ool slow_ool = {.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}, .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U,
+                            .bytes = (uint8_t)op.bytes, .rflags = refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0};
+            if (ks) put_kstack_miss(e, el_idx, addr, op.bytes, op.store, T, U, site_hit, slow_ool);
+            else put_klinear_miss(e, el_idx, addr, op.bytes, T, U, site_hit, slow_ool);
+        }
         else put_site_miss(e, site_no, el_idx, addr, op.bytes, op.store, T, U, site_hit, copy ? (Ool){.kind = OOL_COPY, .pc = e->cur_i} :
                                    (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}, .addr = (uint8_t)addr, .t = (uint8_t)T, .u = (uint8_t)U,
                                          .bytes = (uint8_t)op.bytes, .rflags = 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
@@ -2490,6 +2584,19 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
             else put_branch_exit(e, pc + 4, 0);
             return 1;
         }
+        if (op2 == 4 && e->m && e->m->tlbi_defer) {
+            /* HV_TLBI_DEFER: a broadcast TLBI of this CPU's may not have been waited for yet: the helper waits (hv_tlbi_drain) */
+            uint32_t used = 0;
+            uint8_t s[1] = {pick(&used)};
+            int A = s[0];
+            spill(e, s, 1);
+            put(e, 0xb9400000u | (HV_CPU_TLBI_PEND / 4) << 10 | 28u << 5 | (uint32_t)A); /* ldr wA, [x28, #tlbi_pend] */
+            put(e, CBNZ_X(A) & ~(1u << 31));                                            /* cbnz wA */
+            put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 1, .restore = {A}});
+            uint32_t o = e->nool - 1;
+            unspill(e, s, 1);
+            e->ool[o].join = e->n;
+        }
         put(e, insn); /* DSB, DMB, SB */
         return 0;
     }
@@ -2951,6 +3058,22 @@ uint32_t hv_chain_insn(const uint32_t *site, const uint32_t *code) {
 }
 
 /* A B, B.cond, CBZ, CBNZ, TBZ or TBNZ now going off words away, if it reaches. 1 if it does. */
+uint64_t hv_site_fault_resume(uint64_t pc) {
+    const uint32_t *w = (const uint32_t *)(uintptr_t)pc;
+    /* eor P, P, addr, ror #14; and P, P, #mask; cbnz P, miss; ldr A, [x28, #addend]; then (HV_SITE_STAT) three words; then the access */
+    for (int back = 1; back <= 5; back++) {
+        const uint32_t *l = w - back;
+        if ((l[0] & 0xffc003e0u) != (0xf9400000u | 28u << 5)) continue;   /* ldr xA, [x28, #imm] */
+        uint32_t p = l[-1] & 31;
+        if ((l[-1] & 0xff000000u) != 0xb5000000u) continue;               /* cbnz xP */
+        if ((l[-2] & 0xffff0000u) != 0x92400000u || (l[-2] & 31) != p || (l[-2] >> 5 & 31) != p) continue; /* and xP, xP, #(1 << n) - 1 */
+        if ((l[-3] & 0xffe0fc00u) != (0xcac00000u | (uint32_t)HV_TLB_PAGE_BITS << 10) || (l[-3] & 31) != p) continue; /* eor xP, ..., ror #14 */
+        int64_t off = (int64_t)(int32_t)(l[-1] << 8) >> 13;
+        return (uint64_t)(uintptr_t)(l - 1) + (uint64_t)(off * 4);
+    }
+    return 0;
+}
+
 int hv_branch_retarget(uint32_t *w, int64_t off) {
     uint32_t op = *w;
     if ((op & 0x7c000000) == B_OP) {

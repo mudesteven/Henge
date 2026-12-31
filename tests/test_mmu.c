@@ -704,6 +704,82 @@ int main(void) {
                                               kept ? "outlived a TLBI that names another ASID" : "was not kept"), failures++;
         }
         }
+        /* HvPerCpu.fill_seen: a fill into a page whose bookkeeping (the (id, page) set, the filters) it did since they were
+           last emptied skips it. Whatever empties them for the same id must make the next fill there do it again, or a drop
+           that goes by them later misses the target: a page dropped by revalidation (same id, its host page forgotten), a
+           page cached from another host page, and drops of the page that leave its bookkeeping (a TLBI by VA). With a second
+           page filled in between, so that the page is not the last one filled (which last_fill alone used to cover). */
+        {
+            hv_knob[HV_K_REVAL] = 1;
+            const uint64_t P = PT_PA + 0xc0000, P2 = P + (9ull << 14), Q = V + (1ull << 14);
+            HvRam *rr = &m.ram[m.nram - 1];
+            cpu.ttbr0_el1 = A;
+            hv_tlb_flush(&cpu);
+            uint64_t *pe = map(ta, 14, 48, V, 3, P | PAGE | AF | AP(1) | NG, 0);
+            map(ta, 14, 48, Q, 3, (P + (1ull << 14)) | PAGE | AF | AP(1) | NG, 0);
+            static HvBlock fp, fp2, fq, fp3, kb;
+            fp = (HvBlock){.va = V + 0x40, .pa = P + 0x40, .ram = rr, .code = (uint32_t *)(uintptr_t)0x1234};
+            fp2 = (HvBlock){.va = V + 0x1040, .pa = P2 + 0x1040, .ram = rr, .code = (uint32_t *)(uintptr_t)0x2234};
+            fp3 = (HvBlock){.va = V + 0x40, .pa = P + 0x40, .ram = rr, .code = (uint32_t *)(uintptr_t)0x3234};
+            fq = (HvBlock){.va = Q + 0x80, .pa = P + (1ull << 14) + 0x80, .ram = rr, .code = (uint32_t *)(uintptr_t)0x5678};
+#define IN(b, s) ({ uint64_t t_ = (b).va ^ (s), *e_ = m.percpu[0].ijc + (size_t)((b).flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(t_) * 2; e_[0] == t_ || e_[2] == t_; })
+            hv_ijc_fill(&cpu, &fp), hv_ijc_fill(&cpu, &fq);
+            uint64_t salt = cpu.ijc_salt[0];
+            *pe = P2 | PAGE | AF | AP(1) | NG; /* P's VA mapped elsewhere */
+            hv_tlb_flush_all(&cpu);
+            CHECK(!IN(fp, salt) && IN(fq, salt) && cpu.ijc_salt[0] == salt, "fill_seen: revalidation drops the remapped page's target, keeps the other, and the id");
+            *pe = P | PAGE | AF | AP(1) | NG;
+            hv_ijc_fill(&cpu, &fp), hv_ijc_fill(&cpu, &fq); /* the same page, id and host page as before its drop */
+            *pe = P2 | PAGE | AF | AP(1) | NG;
+            hv_tlb_flush_all(&cpu);
+            CHECK(!IN(fp, salt) && IN(fq, salt) && cpu.ijc_salt[0] == salt, "fill_seen: a target cached again after its page's drop goes at the next one");
+            /* From another host page: the page's targets from the first go. */
+            *pe = P | PAGE | AF | AP(1) | NG;
+            hv_ijc_fill(&cpu, &fp), hv_ijc_fill(&cpu, &fq), hv_ijc_fill(&cpu, &fp2);
+            CHECK(!IN(fp, salt) && IN(fp2, salt) && IN(fq, salt), "fill_seen: a page cached from another host page drops what it had from the first");
+            /* A TLBI by VA and ASID drops the page's targets and leaves its bookkeeping: a fill after it may skip that, and the
+               next such TLBI still finds the page. */
+            hv_ijc_fill(&cpu, &fp), hv_ijc_fill(&cpu, &fq);
+            for (int i = 0; i < 3; i++) {
+                hv_tlb_flush_va_asid(&cpu, V, 7);
+                CHECK(!IN(fp, salt) && IN(fq, salt), "fill_seen: a TLBI by VA drops the page's target, every time");
+                hv_ijc_fill(&cpu, &fq), hv_ijc_fill(&cpu, &fp);
+                CHECK(IN(fp, salt), "fill_seen: and it is cached again");
+            }
+            /* The kernel's: a TLBI by VA goes by the keyed filter. */
+            const uint64_t KP = 0xffffff8000000000ull + (5ull << 14);
+            kb = (HvBlock){.va = KP + 0x100, .flags = HV_BLOCK_EL1, .code = (uint32_t *)(uintptr_t)0x4444};
+            static HvBlock kq;
+            kq = (HvBlock){.va = KP + (1ull << 14) + 0x100, .flags = HV_BLOCK_EL1, .code = (uint32_t *)(uintptr_t)0x4448};
+            for (int i = 0; i < 3; i++) {
+                hv_ijc_fill(&cpu, &kb), hv_ijc_fill(&cpu, &kq);
+                uint64_t ks = cpu.ijc_salt[1];
+                CHECK(IN(kb, ks) && IN(kq, ks), "fill_seen: kernel targets cached");
+                hv_tlb_flush_va(&cpu, KP);
+                CHECK(!IN(kb, ks) && IN(kq, ks) && cpu.ijc_salt[1] == ks, "fill_seen: a kernel TLBI by VA drops the page's target, every time");
+            }
+            /* The dispatcher's fill of a block cached already in way 0 changes nothing; of another block at the VA it does
+               (way 0 to way 1), and one of the block in way 1 brings it back to way 0. */
+            uint64_t pa3;
+            CHECK(hv_mmu_access(&cpu, V, HV_ACC_EXEC, 0, &pa3) == 0 && hv_tlb_maps_block(&cpu, &fp), "fill_at: the page is in the TLB for execution");
+            uint64_t *e = m.percpu[0].ijc + (size_t)hv_ijc_index(fp.va ^ salt) * 2;
+            hv_ijc_fill(&cpu, &fp);
+            int filled = hv_ijc_fill_entered(&cpu, &fp, fp.va);
+            CHECK(filled == 1 && e[0] == (fp.va ^ salt) && e[1] == 0x1234, "fill_at: a cached block stays as it is");
+            filled = hv_ijc_fill_entered(&cpu, &fp3, fp3.va);
+            CHECK(filled == 1 && e[0] == (fp.va ^ salt) && e[1] == 0x3234, "fill_at: another block at the VA takes its place");
+            filled = hv_ijc_fill_entered(&cpu, &fp, fp.va);
+            CHECK(filled == 1 && e[0] == (fp.va ^ salt) && e[1] == 0x1234, "fill_at: and gives it back");
+            static HvBlock fo; /* another VA in the same set (A ^ 0x80008 leaves the index as it is: see test_ijc) */
+            fo = (HvBlock){.va = fp.va ^ 0x80008, .code = (uint32_t *)(uintptr_t)0x6666};
+            hv_ijc_fill(&cpu, &fo);
+            CHECK(e[0] == (fo.va ^ salt) && e[2] == (fp.va ^ salt) && e[3] == 0x1234, "fill_at: a target of the same set in way 0, ours in way 1");
+            filled = hv_ijc_fill_entered(&cpu, &fp, fp.va);
+            CHECK(filled == 1 && e[0] == (fp.va ^ salt) && e[1] == 0x1234 && e[2] == (fo.va ^ salt), "fill_at: the block in way 1 comes back to way 0");
+            hv_tlb_flush_va_asid(&cpu, V, 7);
+            CHECK(!IN(fp, salt), "fill_at: it goes with a TLBI of its page");
+#undef IN
+        }
         hv_knob[HV_K_REVAL] = knob;
     }
 

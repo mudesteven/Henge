@@ -202,6 +202,43 @@ static int user_entry(const HvCpu *cpu, uint32_t code) {
     return !((entry_va(&e) >> 55) & 1);
 }
 
+/* ---- HV_KLINEAR (HvCpu.klinear) ----
+   Each live slot is a cached translation of a whole 32 MB chunk of kernel VAs, as a real TLB keeps a block entry. So whatever drops
+   the entry of any page in it drops it too: a TLBI by VA or range here (clear_va, hv_tlb_flush_kernel_range) or from another CPU
+   (klinear_drop_remote), and everything that empties the TLB (tlb_empty, hv_tlb_flush_all). Only loads use it, never stores: no
+   page in it may be read-only for them, nor code (settle_code_page). Filled by klinear_fill alone. */
+#define KLINEAR_SIZE (1ull << HV_KLINEAR_BITS)
+#define KLINEAR_LOW 0x00ffffffffffffffull /* tagged addresses: by the low 56 bits, as TLBIs name them */
+#define KLINEAR_PATIENCE 8 /* refills in a chunk of small pages before it is looked at page by page (2048 of them) */
+
+static void klinear_drop_all(HvCpu *cpu) {
+    if (!cpu->klinear_used) return;
+    for (uint32_t s = 0; s < HV_KLINEAR_SLOTS; s++) {
+        __atomic_store_n(&cpu->klinear[s].tag, hv_klinear_empty(s), __ATOMIC_RELAXED);
+        cpu->klinear_no[s] = 0;
+        cpu->klinear_seen[s] = 0;
+    }
+    cpu->klinear_used = 0;
+}
+
+/* The chunks of the span from va, by the CPU itself. */
+static void klinear_drop(HvCpu *cpu, uint64_t va, uint64_t len) {
+    if (!cpu->klinear_used) return;
+    uint64_t first = (va & KLINEAR_LOW) >> HV_KLINEAR_BITS, last = ((va & KLINEAR_LOW) + (len ? len - 1 : 0)) >> HV_KLINEAR_BITS;
+    if (last - first >= HV_KLINEAR_SLOTS) {
+        klinear_drop_all(cpu);
+        return;
+    }
+    for (uint64_t c = first; c <= last; c++) {
+        uint32_t s = (uint32_t)c & (HV_KLINEAR_SLOTS - 1);
+        uint64_t tag = cpu->klinear[s].tag;
+        if (((cpu->klinear_no[s] & KLINEAR_LOW) >> HV_KLINEAR_BITS) == c) cpu->klinear_no[s] = 0; /* may be linear now */
+        if (!hv_klinear_live(tag) || ((tag + HV_TLB_ADJ) & KLINEAR_LOW) >> HV_KLINEAR_BITS != c) continue;
+        __atomic_store_n(&cpu->klinear[s].tag, hv_klinear_empty(s), __ATOMIC_RELAXED);
+        if (cpu->m) cpu->m->stats.klinear[3]++;
+    }
+}
+
 static void tlb_empty(HvCpu *cpu);
 
 void hv_tlb_flush(HvCpu *cpu) {
@@ -229,6 +266,7 @@ static void tlb_empty(HvCpu *cpu) {
     }
     hv_stack_drop(cpu);
     hv_site_drop(cpu);
+    klinear_drop_all(cpu);
     cpu->nuser_fills = 0;
     cpu->nkernel_fills = 0;
 }
@@ -263,7 +301,7 @@ static uint32_t ucode_slot(uint64_t key) {
 static void ijc_clear_page(HvCpu *cpu, uint64_t page, int kernel, uint64_t salt, int local);
 
 static void ucode_clear(HvPerCpu *m) {
-    if (m) m->last_fill[0] = 0;
+    if (m) m->last_fill[0] = 0, hv_fill_seen_clear(m, 0), hv_fill_seen_clear(m, 1); /* the set has the kernel's pages too */
     if (m && m->ucode) memset(m->ucode, 0, (sizeof *m->ucode) << HV_UCODE_BITS);
     if (m && m->cid_head) memset(m->cid_head, 0, 65536 * sizeof *m->cid_head);
     if (m && m->page_head) memset(m->page_head, 0, (1u << HV_PAGE_IDS_BITS) * sizeof *m->page_head);
@@ -285,21 +323,22 @@ static uint32_t *page_chain(HvPerCpu *m, uint64_t va) {
 /* A target in va's page (user: of the current user id; kernel: id 0) is about to be cached, the page being at host now.
    If targets cached while it was somewhere else are still there, they go first: a page's targets are all from one mapping,
    which is what ijc_reval checks. The set filling up starts both halves over. */
-void hv_ucode_add(HvCpu *cpu, uint64_t va, uint64_t host) {
+int hv_ucode_add(HvCpu *cpu, uint64_t va, uint64_t host) {
     HvPerCpu *m = cpu->pc_state;
     int kernel = (va >> 55) & 1;
-    if (!m) return;
+    if (!m) return -1;
     for (;;) {
-        uint32_t cid = kernel ? 0 : (uint32_t)(cpu->ijc_salt[0] >> 48);
-        if (!kernel && !cid) return;
+        uint64_t salt = hv_ijc_salt_of(cpu, va, kernel); /* HV_IJC_GLOBAL: the shared id, for a target looked up under it */
+        uint32_t cid = kernel ? 0 : (uint32_t)(salt >> 48);
+        if (!kernel && !cid) return -1;
         uint64_t key = ucode_key(cid, va);
         uint32_t i = ucode_slot(key);
         for (; m->ucode[i]; i = (i + 1) & ((1u << HV_UCODE_BITS) - 1))
             if (m->ucode[i] == key) {
-                if (m->ucode_host[i] == host) return;
-                if (m->ucode_host[i]) ijc_clear_page(cpu, va & ~PAGE_MASK, kernel, cpu->ijc_salt[kernel], 1);
+                if (m->ucode_host[i] == host) return (int)i;
+                if (m->ucode_host[i]) ijc_clear_page(cpu, va & ~PAGE_MASK, kernel, salt, 1);
                 m->ucode_host[i] = host;
-                return;
+                return (int)i;
             }
         if (m->ucode_count >= (1u << HV_UCODE_BITS) / 2) { /* half full: start over */
             ucode_clear(m);
@@ -308,6 +347,8 @@ void hv_ucode_add(HvCpu *cpu, uint64_t va, uint64_t host) {
             continue;
         }
         m->ucode_host[i] = host;
+        if (m->ucode_offs) for (int k = 0; k < 8; k++) m->ucode_offs[i][k] = 0;
+        if (m->ucode_adopt) m->ucode_adopt[i] = 0;
         m->ucode_next[i] = m->cid_head[cid];
         m->cid_head[cid] = i + 1;
         if (!kernel) {
@@ -317,7 +358,16 @@ void hv_ucode_add(HvCpu *cpu, uint64_t va, uint64_t host) {
         }
         __atomic_store_n(&m->ucode[i], key, __ATOMIC_RELEASE);
         m->ucode_count++;
-        return;
+        return (int)i;
+    }
+}
+
+/* The set's slot of (cid, va's page), -1 if it has none. */
+static int ucode_find(HvPerCpu *m, uint32_t cid, uint64_t va) {
+    uint64_t key = ucode_key(cid, va);
+    for (uint32_t i = ucode_slot(key);; i = (i + 1) & ((1u << HV_UCODE_BITS) - 1)) {
+        if (m->ucode[i] == key) return (int)i;
+        if (!m->ucode[i]) return -1;
     }
 }
 
@@ -325,20 +375,110 @@ void hv_ucode_add(HvCpu *cpu, uint64_t va, uint64_t host) {
 static uint16_t fresh_cid(HvCpu *cpu) {
     if (cpu->next_cid == 0 || cpu->next_cid > 0xffff) {
         if (cpu->pc_state && cpu->pc_state->cid_chunks) memset(cpu->pc_state->cid_chunks, 0, 65536 * sizeof *cpu->pc_state->cid_chunks);
-        if (cpu->pc_state) cpu->pc_state->last_fill[0] = cpu->pc_state->last_fill[1] = 0;
+        if (cpu->pc_state) cpu->pc_state->last_fill[0] = cpu->pc_state->last_fill[1] = 0, hv_fill_seen_clear(cpu->pc_state, 0), hv_fill_seen_clear(cpu->pc_state, 1);
         ijc_clear(cpu, 0);
         ucode_clear(cpu->pc_state);
         hv_ijc_reset(cpu, 1); /* the set had the kernel's pages too: a target it does not list would escape ijc_reval */
         memset(cpu->asid_cid, 0, sizeof cpu->asid_cid);
+        if (cpu->pc_state && cpu->pc_state->cid_prev) {
+            memset(cpu->pc_state->cid_prev, 0, 65536 * sizeof *cpu->pc_state->cid_prev);
+            memset(cpu->pc_state->asid_last, 0, 65536 * sizeof *cpu->pc_state->asid_last);
+        }
         cpu->nasid_log = 0;
         cpu->next_cid = 1;
+        /* HV_IJC_GLOBAL: the shared id went with the rest (ijc_salts_sync gives a new one) */
+        if (cpu->pc_state) cpu->pc_state->gshadow_gen++;
+        cpu->ijc_gcid = 0, cpu->ijc_gbad = 0;
+        cpu->cid_wraps++;
     }
     if (cpu->pc_state && cpu->pc_state->cid_head) {
         cpu->pc_state->cid_head[cpu->next_cid] = 0;
         cpu->pc_state->cid_epoch[cpu->next_cid] = cpu->pc_state->ijc_epoch;
+        cpu->pc_state->cid_vmall[cpu->next_cid] = cpu->pc_state->vmall_epoch;
     }
     if (cpu->pc_state && cpu->pc_state->cid_chunks) memset(cpu->pc_state->cid_chunks[cpu->next_cid], 0, sizeof cpu->pc_state->cid_chunks[0]);
     return (uint16_t)cpu->next_cid++;
+}
+
+/* ---- HV_IJC_GLOBAL: one salt for every process's targets in the shared region ----
+   Every process maps macOS's shared region (0x180000000-0x27fffffff) at the same VA, with global pages (nG clear: xnu
+   switches between two shared regions with a TLBI VMALLE1). Keyed by each process's own id, the same targets were cached
+   again for each process on each CPU, and again after each drop of its id: on the iPad over 90% of the light fills,
+   some 600K/s, were of the shared region. Lookups of VAs in the region's 512 MB pieces take the CPU's shared id instead
+   (HvCpu.ijc_rsalt), and a target is cached under it only from a global page: as a global TLB entry is, it is good for
+   every ASID until a TLBI of its page (by VA or range, whatever ASID it names) or of everything, or its code changes, and
+   each of those drops it (ijc_drop_va, ijc_drop_range_cid, hv_ijc_drop_code_page, hv_ijc_global_drop). A target there in
+   a page that is not global turns its piece off for this CPU until the shared id next starts over. */
+static int cid_live(const HvCpu *cpu, uint32_t cid) {
+    return cid && (cid == cpu->ijc_gcid || cpu->asid_cid[cpu->cid_asid[cid]] == cid);
+}
+
+static int is_gsalt(const HvCpu *cpu, uint64_t salt) {
+    return cpu->ijc_gcid && salt == (uint64_t)cpu->ijc_gcid << 48;
+}
+
+extern void hv_xjump_thunk(void), hv_xjump_thunk_g(void), hv_short_xjump(void), hv_short_xjump_g(void);
+
+/* HvCpu.ijc_rsalt from ijc_salt[0], the shared id and the pieces turned off: after any of them changes. Only the CPU's
+   own thread. With the knob on, it gives out the shared id if there is none. */
+/* Until the knob is first on, nothing reads the table (translated code has the plain lookup, C takes ijc_salt[0]), so a
+   process switch costs nothing more. Code translated with it on before the first sync finds the table empty (salt 0,
+   which no user entry has): it misses, and is right. */
+static void ijc_salts_sync(HvCpu *cpu) {
+    int on = hv_knob[HV_K_IJCGLOBAL] == 1;
+    if (!on && !cpu->rsalt_on) {
+        cpu->ijc_gcid = 0;
+        return;
+    }
+    cpu->rsalt_on = 1;
+    if (!on) cpu->ijc_gcid = 0;
+    else if (!cpu->ijc_gcid && cpu->pc_state) {
+        uint32_t wraps = cpu->cid_wraps;
+        uint16_t c = fresh_cid(cpu);
+        cpu->ijc_gcid = c;
+        cpu->cid_asid[c] = 0;
+        if (cpu->cid_wraps != wraps) { /* the ids ran out: the running process's went too */
+            hv_ijc_switch(cpu); /* which comes back here, with a shared id */
+            return;
+        }
+    }
+    uint64_t u = cpu->ijc_salt[0], g = (uint64_t)cpu->ijc_gcid << 48;
+    for (uint32_t i = 0; i < HV_IJC_RSALTS; i++) cpu->ijc_rsalt[i] = u;
+    if (g)
+        for (uint32_t i = 0; i < HV_IJC_GN; i++)
+            if (!(cpu->ijc_gbad >> i & 1)) cpu->ijc_rsalt[HV_IJC_GLO + i] = g;
+    /* The thunks with the same lookup as translated code (either is right: one that does not find the target asks C). */
+    cpu->xjump_thunk = (uint64_t)(on ? hv_xjump_thunk_g : hv_xjump_thunk);
+    cpu->short_xjump = (uint64_t)(on ? hv_short_xjump_g : hv_short_xjump);
+}
+
+/* Every shared target is dead from here: a new id when the table is next synced. */
+static void global_forget(HvCpu *cpu) {
+    if (cpu->pc_state) {
+        cpu->pc_state->gshadow_gen++; /* --stats: what the knob would drop, on or off */
+        if (cpu->ijc_gcid && cpu->m && cpu->m->stats_interval) cpu->pc_state->hot.gdrop[0]++;
+    }
+    cpu->ijc_gcid = 0, cpu->ijc_gbad = 0;
+}
+
+void hv_ijc_global_drop(HvCpu *cpu) {
+    int had = cpu->ijc_gcid || cpu->ijc_gbad;
+    global_forget(cpu);
+    if (had || hv_knob[HV_K_IJCGLOBAL] == 1) ijc_salts_sync(cpu);
+}
+
+/* --stats: a user fill in the shared region. Would the shared salt have had it? By the last fill of the VA on this CPU:
+   none since what would have dropped it (0), another process's (1), the same id's (2: a conflict, a page dropped), the
+   same ASID's under an older id (3: its id was dropped). Page drops are not counted, so 1 and 3 are upper bounds. */
+static void gshadow_note(HvCpu *cpu, uint64_t va) {
+    HvPerCpu *p = cpu->pc_state;
+    if (va - 0x180000000ull >= 0x100000000ull) return;
+    __typeof__(p->gshadow[0]) *s = &p->gshadow[(va >> 2) * 0x9e3779b97f4a7c15ull >> 50];
+    int asid = (cpu->tcr_el1 >> 22) & 1 ? -1 : (int)(cpu->ttbr0_el1 >> 48);
+    uint32_t cid = (uint32_t)(cpu->ijc_salt[0] >> 48);
+    int k = s->va != va || s->gen != p->gshadow_gen ? 0 : s->cid == cid ? 2 : asid >= 0 && s->asid == (uint32_t)asid ? 3 : 1;
+    p->hot.gshare[k]++;
+    s->va = va, s->cid = cid, s->asid = (uint32_t)asid, s->gen = p->gshadow_gen;
 }
 
 /* Empty a half of the return tables by giving it a new salt. From the CPU's own thread;
@@ -423,26 +563,67 @@ static int page_global(HvPerCpu *p, uint64_t va, uint64_t npages) {
     return 0;
 }
 
+/* The ASIDs given ids since the user half was last reset, each once, and only those with an id now. Without resets at TLBIs
+   of everything (HV_VMALL_KEEP) the log would run over, and then a code change would drop every process's targets. */
+static void asid_log_compact(HvCpu *cpu) {
+    uint64_t seen[65536 / 64];
+    for (uint32_t i = 0; i < 65536 / 64; i++) seen[i] = 0;
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < cpu->nasid_log; k++) {
+        uint16_t a = cpu->asid_log[k];
+        if (!cpu->asid_cid[a] || seen[a >> 6] >> (a & 63) & 1) continue;
+        seen[a >> 6] |= 1ull << (a & 63);
+        cpu->asid_log[n++] = a;
+    }
+    cpu->nasid_log = n;
+}
+
 void hv_ijc_switch(HvCpu *cpu) {
     int asid = current_asid(cpu);
     ret_new(cpu, 0); /* a switch forgets the old process's returns: its frames miss once at worst */
     if (asid < 0) { /* no ASIDs to tell processes apart: a switch forgets the old one */
         if (cpu->m && cpu->m->stats_interval) cpu->m->stats.cid_why[2]++;
         cpu->ijc_salt[0] = (uint64_t)fresh_cid(cpu) << 48;
+        ijc_salts_sync(cpu);
         return;
     }
     uint64_t base = cpu->ttbr0_el1 & OA_MASK & ~1ull;
-    if (!cpu->asid_cid[asid] || cpu->asid_base[asid] != base) {
-        if (cpu->m && cpu->m->stats_interval) cpu->m->stats.cid_why[cpu->asid_cid[asid] ? 1 : 0]++;
+    HvPerCpu *p = cpu->pc_state;
+    int fresh = !cpu->asid_cid[asid] || cpu->asid_base[asid] != base;
+    /* A local TLBI VMALLE1 left its targets alone (hv_tlb_flush_local). The first switch after it walks for them: xnu's
+       switch between shared regions empties TTBR0, sends the TLBI, and then sets the new process's (ASID 0 is that empty
+       table's). Any other is dropped; with HV_VMALL_KEEP=2 kept unchecked, since xnu flushes for a process at its own
+       switch when something of it may be stale. Whatever the knob is now: one may have been left by it set before. */
+    int vmall = !fresh && p && p->cid_vmall[cpu->asid_cid[asid]] != p->vmall_epoch;
+    if (vmall && !p->vmall_next) {
+        if (hv_knob[HV_K_VMALLKEEP] == 2) {
+            p->cid_vmall[cpu->asid_cid[asid]] = p->vmall_epoch;
+            vmall = 0;
+            if (cpu->m && cpu->m->stats_interval) cpu->m->stats.vmall_unchecked++;
+        } else {
+            fresh = 2;
+            if (cpu->m && cpu->m->stats_interval) cpu->m->stats.vmall_dropped++;
+        }
+    }
+    if (fresh) {
+        if (cpu->m && cpu->m->stats_interval && fresh == 1) cpu->m->stats.cid_why[cpu->asid_cid[asid] ? 1 : 0]++;
+        if (cpu->nasid_log == HV_ASID_LOG && hv_knob[HV_K_VMALLKEEP]) asid_log_compact(cpu);
+        /* The id this ASID had under the same table, whose targets the new one may bring back page by page (ijc_adopt). */
+        uint16_t prev = p && p->asid_last && cpu->asid_base[asid] == base ? p->asid_last[asid] : 0;
         cpu->asid_cid[asid] = fresh_cid(cpu);
+        if (cpu->asid_cid[asid] == 1) prev = 0; /* the ids started over */
+        if (p && p->cid_prev) p->cid_prev[cpu->asid_cid[asid]] = prev, p->asid_last[asid] = cpu->asid_cid[asid];
         cpu->asid_base[asid] = base;
         cpu->cid_asid[cpu->asid_cid[asid]] = (uint16_t)asid;
         if (cpu->nasid_log < HV_ASID_LOG) cpu->asid_log[cpu->nasid_log] = (uint16_t)asid;
         if (cpu->nasid_log <= HV_ASID_LOG) cpu->nasid_log++;
-    } else if (cpu->pc_state && cpu->pc_state->cid_epoch[cpu->asid_cid[asid]] != cpu->pc_state->ijc_epoch) {
+    } else if (p && (vmall || p->cid_epoch[cpu->asid_cid[asid]] != p->ijc_epoch)) {
+        if (vmall && cpu->m && cpu->m->stats_interval) cpu->m->stats.vmall_reval++;
         ijc_reval(cpu, cpu->asid_cid[asid]); /* a TLBI of everything came while it was not running (hv_tlb_flush_all) */
     }
+    if (p && asid) p->vmall_next = 0;
     cpu->ijc_salt[0] = (uint64_t)cpu->asid_cid[asid] << 48;
+    ijc_salts_sync(cpu);
 }
 
 /* ---- revalidation (HV_REVAL) ----
@@ -518,7 +699,9 @@ static void ijc_reval(HvCpu *cpu, uint32_t cid) {
         lost++;
     }
     p->last_fill[cid ? 0 : 1] = 0;
+    hv_fill_seen_clear(p, cid ? 0 : 1);
     p->cid_epoch[cid] = p->ijc_epoch;
+    p->cid_vmall[cid] = p->vmall_epoch;
     if (cpu->m->stats_interval) {
         cpu->m->stats.reval_ids++;
         cpu->m->stats.reval_pages += n;
@@ -537,6 +720,7 @@ void hv_tlb_flush_all(HvCpu *cpu) {
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST); /* the walks come after whatever led to the TLBI */
     cpu->m->stats.tlb_flushes++;
+    klinear_drop_all(cpu); /* not walked again: filled again by the refills that need it */
     uint64_t t0 = cpu->m->stats_interval ? ticks() : 0;
     WalkCache wc;
     walk_cache_init(&wc);
@@ -578,6 +762,7 @@ void hv_tlb_flush_all(HvCpu *cpu) {
     ret_new(cpu, 0);
     ret_new(cpu, 1);
     p->ijc_epoch++; /* so are the other processes' branch targets (hv_ijc_switch) */
+    hv_ijc_global_drop(cpu); /* HV_IJC_GLOBAL: dropped, not walked for (they are of no one process's tables) */
     ijc_reval(cpu, 0);
     uint32_t cid = (uint32_t)(cpu->ijc_salt[0] >> 48);
     if (cid) ijc_reval(cpu, cid);
@@ -585,6 +770,37 @@ void hv_tlb_flush_all(HvCpu *cpu) {
         cpu->m->stats.reval_flushes++;
         cpu->m->stats.reval_kept += ku + kk;
         cpu->m->stats.reval_ticks += ticks() - t0;
+    }
+}
+
+/* A local TLBI VMALLE1 (HV_VMALL_KEEP). xnu sends one at a process switch between two shared regions, for the old region's
+   global entries (and the new process's ASID if another one had it): on the iPad most of them, up to ~900 a second, and each
+   emptied both halves of the branch cache, whose refills were most of the fills. Here a process's targets are under its own
+   id, so none of the old region's can be found anyway; what may be out of date is a target whose page was remapped without
+   a TLBI of its own. So the TLB goes as before, but the kernel's cached targets and the running process's are walked for
+   and kept where the page tables still have them (ijc_reval); every other process's are walked for at the first switch
+   after this, or dropped at their next switch (hv_ijc_switch). */
+void hv_tlb_flush_local(HvCpu *cpu) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!hv_knob[HV_K_VMALLKEEP] || hv_knob[HV_K_VMALLKEEP] == 3 || hv_knob[HV_K_REVAL] || !p || !cpu->m || current_asid(cpu) < 0 || !(cpu->sctlr_el1 & 1) || p->ijc_low) {
+        hv_tlb_flush_all(cpu);
+        return;
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* as in hv_tlb_flush; and the walks come after whatever led to the TLBI */
+    cpu->m->stats.tlb_flushes++;
+    uint64_t t0 = cpu->m->stats_interval ? ticks() : 0;
+    tlb_empty(cpu);
+    hv_tlb_stash_drop(cpu, -1);
+    ret_new(cpu, 0);
+    ret_new(cpu, 1);
+    p->vmall_epoch++;
+    ijc_reval(cpu, 0);
+    uint32_t cid = (uint32_t)(cpu->ijc_salt[0] >> 48);
+    if (cid) ijc_reval(cpu, cid);
+    p->vmall_next = 1;
+    if (cpu->m->stats_interval) {
+        cpu->m->stats.vmall_kept++;
+        cpu->m->stats.vmall_ticks += ticks() - t0;
     }
 }
 
@@ -598,7 +814,7 @@ void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid) {
 void hv_ijc_reset(HvCpu *cpu, int kernel) {
     if (cpu->m && cpu->m->stats_interval) cpu->m->stats.ijc_reset_kind[kernel ? 1 : 0]++;
     ret_new(cpu, kernel);
-    if (cpu->pc_state) cpu->pc_state->last_fill[0] = cpu->pc_state->last_fill[1] = 0;
+    if (cpu->pc_state) cpu->pc_state->last_fill[0] = cpu->pc_state->last_fill[1] = 0, hv_fill_seen_clear(cpu->pc_state, 0), hv_fill_seen_clear(cpu->pc_state, 1);
     /* Every entry of the half is dead now (new ids or kernel generation): so are their hints. */
     if (cpu->pc_state) memset(cpu->pc_state->ijc_hint[kernel], 0, sizeof cpu->pc_state->ijc_hint[kernel]);
     if (cpu->m) {
@@ -611,6 +827,9 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
             ijc_clear(cpu, 1);
             cpu->kernel_gen = 1;
         }
+        /* None of the kernel's pages has targets now: hv_tlb_flush_local walks for those cached after this only. */
+        if (hv_knob[HV_K_VMALLKEEP] && cpu->pc_state && cpu->pc_state->cid_head)
+            for (uint32_t k = cpu->pc_state->cid_head[0]; k; k = cpu->pc_state->ucode_next[k - 1]) cpu->pc_state->ucode_host[k - 1] = 0;
         cpu->ijc_salt[1] = (uint64_t)cpu->kernel_gen << 48;
         return;
     }
@@ -621,7 +840,8 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
     else
         memset(cpu->asid_cid, 0, sizeof cpu->asid_cid);
     cpu->nasid_log = 0;
-    if (cpu->pc_state) cpu->pc_state->last_fill[0] = 0;
+    if (cpu->pc_state) cpu->pc_state->last_fill[0] = 0, hv_fill_seen_clear(cpu->pc_state, 0);
+    global_forget(cpu); /* the shared id too (the switch gives a new one) */
     hv_ijc_switch(cpu);
 }
 
@@ -685,6 +905,7 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
         uint64_t pg = tag & 0x00ffffffffffffffull;
         if (pg < hi && pg + PAGE_MASK + 1 > lo) hv_tlb_clear(cpu, c);
     }
+    klinear_drop(cpu, va, len);
     hv_ijc_reset(cpu, 1);
 }
 
@@ -764,7 +985,7 @@ static void ijc_clear_page_ids(HvCpu *cpu, uint64_t page) {
         uint64_t key = p->ucode[i] - 1;
         uint32_t cid = (uint32_t)(key >> 40);
         n++;
-        if (cpu->asid_cid[cpu->cid_asid[cid]] != cid) {
+        if (!cid_live(cpu, cid)) {
             *at = p->page_next[i];
             continue;
         }
@@ -775,6 +996,8 @@ static void ijc_clear_page_ids(HvCpu *cpu, uint64_t page) {
 }
 
 static void ijc_clear_page_all(HvCpu *cpu, uint64_t page) {
+    uint32_t g = cpu->ijc_gcid;
+    if (g && ucode_has(cpu->pc_state, g, page)) ijc_clear_page(cpu, page, 0, (uint64_t)g << 48, 1);
     if (hv_knob[HV_K_PAGEIDS]) {
         ijc_clear_page_ids(cpu, page);
         return;
@@ -833,11 +1056,19 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int *wait) {
             uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
             drop = (salt >> 48) && ucode_has(p, (uint32_t)(salt >> 48), va);
         }
-        if (drop) {
+        /* HV_IJC_GLOBAL: a TLBI by VA drops global entries whatever ASID it names, so the shared id's targets go too. */
+        uint32_t g = kernel ? 0 : __atomic_load_n(&cpu->ijc_gcid, __ATOMIC_RELAXED);
+        int gdrop = g && ucode_has(p, g, va);
+        if (drop || gdrop) {
             if (remote && !kernel && asid < 0) return 0;
             if (remote) drop_open(p, wait); /* a third CPU's TLBI finds none now, but cpu may be on its way to one */
             m->stats.reset_why[kernel ? 3 : 2]++;
             uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
+            if (gdrop) {
+                if (m->stats_interval) p->hot.gdrop[1]++;
+                ijc_clear_page(cpu, page, 0, (uint64_t)g << 48, !remote);
+            }
+            if (!drop) return 2;
             if (kernel) ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], !remote);
             else if (asid < 0) ijc_clear_page_all(cpu, page);
             else ijc_clear_page(cpu, page, 0, current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48, !remote);
@@ -862,6 +1093,7 @@ static int entry_maps(const HvTlbEntry *e, uint64_t va) {
    Whichever address space the TLBI names: one by VA drops global pages too (the shared region's), and entries do not say
    whether they are. */
 static void clear_va(HvCpu *cpu, uint64_t va, uint32_t idx) {
+    klinear_drop(cpu, va, 1); /* a chunk holding the page */
     if ((cpu->sites_loose | (va >> 55 & 1 ? cpu->ksites_loose : 0)) & hv_site_bits(va, 1)) hv_site_drop(cpu); /* HV_KSITES: kernel pages alone */
     int exact = hv_knob[HV_K_TLBIEXACT];
     for (int el = 0; el < 3; el++) {
@@ -902,15 +1134,24 @@ void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid) {
 
 /* A TLBI by range too big to do page by page in the TLB (which then drops its
    user half): forget cached branch targets only in the range's code pages. */
+static int ijc_drop_range_cid(HvCpu *cpu, uint64_t va, uint64_t len, uint32_t cid);
+static void drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid);
+
 void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
+    if (!cpu->m) return;
+    /* HV_IJC_GLOBAL: a range TLBI drops global entries in it whatever ASID it names. */
+    if (cpu->ijc_gcid && !ijc_drop_range_cid(cpu, va, len, cpu->ijc_gcid)) hv_ijc_global_drop(cpu);
+    drop_range(cpu, va, len, asid);
+}
+
+static void drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     HvMachine *m = cpu->m;
-    if (!m) return;
     if (asid < 0 && hv_knob[HV_K_ALLASID] && current_asid(cpu) >= 0 && cpu->nasid_log <= HV_ASID_LOG) { /* every address space with an id, one by one */
         uint32_t n = cpu->nasid_log;
         uint16_t which[HV_ASID_LOG]; /* dropping one whole may log its ASID again */
         for (uint32_t k = 0; k < n; k++) which[k] = cpu->asid_log[k];
         for (uint32_t k = 0; k < n; k++)
-            if (cpu->asid_cid[which[k]]) hv_ijc_drop_range(cpu, va, len, which[k]);
+            if (cpu->asid_cid[which[k]]) drop_range(cpu, va, len, which[k]);
         return;
     }
     if (asid < 0) { /* every address space */
@@ -932,6 +1173,16 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
     uint32_t cid = (uint32_t)(salt >> 48);
     if (!cid) return; /* nothing cached for it */
+    if (!ijc_drop_range_cid(cpu, va, len, cid)) {
+        if (m->stats_interval) m->stats.ijc_reset_kind[3]++;
+        hv_ijc_drop_asid(cpu, (uint16_t)asid);
+    }
+}
+
+/* One user id's cached targets in the range: 1 if done, 0 if that is more work than dropping the id whole (the caller does). */
+static int ijc_drop_range_cid(HvCpu *cpu, uint64_t va, uint64_t len, uint32_t cid) {
+    HvMachine *m = cpu->m;
+    uint64_t salt = (uint64_t)cid << 48;
     uint64_t first = va >> HV_TLB_PAGE_BITS, last = (va + len - 1) >> HV_TLB_PAGE_BITS;
     {   /* nothing cached in the chunks the range covers: nothing to drop */
         uint64_t c0 = va >> 25, c1 = (va + len - 1) >> 25;
@@ -940,7 +1191,7 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
             any = cpu->pc_state->cid_chunks[cid][(c & 255) >> 6] >> (c & 63) & 1;
         if (!any) {
             if (m->stats_interval) m->stats.range_spared++;
-            return;
+            return 1;
         }
     }
     /* Page by page, but only in the range's 32 MB chunks that hold cached targets (a big unmapping, a heap or a
@@ -952,20 +1203,18 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
             uint64_t a = c << 11 > first ? c << 11 : first, b = ((c + 1) << 11) - 1 < last ? ((c + 1) << 11) - 1 : last;
             n += b - a + 1;
         }
-    if (wide || n >= 4096) {
-        if (m->stats_interval) m->stats.ijc_reset_kind[3]++;
-        hv_ijc_drop_asid(cpu, (uint16_t)asid);
-        return;
-    }
+    if (wide || n >= 4096) return 0;
     for (uint64_t c = c0; c <= c1; c++) {
         if (!(cpu->pc_state->cid_chunks[cid][(c & 255) >> 6] >> (c & 63) & 1)) continue;
         uint64_t a = c << 11 > first ? c << 11 : first, b = ((c + 1) << 11) - 1 < last ? ((c + 1) << 11) - 1 : last;
         for (uint64_t p = a; p <= b; p++)
             if (ucode_has(cpu->pc_state, cid, p << HV_TLB_PAGE_BITS)) {
                 m->stats.reset_why[2]++;
+                if (cid == cpu->ijc_gcid && m->stats_interval) cpu->pc_state->hot.gdrop[1]++;
                 ijc_clear_page(cpu, p << HV_TLB_PAGE_BITS, 0, salt, 1);
             }
     }
+    return 1;
 }
 
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va) {
@@ -1166,6 +1415,23 @@ static void drop_tag(HvPerCpu *p, uint64_t *tag, uint64_t have, uint64_t empty, 
     __atomic_compare_exchange_n(tag, &have, empty, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED); /* else target just put another there: a walk of its */
 }
 
+/* HV_KLINEAR: target's chunks that hold pages of the span from va (by the low 56 bits), as drop_remote_slot does its entries:
+   it may be past its check of one, so it must be seen to leave its block (drop_tag says so). A chunk it fills meanwhile is filled in
+   a walk of every page (klinear_fill), which the TLBI finds raced. */
+static void klinear_drop_remote(HvCpu *target, uint64_t va, uint64_t span, int *wait) {
+    uint64_t first = (va & KLINEAR_LOW) >> HV_KLINEAR_BITS, last = ((va & KLINEAR_LOW) + (span ? span - 1 : 0)) >> HV_KLINEAR_BITS;
+    uint64_t n = last - first >= HV_KLINEAR_SLOTS ? HV_KLINEAR_SLOTS : last - first + 1; /* the slots those name: each once */
+    for (uint64_t i = 0; i < n; i++) {
+        uint32_t s = (uint32_t)(first + i) & (HV_KLINEAR_SLOTS - 1);
+        uint64_t have = __atomic_load_n(&target->klinear[s].tag, __ATOMIC_RELAXED);
+        if (!hv_klinear_live(have)) continue;
+        uint64_t c = ((have + HV_TLB_ADJ) & KLINEAR_LOW) >> HV_KLINEAR_BITS;
+        if (c < first || c > last) continue;
+        drop_tag(target->pc_state, &target->klinear[s].tag, have, hv_klinear_empty(s), wait);
+        if (target->m) target->m->stats.klinear[3]++;
+    }
+}
+
 /* HV_KSITES: may target have copies of its kernel entries? Once the knob is off no code fills them, but what was filled before stays
    until the CPU drops it; the knob may come back on before. */
 static int ksites_on(const HvCpu *target) { return target->m->ksites || __atomic_load_n(&target->ksites_used, __ATOMIC_RELAXED); }
@@ -1234,6 +1500,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid, int *wait) {
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     /* fetched: the target may be running code from the page: it must leave and look again */
     int fetched = drop_remote_slot(target, idx, va, 1ull << HV_TLB_PAGE_BITS, wait);
+    klinear_drop_remote(target, va, 1ull << HV_TLB_PAGE_BITS, wait);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (*wait & HV_DROP_OPEN) { /* the stack's page is a copy of an entry (hv_stack_drop) */
         hv_stack_drop(target);
@@ -1272,6 +1539,7 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
     int fetched = 0;
     for (uint64_t i = 0; i < npages && i < HV_TLB_SIZE; i++) /* past HV_TLB_SIZE pages the slots come round again */
         fetched |= drop_remote_slot(target, (uint32_t)((va >> HV_TLB_PAGE_BITS) + i) & (HV_TLB_SIZE - 1), va, npages << HV_TLB_PAGE_BITS, wait);
+    klinear_drop_remote(target, va, npages << HV_TLB_PAGE_BITS, wait);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (*wait & HV_DROP_OPEN) { /* the stack's page is a copy of an entry (hv_stack_drop) */
         hv_stack_drop(target);
@@ -1340,6 +1608,60 @@ const uint32_t *hv_mmu_fetch(HvCpu *cpu, uint64_t va, uint64_t *pa, uint32_t *av
     return p;
 }
 
+/* HV_KLINEAR: is the chunk from va (32 MB) mapped linearly onto one RAM region, by valid global entries of 16 KB or more that EL1
+   may read with PAN set (so whatever PAN is: EL0 has no access to any of it)? Then *addend is what translated code adds. */
+static int klinear_verify(HvCpu *cpu, uint64_t chunk, int64_t *addend, int *paged) {
+    WalkCache wc;
+    walk_cache_init(&wc);
+    uint64_t pa0 = 0;
+    for (uint64_t o = 0; o < KLINEAR_SIZE;) {
+        HvWalk w;
+        walk_cached(cpu, chunk + o, HV_ACC_READ, 1, 1, &w, &wc);
+        if (w.fsc || !w.r || w.ng || w.block_size < (1ull << HV_TLB_PAGE_BITS)) return 0;
+        if (!o) pa0 = w.pa;
+        else if (w.pa != pa0 + o) return 0;
+        if (w.block_size < KLINEAR_SIZE) *paged = 1;
+        o += w.block_size - ((chunk + o) & (w.block_size - 1)); /* to the next entry */
+    }
+    HvRam *ram = ram_of(cpu->m, pa0);
+    if (!ram || pa0 + KLINEAR_SIZE - ram->pa > ram->size) return 0;
+    *addend = (int64_t)((uint64_t)(uintptr_t)(ram->host + (pa0 - ram->pa)) - chunk);
+    return 1;
+}
+
+/* After a refill at EL1 of va, a kernel VA (w: its walk): its chunk, if it is linear and not known to be otherwise. A chunk of small
+   pages only once it has had a few refills (it takes 2048 looks). In a walk of every page, so that another CPU's TLBI of any of them
+   meanwhile finds it raced (hv_tlbi_drop_remote_va) and is tried again, or left to this CPU. */
+static void klinear_fill(HvCpu *cpu, uint64_t va, const HvWalk *w) {
+    uint32_t s = hv_klinear_slot(va);
+    uint64_t chunk = va & ~(KLINEAR_SIZE - 1);
+    if (cpu->klinear[s].tag == chunk - HV_TLB_ADJ || cpu->klinear_no[s] == chunk + 1) return;
+    cpu->klinear_used = 1;
+    if (w->ng || w->block_size < (1ull << HV_TLB_PAGE_BITS)) {
+        cpu->klinear_no[s] = chunk + 1;
+        return;
+    }
+    if (w->block_size < KLINEAR_SIZE) {
+        if (cpu->klinear_no[s] != chunk + 2) cpu->klinear_no[s] = chunk + 2, cpu->klinear_seen[s] = 0;
+        if (++cpu->klinear_seen[s] < KLINEAR_PATIENCE) return;
+    }
+    int64_t addend = 0;
+    int paged = 0;
+    walk_begin(cpu, HV_WALK_ANY);
+    int ok = klinear_verify(cpu, chunk, &addend, &paged);
+    if (ok) {
+        __atomic_store_n(&cpu->klinear[s].tag, hv_klinear_empty(s), __ATOMIC_RELAXED); /* another chunk's, until both halves are this one's */
+        cpu->klinear[s].addend = addend;
+        __atomic_store_n(&cpu->klinear[s].tag, chunk - HV_TLB_ADJ, __ATOMIC_RELEASE);
+        cpu->klinear_no[s] = 0;
+    } else {
+        cpu->klinear_no[s] = chunk + 1;
+    }
+    walk_end(cpu);
+    cpu->m->stats.klinear[ok ? 0 : 1]++;
+    if (paged) cpu->m->stats.klinear[2]++;
+}
+
 /* A TLB miss in translated code, before the full helper: walk and fill, and
    say whether the fast path will now succeed (0) or the helper must do the
    access (a fault, device memory, a write to a code page, an unusual spot in
@@ -1364,6 +1686,7 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     if (!w.fsc) tlb_fill(cpu, va, el, &w);
     walk_end(cpu);
     if (w.fsc) return 1;
+    if (table && (va >> 55 & 1) && cpu->m->klinear) klinear_fill(cpu, va, &w);
     uint32_t code = hv_tlb_code((va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t tag = write ? cpu->tlb_w[code].tag : cpu->tlb_r[code].tag;
     if (cpu->m->stats_interval) cpu->pc_state->hot.refills++;
@@ -1392,19 +1715,88 @@ int hv_group_refill(HvCpu *cpu, uint64_t va, const uint32_t *info) {
     return no;
 }
 
+/* HvPerCpu.fill_seen's slot of a key (page ^ salt ^ 1). */
+static inline uint32_t fill_seen_slot(uint64_t key) {
+    return (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 58);
+}
+_Static_assert(HV_FILL_SEEN == 64, "fill_seen_slot gives 6 bits");
+
+/* Is a user hint slot's key (page ^ salt | 1) of an id no ASID has now? Then no lookup can match its targets, nothing of
+   them needs dropping, and the slot can be another page's. A reset of the user half empties the hints, and with
+   HV_VMALL_KEEP there are few: without this they would fill with ~0, and every drop of a page would look at all of it.
+   (User code VAs have nothing in bits 63..48, as everywhere hints are keyed; the kernel's hints all have the generation
+   now, as a new one empties them.) */
+static int hint_dead(const HvCpu *cpu, uint64_t key, int kernel) {
+    uint32_t c = (uint32_t)(key >> 48);
+    if (kernel || key == ~0ull || !c) return 0;
+    return cpu->asid_cid[cpu->cid_asid[c]] != c;
+}
+
+/* The lines a fill of va will touch, asked for early so that their misses overlap each other and the block lookup
+   instead of coming one after the other: the page's hint, and, unless fill_seen says the page's bookkeeping is done,
+   its slot in the (id, page) set and its word of the keyed filter (all tables of 128 KB to 2 MB a CPU, mostly not in
+   the cache by the time a fill comes back to a page); --stats: the shared-region shadow. Hints only: nothing changes. */
+static inline __attribute__((always_inline)) void fill_prefetch(HvCpu *cpu, HvPerCpu *p, uint64_t va, int kernel) {
+    uint64_t salt = hv_ijc_salt_of(cpu, va, kernel), page = va & ~(uint64_t)PAGE_MASK, fkey = page ^ salt ^ 1;
+    __builtin_prefetch(&p->ijc_hint[kernel][hint_slot((page ^ salt) | 1)], 1, 3);
+    if (p->fill_seen[kernel][fill_seen_slot(fkey)].key != fkey && p->ucode) {
+        uint32_t i = ucode_slot(ucode_key(kernel ? 0 : (uint32_t)(salt >> 48), va)), k = hv_ijc_key(va, salt);
+        __builtin_prefetch(&p->ucode[i], 0, 3);
+        __builtin_prefetch(&p->ucode_host[i], 0, 3);
+        __builtin_prefetch(&p->ijc_keyed[k >> 6], 1, 3);
+    }
+    if (!kernel && cpu->m && cpu->m->stats_interval && va - 0x180000000ull < 0x100000000ull)
+        __builtin_prefetch(&p->gshadow[(va >> 2) * 0x9e3779b97f4a7c15ull >> 50], 1, 3);
+}
+
+/* The front cache's slot for a block at va under flags (the dispatcher's lookup and ijc_resolve use the same). */
+static inline uint32_t jc_slot(uint64_t va, uint32_t flags) {
+    return (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
+}
+
+/* The dispatcher, as soon as it knows the PC and the CPU's state: what its lookup and the fill after it will touch.
+   The branch-cache set above all: for an entry that was no lookup miss (an exception, a return, a kick) it is in a
+   64 MB table and nowhere near the cache, and the dispatcher reads it for every block it enters. */
+void hv_ijc_prefetch(HvCpu *cpu, uint64_t va, uint32_t flags) {
+    HvPerCpu *p = cpu->pc_state;
+    HvMachine *m = cpu->m;
+    int kernel = flags & HV_BLOCK_EL1;
+    if (!p || !m || (int)((va >> 55) & 1) != kernel) return;
+    if (hv_anyva(m, va, flags)) flags |= HV_BLOCK_ANYVA;
+    __builtin_prefetch(&p->jc[jc_slot(va, flags)], 0, 3);
+    uint64_t tag = va ^ hv_ijc_salt_of(cpu, va, kernel);
+    __builtin_prefetch(p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2, 1, 3);
+    fill_prefetch(cpu, p, va, kernel);
+}
+
 /* Put block b in this CPU's indirect-branch cache under its VA (b->va must be in
    the half its flags say: kernel blocks, kernel VAs). */
-void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
+/* global_ok: HV_IJC_GLOBAL, b's page is known to be global (ijc_global_check), if its VA is looked up under the shared salt;
+   else it is not cached there. */
+/* Inlined into each of its callers: the light path (ijc_resolve) runs it with nothing called in between. */
+static inline __attribute__((always_inline)) void ijc_fill(HvCpu *cpu, HvBlock *b, int global_ok) {
     HvMachine *m = cpu->m;
     HvPerCpu *pcs = cpu->pc_state;
     int kernel = b->flags & HV_BLOCK_EL1;
     uint64_t page = b->va & ~(uint64_t)PAGE_MASK;
     uint64_t host = b->ram ? (uint64_t)(uintptr_t)(b->ram->host + ((b->pa & ~(uint64_t)PAGE_MASK) - b->ram->pa)) : 1; /* tests: no RAM */
+    uint64_t salt = hv_ijc_salt_of(cpu, b->va, kernel);
+    if (!kernel && !global_ok && is_gsalt(cpu, salt)) return;
     /* The filters are per page, and the next fill is mostly in the same one. They come first: they may start a half over
        (a new salt), or drop the page's targets of another mapping. */
-    if (pcs->last_fill[kernel] != (page ^ cpu->ijc_salt[kernel] ^ 1) || pcs->last_host[kernel] != host) {
-        hv_ucode_add(cpu, b->va, host);
-        uint32_t k = hv_ijc_key(b->va, cpu->ijc_salt[kernel]);
+    int adopt = hv_knob[HV_K_VMALLKEEP] >= 3 && (int)((b->va >> 55) & 1) == kernel;
+    /* Done already for this page, salt and host since the filters were last emptied (fill_seen): the same work again
+       would change nothing. With HV_VMALL_KEEP=3, 4 a change of page from the last fill also means bringing the page's
+       targets back (adopt_page), so there only the last fill counts, as it always did. */
+    uint64_t fkey = page ^ salt ^ 1;
+    int fresh = adopt ? pcs->last_fill[kernel] != fkey || pcs->last_host[kernel] != host
+                      : pcs->fill_seen[kernel][fill_seen_slot(fkey)].key != fkey || pcs->fill_seen[kernel][fill_seen_slot(fkey)].host != host;
+    if (m && m->stats_interval) pcs->hot.fill_page[fresh]++;
+    if (fresh) {
+        pcs->last_slot[kernel] = hv_ucode_add(cpu, b->va, host);
+        salt = hv_ijc_salt_of(cpu, b->va, kernel); /* new ids if it started a half over */
+        if (!kernel && !global_ok && is_gsalt(cpu, salt)) return;
+        uint32_t k = hv_ijc_key(b->va, salt);
         if (!(pcs->ijc_keyed[k >> 6] >> (k & 63) & 1)) {
             if (++pcs->ijc_keyed_count > (1u << 17)) { /* an eighth full: start the cache and the filter over */
                 m->stats.reset_why[6]++;
@@ -1412,35 +1804,85 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
                 hv_ijc_reset(cpu, 1);
                 memset(pcs->ijc_keyed, 0, sizeof pcs->ijc_keyed);
                 pcs->ijc_keyed_count = 1;
-                hv_ucode_add(cpu, b->va, host);
-                k = hv_ijc_key(b->va, cpu->ijc_salt[kernel]);
+                pcs->last_slot[kernel] = hv_ucode_add(cpu, b->va, host);
+                salt = hv_ijc_salt_of(cpu, b->va, kernel);
+                if (!kernel && !global_ok && is_gsalt(cpu, salt)) return;
+                k = hv_ijc_key(b->va, salt);
             }
             pcs->ijc_keyed[k >> 6] |= 1ull << (k & 63);
         }
         if (!kernel) {
             uint32_t h = (uint32_t)(b->va >> HV_TLB_PAGE_BITS) & 0xffff;
             pcs->ijc_pages[0][h >> 6] |= 1ull << (h & 63);
-            uint32_t ch = (uint32_t)(b->va >> 25) & 255, cid = (uint32_t)(cpu->ijc_salt[0] >> 48); /* the id after any reset above */
+            uint32_t ch = (uint32_t)(b->va >> 25) & 255, cid = (uint32_t)(salt >> 48); /* the id after any reset above */
             pcs->cid_chunks[cid][ch >> 6] |= 1ull << (ch & 63);
         }
-        pcs->last_fill[kernel] = page ^ cpu->ijc_salt[kernel] ^ 1;
+        fkey = page ^ salt ^ 1; /* the salt after any reset above */
+        pcs->last_fill[kernel] = fkey;
         pcs->last_host[kernel] = host;
+        pcs->fill_seen[kernel][fill_seen_slot(fkey)].key = fkey, pcs->fill_seen[kernel][fill_seen_slot(fkey)].host = host;
+        if (adopt && !pcs->adopting && (kernel || !is_gsalt(cpu, salt))) pcs->adopt_page = page | 1 | (uint64_t)kernel << 1; /* bring back its others after this one */
+    }
+    if (adopt && !kernel && is_gsalt(cpu, salt)) adopt = 0; /* HV_IJC_GLOBAL's shared id: no process's to bring back */
+    if (adopt) { /* the page's targets, for a new id or generation to bring back */
+        int32_t i = pcs->last_slot[kernel];
+        uint32_t cid = kernel ? 0 : (uint32_t)(salt >> 48);
+        if (i >= 0 && pcs->ucode[i] == ucode_key(cid, b->va)) {
+            uint16_t v = (uint16_t)(((b->va >> 2 & 0xfff) << 3 | (b->flags & (HV_IJC_TABLES - 1)) >> 1) + 1), *o = pcs->ucode_offs[i];
+            int k = 0;
+            while (k < 8 && o[k] && o[k] != v) k++;
+            if (k == 8) k = (int)((b->va >> 2) & 7); /* full: in place of one */
+            o[k] = v;
+        }
     }
     {   /* the page's hint: which piece has a target now */
-        uint64_t key = (page ^ cpu->ijc_salt[kernel]) | 1, bit = 1ull << ((b->va >> 8) & 63);
+        uint64_t key = (page ^ salt) | 1, bit = 1ull << ((b->va >> 8) & 63);
         __typeof__(pcs->ijc_hint[0][0]) *h = &pcs->ijc_hint[kernel][hint_slot(key)];
-        if (h->key == key) h->bits |= bit;
-        else if (!h->key) h->bits = bit, __atomic_store_n(&h->key, key, __ATOMIC_RELEASE);
+        if (h->key == key) {
+            if (!(h->bits & bit)) h->bits |= bit; /* no store when it is there: the line stays clean */
+        }
+        else if (!h->key || (hv_knob[HV_K_VMALLKEEP] && hint_dead(cpu, h->key, kernel))) h->bits = bit, __atomic_store_n(&h->key, key, __ATOMIC_RELEASE);
         else if (h->key != ~0ull) h->bits = ~0ull, __atomic_store_n(&h->key, ~0ull, __ATOMIC_RELEASE);
     }
+    if (m && m->stats_interval && !kernel) {
+        gshadow_note(cpu, b->va);
+        if (is_gsalt(cpu, salt)) pcs->hot.gfill[pcs->gfill_light ? 0 : 1]++;
+    }
     uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
-    uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
+    uint64_t tag = b->va ^ salt;
     uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
     if (ent[0] != tag && ent[0]) ent[2] = ent[0], ent[3] = ent[1]; /* way 0's goes to way 1 (over this one's, if there) */
     ent[0] = tag;
     ent[1] = (uint64_t)(uintptr_t)b->code;
     pcs->ijc_tables_used |= 1u << (b->flags & (HV_IJC_TABLES - 1));
     if (kernel && !((b->va >> 55) & 1)) pcs->ijc_low = 1;
+}
+
+void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
+    ijc_fill(cpu, b, 0);
+}
+
+/* HV_IJC_GLOBAL: is b, if looked up under the shared salt, in a global page? Walked for (but just after a walk of the
+   page: ijc_resolve's). Not global: its piece is turned off, so b goes under the process's own salt. Before the fill's
+   ijc_seq: a TLBI that changes the mapping meanwhile drops the TLB entry, and hv_tlb_maps_block then says no. */
+static int ijc_global_check(HvCpu *cpu, const HvBlock *b) {
+    HvPerCpu *p = cpu->pc_state;
+    if ((b->flags & HV_BLOCK_EL1) || !is_gsalt(cpu, hv_ijc_salt_of(cpu, b->va, 0))) return 0;
+    uint64_t page = b->va & ~(uint64_t)PAGE_MASK, pa = b->pa & ~(uint64_t)PAGE_MASK;
+    int global;
+    if (p->gwalk_va == (page | 1)) {
+        global = p->gwalk_pa == (pa | 1);
+    } else {
+        HvWalk w;
+        hv_mmu_walk(cpu, b->va, HV_ACC_EXEC, 0, &w);
+        if (cpu->m->stats_interval) p->hot.gfill[3]++;
+        global = !w.fsc && !w.ng && (w.pa & ~(uint64_t)PAGE_MASK) == pa;
+    }
+    if (global) return 1;
+    if (cpu->m->stats_interval) p->hot.gfill[2]++;
+    cpu->ijc_gbad |= 1u << (((b->va >> HV_IJC_RSALT_SHIFT) & (HV_IJC_RSALTS - 1)) - HV_IJC_GLO);
+    ijc_salts_sync(cpu);
+    return 0;
 }
 
 /* An indirect-branch cache miss in translated code, before the dispatcher: if
@@ -1490,6 +1932,10 @@ void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v) {
         ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], 1);
         return;
     }
+    if (cpu->ijc_gcid && ucode_has(cpu->pc_state, cpu->ijc_gcid, page)) { /* HV_IJC_GLOBAL: the shared id's */
+        if (cpu->m && cpu->m->stats_interval) cpu->pc_state->hot.gdrop[1]++;
+        ijc_clear_page(cpu, page, 0, (uint64_t)cpu->ijc_gcid << 48, 1);
+    }
     if (current_asid(cpu) < 0) {
         ijc_clear_page(cpu, page, 0, cpu->ijc_salt[0], 1);
         return;
@@ -1509,25 +1955,61 @@ void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v) {
     }
 }
 
-int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b) {
+static inline __attribute__((always_inline)) int fill_checked(HvCpu *cpu, HvBlock *b) {
     HvPerCpu *p = cpu->pc_state;
     if (!p) {
         hv_ijc_fill(cpu, b);
         return 1;
     }
     if (!ijc_note_page(b)) return 0;
+    int global_ok = ijc_global_check(cpu, b);
     __atomic_add_fetch(&p->ijc_seq, 1, __ATOMIC_SEQ_CST);
     int ok = hv_tlb_maps_block(cpu, b);
-    if (ok) hv_ijc_fill(cpu, b);
+    if (ok) ijc_fill(cpu, b, global_ok);
     __atomic_add_fetch(&p->ijc_seq, 1, __ATOMIC_RELEASE);
     return ok;
 }
 
+int hv_ijc_fill_checked(HvCpu *cpu, HvBlock *b) {
+    return fill_checked(cpu, b);
+}
+
+static void ijc_adopt(HvCpu *cpu);
+
+/* The dispatcher's fill of the block it enters (hv_ijc_fill_at otherwise). It enters one every time, often one that is
+   cached already (it came back after an exception, a return or a kick). In way 0 under this salt, for this code: filling
+   it again would write the same entry and find every filter, hint and note as it is (they go only with the entry, or
+   after it: see ijc_note_page), so nothing is done. Not with HV_VMALL_KEEP=3, 4, where a fill may also bring a page's
+   targets back, nor under HV_IJC_GLOBAL's shared salt, whose fill looks at the page again. */
+int hv_ijc_fill_entered(HvCpu *cpu, HvBlock *b, uint64_t va) {
+    HvPerCpu *p = cpu->pc_state;
+    if (p && hv_knob[HV_K_VMALLKEEP] < 3) {
+        int kernel = b->flags & HV_BLOCK_EL1;
+        uint64_t salt = hv_ijc_salt_of(cpu, va, kernel), tag = va ^ salt;
+        const uint64_t *ent = p->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
+        const uint32_t *code = b->flags & HV_BLOCK_ANYVA ? b->code - HV_ANYVA_ENTRY : b->code;
+        if (ent[0] == tag && ent[1] == (uint64_t)(uintptr_t)code && (kernel || !is_gsalt(cpu, salt)) && (int)((va >> 55) & 1) == kernel) {
+            if (cpu->m && cpu->m->stats_interval) p->hot.fill_page[2]++;
+            return 1;
+        }
+    }
+    return hv_ijc_fill_at(cpu, b, va);
+}
+
+static inline __attribute__((always_inline)) int fill_at(HvCpu *cpu, HvBlock *b, uint64_t va) {
+    int ok;
+    if (!(b->flags & HV_BLOCK_ANYVA)) ok = fill_checked(cpu, b);
+    else {
+        HvBlock at; /* what the fill reads of it (field by field: no memcpy here) */
+        at.va = va, at.pa = b->pa, at.flags = b->flags, at.gen = b->gen, at.ram = b->ram, at.pg = b->pg, at.code = b->code - HV_ANYVA_ENTRY;
+        ok = fill_checked(cpu, &at);
+    }
+    if (cpu->pc_state && cpu->pc_state->adopt_page && !cpu->pc_state->adopting) ijc_adopt(cpu);
+    return ok;
+}
+
 int hv_ijc_fill_at(HvCpu *cpu, HvBlock *b, uint64_t va) {
-    if (!(b->flags & HV_BLOCK_ANYVA)) return hv_ijc_fill_checked(cpu, b);
-    HvBlock at; /* what the fill reads of it (field by field: no memcpy here) */
-    at.va = va, at.pa = b->pa, at.flags = b->flags, at.gen = b->gen, at.ram = b->ram, at.pg = b->pg, at.code = b->code - HV_ANYVA_ENTRY;
-    return hv_ijc_fill_checked(cpu, &at);
+    return fill_at(cpu, b, va);
 }
 
 static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags);
@@ -1539,13 +2021,20 @@ void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
 static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
     HvMachine *m = cpu->m;
     HvPerCpu *pcs = cpu->pc_state;
+    uint32_t site = flags & HV_IJC_SITE_MASK; /* --stats: which kind of branch missed (the thunks and translated code say) */
+    flags &= ~HV_IJC_SITE_MASK;
     int kernel = flags & HV_BLOCK_EL1;
+    uint64_t gwalk_va = 0, gwalk_pa = 0;
     flags &= ~HV_BLOCK_ANYVA; /* the branch's block; the target's own kind: */
     if (hv_anyva(m, va, flags)) flags |= HV_BLOCK_ANYVA;
     uint64_t key = flags & HV_BLOCK_ANYVA ? va & HV_PAGE_OFF : va;
-#define FAIL(k) do { if (m->stats_interval) cpu->pc_state->hot.light_fail[k]++; return 0; } while (0)
+#define FAIL(k) do { if (m->stats_interval && !pcs->adopting) cpu->pc_state->hot.light_fail[k]++; return 0; } while (0)
     if (!m->chain || va == m->stop_pc || va == m->stop_pc2 || (int)((va >> 55) & 1) != kernel || (va & 3)) FAIL(0);
     if (pcs->ijc_keyed_count >= (1u << 17) || pcs->ucode_count + 1 >= (1u << HV_UCODE_BITS) / 2) FAIL(1);
+    /* What the lookup and the fill will touch, all at once (see fill_prefetch): the front cache's slot first. */
+    uint32_t j = jc_slot(va, flags);
+    __builtin_prefetch(&pcs->jc[j], 0, 3);
+    fill_prefetch(cpu, pcs, va, kernel);
     int table = !kernel ? 0 : (flags & HV_BLOCK_PAN) ? 2 : 1;
     uint32_t code = hv_tlb_code((va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     if (cpu->tlb_x[code] != hv_exec_key(va & ~(uint64_t)PAGE_MASK, cpu->tlb_r[code].addend)) {
@@ -1559,6 +2048,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         walk_end(cpu);
         if (w.fsc || cpu->tlb_x[code] != hv_exec_key(va & ~(uint64_t)PAGE_MASK, cpu->tlb_r[code].addend)) FAIL(2);
         if (m->stats_interval) cpu->pc_state->hot.light_walks++;
+        if (!kernel) gwalk_va = (va & ~(uint64_t)PAGE_MASK) | 1, gwalk_pa = w.ng ? 0 : (w.pa & ~(uint64_t)PAGE_MASK) | 1; /* for ijc_global_check */
     }
     const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)cpu->tlb_r[code].addend);
     HvRam *ram = NULL;
@@ -1566,9 +2056,9 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         if ((uint64_t)(host - m->ram[i].host) < m->ram[i].size) ram = &m->ram[i];
     if (!ram) return 0;
     uint64_t pa = ram->pa + (uint64_t)(host - ram->host);
+    if (ram->ijc_va) __builtin_prefetch(&ram->ijc_va[(pa - ram->pa) >> HV_TLB_PAGE_BITS], 0, 3); /* ijc_note_page's */
     uint32_t gen = __atomic_load_n(&ram->page_gen[(pa - ram->pa) >> HV_TLB_PAGE_BITS], __ATOMIC_ACQUIRE);
     /* This CPU's small cache in front of the block hash first (as the dispatcher's lookup). */
-    uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     HvBlock *b = pcs->jc[j].va == va ? pcs->jc[j].b : NULL;
     if (!(b && b->pa == pa && b->flags == flags && b->gen == gen)) {
         b = hv_block_find(m, hv_block_hash(key, pa, flags), key, pa, flags, gen);
@@ -1576,23 +2066,66 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
 #undef FAIL
         pcs->jc[j].va = va, pcs->jc[j].b = b;
     }
-    if (m->stats_interval) { /* what the fill replaces, as the dispatcher counts it */
+    if (m->stats_interval && !pcs->adopting) { /* what the fill replaces, as the dispatcher counts it */
         uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
-        uint64_t tag = va ^ cpu->ijc_salt[kernel];
+        uint64_t tag = va ^ hv_ijc_salt_of(cpu, va, kernel);
         uint64_t old = t[(size_t)hv_ijc_index(tag) * 2];
         int k = !old ? 0 : (old >> 48) != (tag >> 48) ? 1 : 2;
         if (k == 1) {
             uint32_t c = (uint32_t)(old >> 48);
-            if (!(kernel ? (c ^ 0xffff) == cpu->kernel_gen : cpu->asid_cid[cpu->cid_asid[c]] == c)) k = 3;
+            if (!(kernel ? (c ^ 0xffff) == cpu->kernel_gen : cid_live(cpu, c))) k = 3;
         }
         cpu->pc_state->hot.light_kind[k]++;
         cpu->pc_state->hot.ijc_light++;
+        if (site) cpu->pc_state->hot.light_site[site == HV_IJC_SITE_RET ? 0 : site == HV_IJC_SITE_BR ? 1 : 2]++;
         if (!kernel) cpu->pc_state->hot.light_region[(va - 0x180000000ull) < 0x100000000ull ? 0 : 1]++;
     }
     /* Cached only while the TLB still maps it, inside ijc_seq (see hv_ijc_fill_checked). */
-    if (!hv_ijc_fill_at(cpu, b, va)) return 0;
+    pcs->gfill_light = 1, pcs->gwalk_va = gwalk_va, pcs->gwalk_pa = gwalk_pa;
+    int filled = fill_at(cpu, b, va);
+    pcs->gfill_light = 0, pcs->gwalk_va = 0;
+    if (!filled) return 0;
     cpu->page_va = va & ~HV_PAGE_OFF; /* it runs next, entered at its code */
     return b->code;
+}
+
+/* A fill just entered a page (adopt_page) under a user id or kernel generation that has not had the page's targets of before
+   brought back: the same page's under the id before it (cid_prev; the kernel's are all under id 0), as many as were noted.
+   Each goes the way a miss does (ijc_resolve): the TLB, walked for if need be, must map its block's page, and the block be of
+   the code there now. So nothing that a miss would not cache is cached, and the targets come back for one miss a page. */
+static void ijc_adopt(HvCpu *cpu) {
+    HvPerCpu *p = cpu->pc_state;
+    uint64_t page = p->adopt_page & ~(uint64_t)3;
+    int kernel = (int)(p->adopt_page >> 1 & 1);
+    p->adopt_page = 0;
+    uint32_t from, stamp;
+    if (kernel) from = 0, stamp = cpu->kernel_gen;
+    else {
+        stamp = (uint32_t)(cpu->ijc_salt[0] >> 48);
+        from = stamp ? p->cid_prev[stamp] : 0;
+        if (!from) return;
+    }
+    int i = ucode_find(p, from, page);
+    if (i < 0 || p->ucode_adopt[i] == stamp) return;
+    p->ucode_adopt[i] = stamp;
+    uint16_t offs[8];
+    for (int k = 0; k < 8; k++) offs[k] = p->ucode_offs[i][k];
+    uint64_t page_va = cpu->page_va, salt = cpu->ijc_salt[kernel];
+    uint32_t tries = 0, fills = 0;
+    p->adopting = 1;
+    for (int k = 0; k < 8; k++) {
+        if (!offs[k]) continue;
+        uint32_t v = offs[k] - 1u, flags = (v & 7) << 1 | (uint32_t)kernel;
+        uint64_t va = page | (uint64_t)(v >> 3) << 2, tag = va ^ salt;
+        const uint64_t *ent = p->ijc + (size_t)flags * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
+        if (ent[0] == tag || ent[2] == tag) continue; /* there already (the fill that led here) */
+        tries++;
+        if (ijc_resolve(cpu, va, flags)) fills++;
+        if (cpu->ijc_salt[kernel] != salt) break; /* a fill started the half over */
+    }
+    p->adopting = 0;
+    cpu->page_va = page_va;
+    if (cpu->m->stats_interval) cpu->m->stats.adopt_pages++, cpu->m->stats.adopt_tries += tries, cpu->m->stats.adopt_fills += fills;
 }
 
 /* ---- user TLB entries kept across process switches (HvTlbStash) ---- */

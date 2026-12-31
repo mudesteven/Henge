@@ -422,6 +422,7 @@ static void tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uin
         if (crm == 7 && hv_knob[HV_K_SWITCHFLUSH] && (since_switch < 480 || late) &&
             (hv_knob[HV_K_SWITCHFLUSH] < 2 || (nth++ & 127) || !hv_tlb_check_all(cpu))) {
             if (cpu->m->stats_interval) cpu->m->stats.flush_skipped++, cpu->m->stats.flush_skipped_late += (uint64_t)late;
+            hv_ijc_global_drop(cpu); /* HV_IJC_GLOBAL: the flush is for the old shared region's global entries, which those are */
             return;
         }
         if (crm == 7 && cpu->m->stats_interval) {
@@ -437,7 +438,8 @@ static void tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uin
                 }
             }
         }
-        hv_tlb_flush_all(cpu);
+        if (crn == 8 && op1 == 0 && crm == 7 && op2 == 0) hv_tlb_flush_local(cpu); /* VMALLE1 */
+        else hv_tlb_flush_all(cpu);
     }
 }
 
@@ -449,6 +451,26 @@ static void tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uin
 void hv_sites_settle(HvCpu *cpu) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (cpu->pc_state && __atomic_load_n(&cpu->pc_state->drops_open, __ATOMIC_SEQ_CST)) hv_site_drop(cpu);
+}
+
+/* HV_TLBI_DEFER: this CPU's broadcast TLBIs are over for everyone once this returns: what they posted is acknowledged, and
+   this CPU no longer counts in anyone's drops_open. At a DSB, and wherever the CPU leaves translated code for the dispatcher
+   (so a wait is never put off past the block that issued the TLBI). */
+void hv_tlbi_drain(HvCpu *cpu) {
+    if (!cpu->tlbi_pend) return;
+    HvPerCpu *p = cpu->pc_state;
+    HvMachine *m = cpu->m;
+    cpu->tlbi_pend = 0;
+    for (int i = 0; i < m->ncpus; i++)
+        if (p->pend_seq[i]) {
+            uint64_t s = p->pend_seq[i];
+            p->pend_seq[i] = 0;
+            if (m->cpus[i]) hv_cpu_sync(cpu, m->cpus[i], s);
+        }
+    for (int i = 0; i < m->ncpus; i++)
+        for (; p->pend_open[i]; p->pend_open[i]--)
+            if (m->cpus[i]) hv_tlbi_drop_over(m->cpus[i], HV_DROP_OPEN);
+    if (m->stats_interval) m->stats.tlbi_drains++;
 }
 
 void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt) {
@@ -563,6 +585,20 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 if (m->stats_interval) m->stats.posted_kind[why]++;
                 if (wait[i] & (HV_DROP_SITES | HV_DROP_KSITES)) hv_cpu_post(c, (wait[i] & HV_DROP_SITES ? HV_REQ_SITES : 0) | (wait[i] & HV_DROP_KSITES ? HV_REQ_KSITES : 0)); /* entries dropped from here already: the TLBI will not find them */
                 seq[i] = hv_cpu_post_tlbi(c, op1, crn, crm, op2, xt);
+            }
+            if (m->tlbi_defer && cpu->pc_state && !m->big_lock_on) {
+                /* HV_TLBI_DEFER: waited for at this CPU's next DSB (hv_tlbi_drain). Until then the other CPUs may still use the old
+                   translation, which the architecture allows until the DSB that follows a TLBI completes. */
+                HvPerCpu *p = cpu->pc_state;
+                int any = 0;
+                for (int i = 0; i < m->ncpus; i++) {
+                    if (seq[i] > p->pend_seq[i]) p->pend_seq[i] = seq[i];
+                    if (wait[i] & HV_DROP_OPEN) p->pend_open[i]++;
+                    any |= seq[i] != 0 || (wait[i] & HV_DROP_OPEN);
+                }
+                if (any) cpu->tlbi_pend = 1;
+                if (m->stats_interval) m->stats.tlbi_deferred++;
+                return 0;
             }
             for (int i = 0; i < m->ncpus; i++)
                 if (seq[i]) hv_cpu_sync(cpu, m->cpus[i], seq[i]);

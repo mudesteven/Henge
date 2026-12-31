@@ -9,6 +9,7 @@
 #include "dispatch.h"
 #include "machine.h"
 #include "mmu.h"
+#include "translate.h"
 
 #define PT_PA 0x80000000ull
 #define PT_SIZE (1u << 20)
@@ -26,7 +27,21 @@ static HvCpu cpu;
 static int checks, failures;
 
 static sigjmp_buf crashed;
-static void on_crash(int sig) { siglongjmp(crashed, sig); }
+static int resumed;
+/* As Henge's own handler (host/vm.c): an empty site that a rotated check let through (HV_SITE_ROT) goes on to the exact lookup. */
+static void on_crash(int sig, siginfo_t *info, void *ctx) {
+    ucontext_t *uc = ctx;
+    uint64_t pc = uc->uc_mcontext->__ss.__pc, rx = (uint64_t)(uintptr_t)m.jit.base;
+    if ((uint64_t)(uintptr_t)info->si_addr != pc && pc >= rx + 16 && pc < rx + (uint64_t)m.jit.capacity * 4) {
+        uint64_t to = hv_site_fault_resume(pc);
+        if (to) {
+            resumed++;
+            uc->uc_mcontext->__ss.__pc = to;
+            return;
+        }
+    }
+    siglongjmp(crashed, sig);
+}
 
 static void map(uint64_t va, uint64_t pa, uint64_t bits) {
     uint64_t table = PT_PA;
@@ -98,7 +113,7 @@ int main(void) {
     m.stats_interval = 1000000;
     stack_t own = {.ss_sp = malloc(1 << 20), .ss_size = 1 << 20}; /* a block's SP is the guest's */
     sigaltstack(&own, NULL);
-    struct sigaction sa = {.sa_handler = on_crash, .sa_flags = SA_ONSTACK};
+    struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_ONSTACK | SA_SIGINFO};
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
 
@@ -223,6 +238,7 @@ int main(void) {
                 if (sigsetjmp(crashed, 1) || hv_run(&cpu) != HV_EXIT_HALT || cpu.pc != m.stop_pc2 || (cpu.esr_el1 >> 26 & 63) != (el ? 0x21u : 0x20u))
                     printf("  FAIL a branch to %llx at EL%d\n", (unsigned long long)(bases[b] + off), el), failures++;
             }
+    if (hv_knob[HV_K_SITEROT]) printf("  empty sites let through and taken to the lookup (HV_SITE_ROT): %d\n", resumed);
     printf("empty TLB entries: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
