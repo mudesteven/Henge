@@ -73,6 +73,7 @@ _Static_assert((HV_BLOCK_EL1 | HV_BLOCK_FPOFF | HV_BLOCK_SPX | HV_BLOCK_PAN | HV
 #define HV_IJC_SITE_MASK (3u << 28)
 #define HV_BLOCK_HASH (1 << 21) /* one bucket per block: chains are walked on every front-cache miss */
 #define HV_JC_BITS 16
+#define HV_FILL_SEEN 64 /* pages per half whose fill bookkeeping is known done (HvPerCpu.fill_seen) */
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
 #define HV_MAX_SLOTS (6 << 20)  /* chainable exits: about two per block */
@@ -148,6 +149,7 @@ typedef struct HvStats {
     uint64_t klinear[4];      /* HV_KLINEAR: chunks filled; found not linear; looked at page by page (filled or not); dropped one by one (all at once not counted) */
     uint64_t tlb_range_flushes; /* and that dropped only the TLB entries in the range */     /* of hv_ijc_resolve's lookups, ones that walked for the target page */   /* hv_ijc_resolve could not: chaining off/odd target, filters full, no TLB entry, block not made yet */   /* the same for hv_ijc_resolve's fills */
     uint64_t fill_kind[4];    /* ijc fills into an empty slot, over another live salt, over the same salt, over a dead salt */
+    uint64_t fill_page[3];    /* fills whose page bookkeeping was known done (HvPerCpu.fill_seen), done; dispatcher fills already in way 0 */
     uint64_t flush_why[8];
     uint64_t flush_after_switch[4];
     uint64_t flush_checked, flush_check_entries, flush_check_bad, flush_check_af; /* HV_SWITCH_FLUSH=2: flushes checked, entries walked, out of date (the flush was done), only the access flag */
@@ -208,7 +210,7 @@ typedef struct HvTlbStash {
    into HvMachine.stats, under the same names, for the --stats line and the tests. */
 #define HV_HOT_ARRAYS(X) X(why, 6) X(helper, 12) X(fr_fail, 5) X(fill_kind, 4) X(light_kind, 4) X(light_region, 2) X(light_fail, 4) X(slow_why, 6) X(tlb_miss_kind, 4) \
     X(wfi_end, 7) X(wfi_len, 8) X(wake_lat, 6) X(wake_from, 3) X(irq_ack, 5) \
-    X(light_site, 3) X(gfill, 4) X(gshare, 4) X(gdrop, 2)
+    X(light_site, 3) X(gfill, 4) X(gshare, 4) X(gdrop, 2) X(fill_page, 3)
 #define HV_HOT_SCALARS(X) X(fast_resumes) X(ijc_fills) X(ijc_light) X(light_walks) X(refills) X(exceptions) X(interrupts) X(fetch_walks) X(wfi) X(wfi_ticks) X(wake_lat_ticks) X(timer_late_ticks)
 typedef struct HvHotStats {
 #define HV_HOT_A(f, n) uint64_t f[n];
@@ -273,6 +275,11 @@ typedef struct HvPerCpu {
        targets, so a TLBI for a big range elsewhere (data, nearly always) drops nothing. */
     uint64_t (*cid_chunks)[4];
     uint64_t last_fill[2];
+    /* Per half, the (page ^ salt ^ 1, host page) pairs whose per-page bookkeeping a fill has done since the filters were
+       last emptied: the (id, page) set, the keyed filter, ijc_pages and cid_chunks. A fill into one of them skips that
+       work, which is the same every time (it touched four tables of 128 KB to 2 MB, three loads that missed the cache).
+       Emptied (hv_fill_seen_clear) wherever last_fill is: those are what make the work needed again. Only this CPU. */
+    struct { uint64_t key, host; } fill_seen[2][HV_FILL_SEEN];
     /* Per half, hashed by (page ^ salt): which 256-byte pieces of the page have
        cached targets, so dropping a page clears 64 entries per piece instead of
        all 4096. A slot two keys wanted is spoiled (key ~0: scan it all); only
@@ -344,6 +351,11 @@ typedef struct HvPerCpu {
     uint8_t own_pad1[128];
 } HvPerCpu;
 
+/* Forget which pages' fill bookkeeping is done, for one half (0 user, 1 kernel): with last_fill = 0 of that half. */
+static inline void hv_fill_seen_clear(HvPerCpu *p, int half) {
+    for (int i = 0; i < HV_FILL_SEEN; i++) p->fill_seen[half][i].key = 0, p->fill_seen[half][i].host = 0;
+}
+
 /* HV_HOT=N: a block found running in N samples of about the last ten seconds is translated again, with what only pays for code that
    runs a lot: HV_SITES, HV_GSITES, HV_REGIONS and HV_STACK are for those alone then (and HV_GROUPS and HV_SUPERBLOCKS when 2).
    Below 0 (testing): every block, the first time it is entered from the dispatcher. See hot.c. */
@@ -375,13 +387,48 @@ typedef struct HvMachine {
     HvMmio mmio[HV_MAX_MMIO];
     int nmmio;
 
-    HvJitRegion jit;
+    /* Read on every block entered, branch-cache fill, exception and refill, by every CPU, and written only while they are
+       stopped (a flush) or before they start: on lines of their own. Beside counters or anything else CPUs write as they
+       run, each of those reads was a cache miss whenever another CPU had written since (on the iPad: every slow access
+       wrote stat_slow_mem and access_pc, every translation nblocks and the stats line the dispatcher read). */
+    int chain __attribute__((aligned(128))); /* block chaining and the indirect-branch cache are enabled */
+    int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left. HV_FLUSH_EVICT: only room is needed */
+    int stw_active;
+    uint64_t flush_count; /* full flushes and evictions so far (the dispatcher's lookup looks for one meanwhile) */
+    int stats_interval;  /* seconds between --stats lines, 0 = off */
+    /* --stats diagnostics that cost real work as the guest runs (an extra page walk per slow access that missed the
+       TLB and per lookup miss, a walk of the whole block hash at every stats line): 1 unless HV_STATS_DEEP=0. */
+    int stats_deep;
+    int big_lock_on;
+    int hot;                 /* HV_HOT as of the last full flush */
+    int anyva;               /* HV_ANYVA as of the last full flush: a knob set live must not change the kind of blocks still in use */
+    int regions;             /* HV_REGIONS, likewise */
+    int stack;               /* HV_STACK, likewise */
+    int kstack;              /* HV_KSTACK, likewise */
+    int klinear;             /* HV_KLINEAR, likewise: EL1 loads look in HvCpu.klinear first (and refills fill it) */
+    int short_exits;         /* HV_SHORT_EXITS, likewise */
+    int ksites;              /* HV_KSITES, likewise: a sum of HV_KSITES_* */
+    int sites;               /* HV_SITES, likewise */
+    int gsites;              /* HV_GSITES, likewise; only with sites */
+    int memstat;             /* HV_MEMSTAT, likewise (memstat.h): then the three above and regions are 0 */
+    int site_stack;          /* HV_SITE_STACK, a sum of HV_SITE_STACK_*; only with sites */
+    uint64_t stop_pc;    /* tests: leave the dispatcher when pc reaches this */
+    void (*stop_hook)(HvCpu *cpu); /* debugging: call this there instead of leaving */
+    uint64_t stop_pc2;   /* debugging: a second such place */
+    uint32_t jit_gen;    /* full flushes so far, as blocks see them (HV_JIT_POISON checks) */
+    int gen_checks;
+    int trace;           /* print every block entered */
+    int log;             /* 1: unknown sysregs, undefined instructions, unmapped accesses; 2: also every exception */
+    int slow_mem;        /* tests: send every load and store through hv_mem_emulate */
+    uint64_t watch_va;   /* debugging: log every write that touches this guest VA (0: off) */
+    uint64_t watch_pa;   /* debugging: the same by physical address */
+
+    HvJitRegion jit __attribute__((aligned(128))); /* from here on, jit.used and nblocks first, written as the CPUs run */
     size_t jit_clean;            /* words from here to the region's end hold no code (zeros); 0: all of it, never used */
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;
     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
-    int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left. HV_FLUSH_EVICT: only room is needed */
 
     void *gic;
     /* Devices: called between blocks every so often and while the CPU waits.
@@ -402,37 +449,17 @@ typedef struct HvMachine {
     uint64_t compat_pc;          /* verified handler site, 0 until seen */
     uint32_t compat_proc_comm;   /* kernel profile's proc command offset */
 
-    uint64_t stop_pc;    /* tests: leave the dispatcher when pc reaches this */
-    void (*stop_hook)(HvCpu *cpu); /* debugging: call this there instead of leaving */
-    uint64_t stop_pc2;   /* debugging: a second such place */
-    uint32_t jit_gen;    /* full flushes so far, as blocks see them (HV_JIT_POISON checks) */
-    int gen_checks;
-    int trace;           /* print every block entered */
-    int log;             /* 1: unknown sysregs, undefined instructions, unmapped accesses; 2: also every exception */
-    int slow_mem;        /* tests: send every load and store through hv_mem_emulate */
-    uint64_t switch_flush_pc[4]; /* HV_SWITCH_FLUSH=3: PCs of the TLBI VMALLE1s seen within 20 us of a TTBR0 change (xnu's pmap switch) */
-    uint64_t stat_slow_mem; /* hv_mem_emulate calls */
+    /* Written as the CPUs run (every slow access, every translation, counters): on lines of their own, apart from what
+       is only read then. */
+    uint64_t stat_slow_mem __attribute__((aligned(128))); /* hv_mem_emulate calls */
     uint64_t access_pc;  /* guest PC of the load/store being emulated, for logs */
-    uint64_t watch_va;   /* debugging: log every write that touches this guest VA (0: off) */
-    uint64_t watch_pa;   /* debugging: the same by physical address */
+    uint64_t switch_flush_pc[4]; /* HV_SWITCH_FLUSH=3: PCs of the TLBI VMALLE1s seen within 20 us of a TTBR0 change (xnu's pmap switch) */
     HvStats stats;
-    int anyva;               /* HV_ANYVA as of the last full flush: a knob set live must not change the kind of blocks still in use */
-    int regions;             /* HV_REGIONS, likewise */
-    int stack;               /* HV_STACK, likewise */
-    int kstack;              /* HV_KSTACK, likewise */
-    int klinear;             /* HV_KLINEAR, likewise: EL1 loads look in HvCpu.klinear first (and refills fill it) */
-    int short_exits;         /* HV_SHORT_EXITS, likewise */
-    int ksites;              /* HV_KSITES, likewise: a sum of HV_KSITES_* */
-    int sites;               /* HV_SITES, likewise */
-    int gsites;              /* HV_GSITES, likewise; only with sites */
-    int memstat;             /* HV_MEMSTAT, likewise (memstat.h): then the three above and regions are 0 */
     uint32_t next_site[2];   /* the next entry in HvCpu.sites for a read, for a write: they go round, each in its part */
     uint32_t next_ksite[2][2]; /* the same for HvCpu.ksites, by TLB table (1, 2) */
     uint32_t next_ssite[2];  /* HV_SITE_STACK: the same for the stack's part of each */
-    int site_stack;          /* HV_SITE_STACK, a sum of HV_SITE_STACK_*; only with sites */
     /* HV_HOT (hot.c), all under tr_mu. Every segment of the code cache begins with an arena for the second translations of its own
        blocks, so that both go at once when it is taken back, and each is in reach of the other's branches. */
-    int hot;                 /* HV_HOT as of the last full flush */
     uint32_t *hot_map;       /* per 4 KB of the code cache: the last block placed there, + 1 (in an arena: the last HvHot) */
     HvHot *hots;
     uint32_t hot_next;       /* where to look for a free one */
@@ -443,7 +470,6 @@ typedef struct HvMachine {
     uint32_t site_hand[2];
     uint32_t hot_now;        /* seconds */
     struct { uint64_t samples, hot, cold, made, no_room, no_site, taken_back, gone, moved, retry, looks, signalled; } hot_stats;
-    int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */
     uint32_t *slot_site;     /* JIT word offset + 1 (0: NULL) of the B chaining rewrites */
     uint32_t *slot_stub;     /* JIT word offset + 1 (0: NULL) of that B's stub while unchained */
@@ -481,7 +507,6 @@ typedef struct HvMachine {
     HvPerCpu percpu[HV_MAX_CPUS];
     /* With more than one CPU, only the holder of this runs guest code (a fair
        ticket lock, handed over at every kick and while a CPU sleeps). */
-    int big_lock_on;
     /* Devices, the GIC and the ICC registers: one CPU at a time (recursive). */
     pthread_mutex_t dev_mu;
     /* Translating and inserting blocks, the JIT region and the slots. */
@@ -489,14 +514,9 @@ typedef struct HvMachine {
     /* Stopping every CPU to flush all translations. */
     pthread_mutex_t stw_mu;
     pthread_cond_t stw_cv;
-    int stw_active;
     pthread_mutex_t big_mu;
     pthread_cond_t big_cv;
     uint64_t big_next, big_serving;
-    int stats_interval;  /* seconds between --stats lines, 0 = off */
-    /* --stats diagnostics that cost real work as the guest runs (an extra page walk per slow access that missed the
-       TLB and per lookup miss, a walk of the whole block hash at every stats line): 1 unless HV_STATS_DEEP=0. */
-    int stats_deep;
     /* --profile: host PCs of the CPU thread sampled every millisecond, drained by the stats line. */
     uint64_t *prof;
     uint32_t prof_head, prof_tail;
