@@ -580,7 +580,6 @@ enum RemotePairingPortDiscovery {
         let resultLock = NSLock()
         var finished = false
         var resolvedPort: UInt16?
-        var pendingConnection: NWConnection?
 
         func finish(_ port: UInt16?) {
             resultLock.lock()
@@ -598,40 +597,47 @@ enum RemotePairingPortDiscovery {
             return finished
         }
 
+        // Only this device's own RemotePairing service will do. Another device on the network (an iPhone beside the
+        // iPad) advertises the same service type, and taking the first result handed StikJIT that device's port:
+        // "Timed out connecting to 10.7.0.1:49347 ... on Steveslinuxphone.local" (M2 iPad, 2026-12-30). So connect to
+        // each result and keep the one whose address is one of this device's own.
+        let local = localAddresses()
+        var tried = Set<String>()
+        var connections: [NWConnection] = []
         browser.browseResultsChangedHandler = { results, _ in
             guard !hasFinished() else { return }
-
-            let preferred = results.first { result in
-                result.interfaces.contains { $0.name == "lo0" }
-            } ?? results.first
-            guard let result = preferred, case .service = result.endpoint else { return }
-
-            resultLock.lock()
-            let alreadyConnecting = pendingConnection != nil
-            if !alreadyConnecting {
-                pendingConnection = NWConnection(to: result.endpoint, using: parameters)
-            }
-            let connection = pendingConnection
-            resultLock.unlock()
-
-            guard !alreadyConnecting, let connection else { return }
-
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if let remoteEndpoint = connection.currentPath?.remoteEndpoint,
-                       case .hostPort(_, let port) = remoteEndpoint {
-                        finish(port.rawValue)
-                    } else {
-                        finish(nil)
+            let ordered = results.filter { r in r.interfaces.contains { $0.name == "lo0" } }
+                + results.filter { r in !r.interfaces.contains { $0.name == "lo0" } }
+            for result in ordered {
+                guard case .service = result.endpoint else { continue }
+                resultLock.lock()
+                let key = result.endpoint.debugDescription
+                let fresh = tried.insert(key).inserted && connections.count < 8
+                let connection = fresh ? NWConnection(to: result.endpoint, using: parameters) : nil
+                if let connection { connections.append(connection) }
+                resultLock.unlock()
+                guard let connection else { continue }
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        if let remote = connection.currentPath?.remoteEndpoint,
+                           case .hostPort(let host, let port) = remote {
+                            if isLocal(host, local) {
+                                HengeLog.log("jit", "RemotePairing: \(key) is this device (\(host)), port \(port.rawValue)")
+                                finish(port.rawValue)
+                            } else {
+                                HengeLog.log("jit", "RemotePairing: \(key) is another device (\(host)); skipped")
+                                connection.cancel()
+                            }
+                        } else {
+                            connection.cancel()
+                        }
+                    default:
+                        break
                     }
-                case .failed, .cancelled:
-                    finish(nil)
-                default:
-                    break
                 }
+                connection.start(queue: queue)
             }
-            connection.start(queue: queue)
         }
 
         browser.stateUpdateHandler = { state in
@@ -648,13 +654,52 @@ enum RemotePairingPortDiscovery {
         browser.cancel()
 
         resultLock.lock()
-        let connectionToCancel = pendingConnection
+        let toCancel = connections
         resultLock.unlock()
-        connectionToCancel?.cancel()
+        toCancel.forEach { $0.cancel() }
 
         resultLock.lock()
         defer { resultLock.unlock() }
         return resolvedPort
+    }
+    /// This device's own addresses (every interface, loopback included), as raw bytes; IPv6 link-local addresses
+    /// without the scope Darwin embeds in bytes 2 and 3.
+    private static func localAddresses() -> Set<Data> {
+        var out = Set<Data>()
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0 else { return out }
+        defer { freeifaddrs(ifap) }
+        var p = ifap
+        while let ifa = p {
+            if let sa = ifa.pointee.ifa_addr {
+                if Int32(sa.pointee.sa_family) == AF_INET {
+                    sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                        var a = sin.pointee.sin_addr
+                        out.insert(Data(bytes: &a, count: MemoryLayout<in_addr>.size))
+                    }
+                } else if Int32(sa.pointee.sa_family) == AF_INET6 {
+                    sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
+                        var a = sin6.pointee.sin6_addr
+                        out.insert(unscoped(Data(bytes: &a, count: MemoryLayout<in6_addr>.size)))
+                    }
+                }
+            }
+            p = ifa.pointee.ifa_next
+        }
+        return out
+    }
+
+    private static func unscoped(_ d: Data) -> Data {
+        guard d.count == 16, d[d.startIndex] == 0xfe, d[d.startIndex + 1] & 0xc0 == 0x80 else { return d }
+        var m = d; m[m.startIndex + 2] = 0; m[m.startIndex + 3] = 0; return m
+    }
+
+    private static func isLocal(_ host: NWEndpoint.Host, _ local: Set<Data>) -> Bool {
+        switch host {
+        case .ipv4(let a): return local.contains(a.rawValue)
+        case .ipv6(let a): return local.contains(unscoped(a.rawValue))
+        default: return false
+        }
     }
 }
 
